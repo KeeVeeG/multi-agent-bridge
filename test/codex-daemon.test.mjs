@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { DaemonUnavailableError, TerminalNotLoadedError, openDaemon, queueTargetRefusal, queueToTerminalThread, readDaemonVersions } from '../lib/providers/codex/daemon.mjs';
+import { DaemonUnavailableError, NOT_RUNNING_MESSAGE, TerminalNotLoadedError, openDaemon, queueTargetRefusal, queueToTerminalThread, readDaemonVersions } from '../lib/providers/codex/daemon.mjs';
+import { inquire, startCall } from '../lib/call-time.mjs';
 import { codexProvider } from '../lib/providers/codex/index.mjs';
 import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { fakeDaemon, fakeQueue } from './codex-daemon-helpers.mjs';
@@ -561,4 +562,85 @@ test('Wave 2B: Codex daemon_open, daemon_rpc, and queue cli_exec spans capture s
   for (const forbidden of [secretMessage, 'PrivateUser', 'codex.sock', QUEUE_TARGET_ID]) {
     assert.equal(rawDiag.includes(forbidden), false, `Codex diagnostics must never leak ${forbidden}`);
   }
+});
+
+test('v2.1.1: Windows localized os error 10050/10054 suppresses optional daemon errors and ATTEMPT_TIMEOUT/BRIDGE_DEADLINE never log ABORT_ERR', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+
+  // 1. Windows Winsock 10050 (WSAENETDOWN) and 10054 (WSAECONNRESET) with localized Russian text
+  //    must classify as daemon_not_running (ok: true, lvl: debug) and emit ZERO warn/error events under optional: true.
+  for (const osErr of [10050, 10054]) {
+    const down = await fakeDaemon(t, {
+      unreachable: true,
+      unreachableStderr: `Error: failed to connect to socket at C:\\Users\\test\\.codex\\app-server-control\\app-server-control.sock\n\nCaused by:\n    Операция на сокете обнаружила отключение сети. (os error ${osErr})\n`,
+    });
+    let caught = null;
+    await runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'list_conversations', app: 'codex' }, async () => {
+      try {
+        await openDaemon({ ...down.daemon, optional: true });
+      } catch (error) {
+        caught = error;
+      }
+    });
+    assert.ok(caught instanceof DaemonUnavailableError && caught.message === NOT_RUNNING_MESSAGE);
+  }
+  const optionalEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, limit: 50 }).filter(e => e.comp === 'codex');
+  assert.equal(optionalEvents.length, 0, `optional daemon_not_running for os error 10050/10054 must write 0 warn/error events on a healthy listing; saw ${JSON.stringify(optionalEvents)}`);
+
+  // 2. inquire ATTEMPT_TIMEOUT on hanging openDaemon must log DAEMON_TIMEOUT (route_unverified), NOT ABORT_ERR (cancelled).
+  const hang = await fakeDaemon(t, { silent: 'initialize' });
+  let attemptTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'list_conversations', app: 'codex' }, () => {
+      attemptTrace = currentTraceId();
+      return inquire(attempt => openDaemon({ ...hang.daemon, signal: attempt.signal, timeoutMs: attempt.timeoutMs }), { attempts: 1, attemptMs: 120 });
+    }),
+  );
+  const attemptEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: attemptTrace, limit: 50 })
+    .filter(e => e.comp === 'codex' && e.phase === 'daemon_open');
+  assert.ok(attemptEvents.length >= 1, `expected daemon_open timeout event; saw ${JSON.stringify(attemptEvents)}`);
+  assert.equal(attemptEvents[0].err_code, 'DAEMON_TIMEOUT');
+  assert.equal(attemptEvents[0].reason, 'route_unverified');
+  assert.equal(attemptEvents.some(e => e.reason === 'cancelled' || e.err_code === 'ABORT_ERR'), false);
+
+  // 3. Call deadline on hanging daemon RPC logs BRIDGE_DEADLINE (deadline), NOT ABORT_ERR (cancelled).
+  const slowRpc = await fakeDaemon(t, { silent: 'thread/list' });
+  const conn = await openDaemon({ ...slowRpc.daemon });
+  t.after(() => conn.close());
+  const call = startCall({ deadlineMs: 120 });
+  t.after(() => call.dispose());
+  let deadlineTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'list_conversations', app: 'codex' }, () => {
+      deadlineTrace = currentTraceId();
+      return conn.request('thread/list', {}, { signal: call.signal, timeoutMs: 5_000 });
+    }),
+    { code: 'BRIDGE_DEADLINE' },
+  );
+  const deadlineEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: deadlineTrace, limit: 50 })
+    .filter(e => e.comp === 'codex' && e.phase === 'daemon_rpc');
+  assert.ok(deadlineEvents.length >= 1);
+  assert.equal(deadlineEvents[0].err_code, 'BRIDGE_DEADLINE');
+  assert.equal(deadlineEvents[0].reason, 'deadline');
+  assert.equal(deadlineEvents[0].detail, 'daemon_rpc_timeout');
+
+  // 4. Mutating written RPC timeout must preserve reason: 'delivery_unconfirmed' and detail: 'daemon_rpc_timeout' (never clobbered by onFail).
+  const hangWrite = await fakeDaemon(t, { silent: 'turn/start' });
+  const writeConn = await openDaemon({ ...hangWrite.daemon });
+  t.after(() => writeConn.close());
+  let mutatingTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'send', app: 'codex' }, () => {
+      mutatingTrace = currentTraceId();
+      return writeConn.request('turn/start', { threadId: QUEUE_TARGET_ID }, { mutating: true, timeoutMs: 100 });
+    }),
+    error => error.deliveryUnknown === true && error.code === 'DAEMON_TIMEOUT',
+  );
+  const mutatingEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: mutatingTrace, limit: 50 })
+    .filter(e => e.comp === 'codex' && e.phase === 'daemon_rpc');
+  assert.ok(mutatingEvents.length >= 1);
+  assert.equal(mutatingEvents[0].wrote, true);
+  assert.equal(mutatingEvents[0].reason, 'delivery_unconfirmed');
+  assert.equal(mutatingEvents[0].detail, 'daemon_rpc_timeout');
 });

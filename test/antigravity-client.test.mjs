@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   ANTIGRAVITY_PARTIAL_LIST_WARNING,
   ANTIGRAVITY_STALE_LIST_WARNING,
+  backfillAntigravityDiskIndex,
   createAntigravityListState,
   discoverDiskCandidateIds,
   getAntigravityConversationDirect,
@@ -1303,4 +1304,246 @@ test('Wave 1B: Rule B timeout trips preferDiskIndexUntil, binds owning surface d
     probeAntigravityLsHealth({ lsAddress: server.lsAddress, csrfToken: 'tok-rule-b', timeoutMs: 600, listState: freshHealthState }),
     err => err.reason === 'protocol_incompatible',
   );
+});
+
+test('v2.1.1: knownRootIds-first, caller-hook seeding, foreground cap, timeoutBackoffCache, backfillAntigravityDiskIndex, and boundConversationsDir health persistence', async t => {
+  const fixture = await nativeFixture(t);
+  const appData = path.join(fixture.root, 'v211-app');
+  const convDir = path.join(appData, 'conversations');
+  const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+  fs.mkdirSync(convDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(callersDir, { recursive: true, mode: 0o700 });
+
+  const baseSec = Math.floor(Date.now() / 1000) - 1000;
+  const seededDeepRoot = '22222222-2222-4222-8222-000000000001';
+  const unseededDeepRoot = '22222222-2222-4222-8222-000000000002';
+  const stalledSubId = '33333333-3333-4333-8333-000000000001';
+  const records = new Map();
+
+  // Deep roots sit at the OLDEST disk mtimes behind 40 newer subagents.
+  const writeDb = (id, mtimeSec) => {
+    const file = path.join(convDir, `${id}.db`);
+    fs.writeFileSync(file, '');
+    fs.utimesSync(file, mtimeSec, mtimeSec);
+  };
+  writeDb(unseededDeepRoot, baseSec + 1);
+  writeDb(seededDeepRoot, baseSec + 2);
+  records.set(seededDeepRoot, {
+    id: seededDeepRoot,
+    annotations: { title: 'Seeded Deep Root' },
+    state: { runState: 'RUN_STATE_RUNNING', updateTime: '2026-12-17T02:00:00Z' },
+  });
+  records.set(unseededDeepRoot, {
+    id: unseededDeepRoot,
+    annotations: { title: 'Unseeded Deep Root' },
+    state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-17T01:00:00Z' },
+  });
+
+  // 40 newer subagents (ranks 2..41) + 1 stalled subagent at rank 1 (newest disk file).
+  const subIds = [];
+  for (let i = 0; i < 40; i++) {
+    const id = `44444444-4444-4444-8444-${String(i + 1).padStart(12, '0')}`;
+    subIds.push(id);
+    writeDb(id, baseSec + 100 + i);
+    records.set(id, {
+      id,
+      metadata: { parentConversationId: seededDeepRoot },
+      annotations: { title: `Sub ${i}` },
+      state: { runState: 'RUN_STATE_IDLE' },
+    });
+  }
+  writeDb(stalledSubId, baseSec + 500);
+
+  // Write a caller-hook heartbeat file for seededDeepRoot (rank 42 on disk).
+  fs.writeFileSync(
+    path.join(callersDir, 'ses-0123456789abcdef.json'),
+    JSON.stringify({ schemaVersion: 1, conversationId: seededDeepRoot, event: 'PreInvocation', recordedAt: Date.now() }),
+  );
+
+  const timers = new Set();
+  const getCalls = [];
+  let listCalls = 0;
+  let stallSub = true;
+  let perSubDelayMs = 45;
+
+  const server = await mockConnectServer(t, async (info, _req, res) => {
+    if (info.url === '/product.v1.ConversationService/ListConversations') {
+      listCalls++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations: [] }));
+      return;
+    }
+    if (info.url === '/product.v1.ConversationService/GetConversation') {
+      const id = info.json.conversationId;
+      getCalls.push(id);
+      if (id === stalledSubId && stallSub) {
+        const timer = setTimeout(() => { if (!res.destroyed && !res.writableEnded) res.end('{}'); }, 30_000);
+        timer.unref?.();
+        timers.add(timer);
+        return;
+      }
+      if (id !== seededDeepRoot && id !== unseededDeepRoot && perSubDelayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, perSubDelayMs));
+      }
+      if (res.destroyed || res.writableEnded) return;
+      const found = records.get(id);
+      if (!found) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'not_found' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversation: found }));
+      return;
+    }
+    res.writeHead(404).end('{}');
+  });
+  t.after(() => { for (const timer of timers) clearTimeout(timer); });
+
+  const listState = createAntigravityListState();
+  const env = { ANTIGRAVITY_APP_DATA_DIR: appData };
+
+  // 1. Cold pass with caller seeding + tight foregroundCapMs: finds seededDeepRoot immediately
+  //    (even behind 40 newer subagents!) and stops early instead of burning full 10s budget.
+  //    Also make stalledSubId sit at rank 4 (after 3 fast ownership probes) so ownership binds fast.
+  writeDb(stalledSubId, baseSec + 135);
+  let pass1Metrics = null;
+  const started = performance.now();
+  const pass1 = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-v211',
+    limit: 20,
+    timeoutMs: 10_000,
+    foregroundCapMs: 350,
+    env,
+    stateDir: fixture.stateDir,
+    listState,
+    concurrency: 1,
+    onMetrics: metrics => { pass1Metrics = metrics; },
+  });
+  const elapsed1 = performance.now() - started;
+  assert.equal(listCalls, 0);
+  assert.ok(pass1.conversations.some(c => c.conversation_id === seededDeepRoot), 'caller-seeded deep root must be found immediately');
+  assert.ok(elapsed1 < 6_000, `foregroundCapMs must stop early instead of burning full 10s budget (took ${Math.round(elapsed1)}ms)`);
+  assert.equal(pass1Metrics?.hasMoreUncached, true);
+  assert.deepEqual(pass1.warnings, [ANTIGRAVITY_PARTIAL_LIST_WARNING]);
+
+  // 2. Burst of 30 brand-new subagent files on disk: knownRootIds MUST be queried FIRST and NEVER dropped!
+  for (let i = 0; i < 30; i++) {
+    const id = `55555555-5555-4555-8555-${String(i + 1).padStart(12, '0')}`;
+    writeDb(id, baseSec + 800 + i);
+    records.set(id, {
+      id,
+      metadata: { parentConversationId: seededDeepRoot },
+      annotations: { title: `Burst Sub ${i}` },
+      state: { runState: 'RUN_STATE_IDLE' },
+    });
+  }
+  getCalls.length = 0;
+  const pass2 = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-v211',
+    limit: 20,
+    timeoutMs: 10_000,
+    foregroundCapMs: 200,
+    env,
+    stateDir: fixture.stateDir,
+    listState,
+    concurrency: 1,
+  });
+  assert.equal(getCalls[0], seededDeepRoot, 'knownRootIds must be queried FIRST ahead of new subagent bursts');
+  assert.ok(pass2.conversations.some(c => c.conversation_id === seededDeepRoot), 'known root must never be dropped on subagent burst');
+
+  // 3. Stalled subagent enters timeoutBackoffCache on timeout and is skipped on the immediate next pass;
+  //    consecutive timeouts bail out early (backedOff: true, remaining: 0) instead of looping forever.
+  perSubDelayMs = 0;
+  writeDb(stalledSubId, baseSec + 999);
+  const stalledSub2 = '33333333-3333-4333-8333-000000000002';
+  writeDb(stalledSub2, baseSec + 998);
+  records.set(stalledSub2, {
+    id: stalledSub2,
+    metadata: { parentConversationId: seededDeepRoot },
+    annotations: { title: 'Recovered Sub 2' },
+    state: { runState: 'RUN_STATE_IDLE' },
+  });
+  assert.equal(stallSub, true);
+  // Make stalledSubId time out in backfill -> enters timeoutBackoffCache -> next pass skips it with 0 RPCs!
+  const timedOutBackfill = await backfillAntigravityDiskIndex({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-v211',
+    listState,
+    maxProbes: 5,
+    yieldMs: 0,
+    maxConsecutiveTimeouts: 1,
+  });
+  assert.equal(timedOutBackfill.backedOff, true, 'consecutive timeouts must bail out early');
+  assert.equal(timedOutBackfill.remaining, 0);
+  assert.equal(listState.timeoutBackoffCache.has(stalledSubId), true, 'timed-out uncached candidate must enter timeoutBackoffCache');
+
+  getCalls.length = 0;
+  await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-v211',
+    limit: 20,
+    timeoutMs: 10_000,
+    foregroundCapMs: 250,
+    env,
+    stateDir: fixture.stateDir,
+    listState,
+    concurrency: 1,
+  });
+  assert.equal(getCalls.includes(stalledSubId), false, 'fresh timeoutBackoffCache entry must be skipped on the next pass');
+
+  // Clear stall and recover stalledSubId so backfill classifies every remaining file.
+  stallSub = false;
+  listState.timeoutBackoffCache.clear();
+  records.set(stalledSubId, {
+    id: stalledSubId,
+    metadata: { parentConversationId: seededDeepRoot },
+    annotations: { title: 'Recovered Sub' },
+    state: { runState: 'RUN_STATE_IDLE' },
+  });
+
+  // Backfill classifies ALL remaining disk files sequentially while honoring waitForIdle!
+  let idleChecks = 0;
+  let remaining = 1;
+  const attemptedIds = new Set();
+  while (remaining > 0) {
+    const step = await backfillAntigravityDiskIndex({
+      lsAddress: server.lsAddress,
+      csrfToken: 'tok-v211',
+      listState,
+      attemptedIds,
+      maxProbes: 40,
+      yieldMs: 0,
+      waitForIdle: async () => { idleChecks++; },
+    });
+    remaining = step.remaining;
+  }
+  assert.ok(idleChecks >= 35, 'backfill must honor waitForIdle before each RPC');
+  assert.equal(listState.knownRootIds.has(unseededDeepRoot), true, 'backfill must discover deep unseeded root');
+  assert.equal(listState.subagentIds.size, 72, 'backfill must classify all 40 + 30 + 2 subagents');
+
+  // 4. Warm pass after backfill: queries ONLY the 2 live roots with 0 warnings!
+  getCalls.length = 0;
+  const warm = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-v211',
+    limit: 20,
+    env,
+    stateDir: fixture.stateDir,
+    listState,
+  });
+  assert.deepEqual(getCalls.sort(), [seededDeepRoot, unseededDeepRoot].sort());
+  assert.deepEqual(warm.conversations.map(c => c.conversation_id), [seededDeepRoot, unseededDeepRoot]);
+  assert.deepEqual(warm.warnings, []);
+
+  // 5. probeAntigravityLsHealth stays on GetConversation when boundConversationsDir is set, even if preferDiskIndexUntil expired!
+  listState.preferDiskIndexUntil = 0;
+  const listBeforeHealth = listCalls;
+  assert.equal(
+    await probeAntigravityLsHealth({ lsAddress: server.lsAddress, csrfToken: 'tok-v211', timeoutMs: 1_000, listState }),
+    true,
+  );
+  assert.equal(listCalls, listBeforeHealth, 'boundConversationsDir must keep health probes on GetConversation without reverting to ListConversations');
 });

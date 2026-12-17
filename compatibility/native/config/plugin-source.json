@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "multi-agent-bridge",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, Google Antigravity, and OpenCode conversations.",
   "author": {
     "name": "KeeVeeG",

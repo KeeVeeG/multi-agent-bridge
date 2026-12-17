@@ -7,6 +7,8 @@ import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { diagEvent, readDiagnosticEvents, resetDiagnosticsCache, runWithDiagContext } from '../lib/diagnostics.mjs';
+import { inquire, startCall } from '../lib/call-time.mjs';
+import { sendErrorText } from '../lib/outcome.mjs';
 import { withStateLockAsync } from '../lib/state-lock.mjs';
 import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
 import { canonicalClaudeSocket, resolveClaudeCaller, resolveClaudeSession, sendToClaude, probeClaudeInbox } from '../lib/providers/claude/sessions.mjs';
@@ -987,4 +989,55 @@ test('real non-optional Codex daemon and Desktop failures log explicit reasons, 
   assert.equal(codexEvents.find(ev => ev.detail === 'desktop_endpoint_gone')?.reason, 'route_unavailable');
   assert.equal(codexEvents.find(ev => ev.detail === 'desktop_reply_timeout' || ev.detail === 'desktop_connect_timeout')?.reason, 'route_unverified');
   assert.equal(codexEvents.some(ev => ev.reason === 'internal_error'), false, `real Codex failures must never log internal_error: ${JSON.stringify(codexEvents)}`);
+});
+
+test('v2.1.1: Desktop pipe ATTEMPT_TIMEOUT/BRIDGE_DEADLINE classification, pre-write close reason, and deduplicated sendErrorText', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  const stateDir = path.join(fixture.root, 'v211-desktop-diag');
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const diagEnv = { MULTI_AGENT_BRIDGE_LOG: 'warn' };
+
+  // 1. inquire ATTEMPT_TIMEOUT racing desktop timer logs DESKTOP_TIMEOUT (route_unverified), NEVER ABORT_ERR (cancelled)!
+  const stalledDesktop = await mockPipe(t, { framed: true, onMessage() { /* intentionally silent */ } });
+  await assert.rejects(
+    runWithDiagContext({ stateDir, env: diagEnv, comp: 'service', op: 'list_conversations', app: 'codex' }, () =>
+      inquire(attempt => listCodexTools(stalledDesktop.pipePath, { signal: attempt.signal, timeoutMs: attempt.timeoutMs }), { attempts: 1, attemptMs: 120 })),
+  );
+
+  // 2. Call deadline logs BRIDGE_DEADLINE (deadline), NEVER ABORT_ERR!
+  const deadlineCall = startCall({ deadlineMs: 120 });
+  t.after(() => deadlineCall.dispose());
+  await assert.rejects(
+    runWithDiagContext({ stateDir, env: diagEnv, comp: 'service', op: 'list_conversations', app: 'codex' }, () =>
+      listCodexTools(stalledDesktop.pipePath, { signal: deadlineCall.signal, timeoutMs: 5_000 })),
+    { code: 'BRIDGE_DEADLINE' },
+  );
+
+  // 3. Pre-write early close carries explicit reason: 'route_unavailable' (not untagged internal_error).
+  const dropDesktop = await mockPipe(t, { framed: true, onMessage(_msg, socket) { socket.destroy(); } });
+  await assert.rejects(
+    listCodexTools(dropDesktop.pipePath, { timeoutMs: 2_000 }),
+    error => error.reason === 'route_unavailable',
+  );
+
+  const pipeEvents = readDiagnosticEvents({ stateDir, limit: 100 }).filter(ev => ev.comp === 'codex' && ev.phase === 'pipe_rpc');
+  assert.ok(pipeEvents.some(ev => ev.err_code === 'DESKTOP_TIMEOUT' && ev.reason === 'route_unverified'), `expected DESKTOP_TIMEOUT span; saw ${JSON.stringify(pipeEvents)}`);
+  assert.ok(pipeEvents.some(ev => ev.err_code === 'BRIDGE_DEADLINE' && ev.reason === 'deadline'), `expected BRIDGE_DEADLINE span; saw ${JSON.stringify(pipeEvents)}`);
+  assert.equal(pipeEvents.some(ev => ev.reason === 'cancelled' || ev.err_code === 'ABORT_ERR'), false, `timeouts must never log cancelled/ABORT_ERR; saw ${JSON.stringify(pipeEvents)}`);
+
+  // 4. sendErrorText does not duplicate "The message may already have arrived." when markDeliveryUnknown already appended it.
+  const deduped = sendErrorText(
+    'Codex Desktop did not answer before the local request timeout. The message may already have arrived.',
+    { delivered: 'unknown', retry: 'inspect', reason: 'delivery_unconfirmed' },
+  );
+  assert.equal(deduped.match(/may (?:already )?have arrived/gi)?.length, 1, `unexpected duplication: ${deduped}`);
+  assert.match(deduped, /Check the receiving conversation and list_deliveries before sending again\.$/);
+
+  const withoutPrefix = sendErrorText(
+    'Antigravity host did not confirm delivery in time.',
+    { delivered: 'unknown', retry: 'inspect', reason: 'delivery_unconfirmed' },
+  );
+  assert.equal(withoutPrefix.match(/may (?:already )?have arrived/gi)?.length, 1);
+  assert.match(withoutPrefix, /The message may have arrived; check the receiving conversation and list_deliveries before sending again\.$/);
 });

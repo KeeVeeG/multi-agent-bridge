@@ -115,6 +115,7 @@ export function errorOutcome(error) {
 
 const NOT_SENT = /\b(?:message not sent|no message was sent|nothing was sent|no new send was made)\b/i;
 const INSPECT_ADVICE = /\blist_deliveries\b/;
+const MAY_HAVE_ARRIVED = /\bThe message may (?:already )?have arrived\b/i;
 
 /** Make a send error's text agree with its outcome: say plainly whether the message went out. */
 export function sendErrorText(message, result) {
@@ -124,7 +125,9 @@ export function sendErrorText(message, result) {
   }
   if (result.delivered === false && !NOT_SENT.test(text)) return `Message not sent. ${text}`;
   if (result.delivered === 'unknown' && !INSPECT_ADVICE.test(text)) {
-    return `${text} The message may have arrived; check the receiving conversation and list_deliveries before sending again.`;
+    return MAY_HAVE_ARRIVED.test(text)
+      ? `${text} Check the receiving conversation and list_deliveries before sending again.`
+      : `${text} The message may have arrived; check the receiving conversation and list_deliveries before sending again.`;
   }
   return text;
 }

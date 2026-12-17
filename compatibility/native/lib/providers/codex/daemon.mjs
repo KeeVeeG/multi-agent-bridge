@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { FrameDecoder, encodeClose, encodePong, encodeText, upgradeRequest } from './ws-jsonrpc.mjs';
 import { resolveCodexExecutable } from './binary.mjs';
-import { beforeWrite, cancelledError, isCancelledError, monotonicNow, throwIfAborted } from '../../call-time.mjs';
+import { beforeWrite, cancelledError, isCancelledError, monotonicNow, stopError, throwIfAborted } from '../../call-time.mjs';
 import { scrubChildEnv } from '../../child-env.mjs';
 import { classifyStderr, diagSpan, hashRef } from '../../diagnostics.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../../node-debug.mjs';
@@ -47,6 +47,7 @@ export class DaemonUnavailableError extends Error {
 }
 
 export const NOT_RUNNING_MESSAGE = 'No Codex daemon is running; `codex app-server daemon start` starts one. The bridge never starts it.';
+const DAEMON_NOT_RUNNING_RE = /connection refused|no such file or directory|cannot find the file|os error (?:2|61|111|10050|10054|10061)\b/i;
 /** An open proxy exited abnormally, or the server indicated an internal error, restart or temporary outage. */
 export const ABNORMAL_CLOSE = 'DAEMON_ABNORMAL_CLOSE';
 const CMD_SHIM_MESSAGE = 'MULTI_AGENT_BRIDGE_CODEX_BIN must point to a native Codex .exe, not a script or another file.';
@@ -163,7 +164,21 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
         }
       }
 
-      function onAbort() { fail(cancelledError()); }
+      function onAbort() {
+        const reasonCode = signal?.reason?.code;
+        if (reasonCode === 'ATTEMPT_TIMEOUT') {
+          if (!opened && !closed) openSpan.annotate({ err_code: 'DAEMON_TIMEOUT', reason: 'route_unverified', detail: 'daemon_open_timeout' });
+          fail(Object.assign(new DaemonUnavailableError('The Codex daemon did not answer the connection attempt.'),
+            { code: 'DAEMON_TIMEOUT' }));
+          return;
+        }
+        if (reasonCode === 'BRIDGE_DEADLINE') {
+          if (!opened && !closed) openSpan.annotate({ err_code: 'BRIDGE_DEADLINE', reason: 'deadline', detail: 'daemon_open_timeout' });
+          fail(stopError(signal));
+          return;
+        }
+        fail(cancelledError());
+      }
       signal?.addEventListener('abort', onAbort, { once: true });
 
       function write(buffer) {
@@ -210,15 +225,17 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
               resolve: undefined,
               reject: undefined,
               onFail(err) {
-                const reason = err?.reason
-                  ?? (err?.code === 'DAEMON_TIMEOUT' ? 'route_unverified'
-                    : err instanceof DaemonUnavailableError ? 'route_unavailable'
-                    : (!isCancelledError(err) && err?.code !== 'BRIDGE_DEADLINE' ? 'route_unavailable' : undefined));
+                const reason = (entry.mutating && entry.written)
+                  ? 'delivery_unconfirmed'
+                  : (err?.reason
+                    ?? (err?.code === 'DAEMON_TIMEOUT' ? 'route_unverified'
+                      : err instanceof DaemonUnavailableError ? 'route_unavailable'
+                      : (!isCancelledError(err) && err?.code !== 'BRIDGE_DEADLINE' ? 'route_unavailable' : undefined)));
                 rpcSpan.annotate({
                   wrote: entry.written,
                   ...(reason ? { reason } : {}),
                   ...(typeof err?.code === 'string' ? { err_code: err.code } : {}),
-                  detail: err?.code === 'DAEMON_TIMEOUT' ? 'daemon_rpc_timeout'
+                  detail: (err?.code === 'DAEMON_TIMEOUT' || err?.code === 'BRIDGE_DEADLINE') ? 'daemon_rpc_timeout'
                     : err?.code === ABNORMAL_CLOSE ? 'daemon_abnormal_close'
                     : 'daemon_connection_closed',
                 });
@@ -241,11 +258,40 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
               },
             };
             const timer = setTimeout(() => {
-              rpcSpan.annotate({ wrote: entry.written, err_code: 'DAEMON_TIMEOUT', reason: 'route_unverified', detail: 'daemon_rpc_timeout' });
+              rpcSpan.annotate({
+                wrote: entry.written,
+                err_code: 'DAEMON_TIMEOUT',
+                reason: mutating && entry.written ? 'delivery_unconfirmed' : 'route_unverified',
+                detail: 'daemon_rpc_timeout',
+              });
               fail(Object.assign(new Error('Codex daemon did not answer before the local request timeout.'),
                 { code: 'DAEMON_TIMEOUT' }));
             }, limit);
-            const onRequestAbort = () => fail(cancelledError());
+            const onRequestAbort = () => {
+              const reasonCode = requestSignal?.reason?.code;
+              if (reasonCode === 'ATTEMPT_TIMEOUT') {
+                rpcSpan.annotate({
+                  wrote: entry.written,
+                  err_code: 'DAEMON_TIMEOUT',
+                  reason: mutating && entry.written ? 'delivery_unconfirmed' : 'route_unverified',
+                  detail: 'daemon_rpc_timeout',
+                });
+                fail(Object.assign(new Error('Codex daemon did not answer before the local request timeout.'),
+                  { code: 'DAEMON_TIMEOUT' }));
+                return;
+              }
+              if (reasonCode === 'BRIDGE_DEADLINE') {
+                rpcSpan.annotate({
+                  wrote: entry.written,
+                  err_code: 'BRIDGE_DEADLINE',
+                  reason: mutating && entry.written ? 'delivery_unconfirmed' : 'deadline',
+                  detail: 'daemon_rpc_timeout',
+                });
+                fail(stopError(requestSignal));
+                return;
+              }
+              fail(cancelledError());
+            };
             const done = () => { clearTimeout(timer); requestSignal?.removeEventListener('abort', onRequestAbort); };
             entry.resolve = value => { done(); rpcSpan.annotate({ wrote: entry.written }); resolve(value); };
             entry.reject = error => { done(); rpcSpan.annotate({ wrote: entry.written }); reject(error); };
@@ -355,7 +401,7 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
           const stderrClass = classifyStderr(stderr);
           const openDetail = /permission denied|access is denied|os error (?:5|13)\b/i.test(stderr) ? 'daemon_access_denied'
             : /SUN_LEN|socket path (?:is )?too long/i.test(stderr) ? 'daemon_socket_too_long'
-            : (/failed to connect/i.test(stderr) && /connection refused|no such file or directory|cannot find the file|os error (?:2|61|111|10061)\b/i.test(stderr)) ? 'daemon_not_running'
+            : (/failed to connect/i.test(stderr) && DAEMON_NOT_RUNNING_RE.test(stderr)) ? 'daemon_not_running'
             : 'daemon_unreachable';
           if (openDetail === 'daemon_not_running' && optional) {
             openSpan.annotate({
@@ -383,7 +429,7 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
         // The diagnostic itself never leaves this process: it can name private paths.
         const detail = /SUN_LEN|socket path (?:is )?too long/i.test(stderr)
           ? 'The Codex daemon socket path is too long. Choose a shorter CODEX_HOME.'
-          : /failed to connect/i.test(stderr) && /connection refused|no such file or directory|cannot find the file|os error (?:2|61|111|10061)\b/i.test(stderr) ? NOT_RUNNING_MESSAGE
+          : /failed to connect/i.test(stderr) && DAEMON_NOT_RUNNING_RE.test(stderr) ? NOT_RUNNING_MESSAGE
           : 'The Codex daemon is not reachable. Check its status in the intended Codex environment.';
         fail(new DaemonUnavailableError(detail));
       });

@@ -650,7 +650,7 @@ export async function doctor(context, config, state = {}) {
     readDaemonVersions({ env: config.env, signal, timeoutMs: 2000, ...(config.daemonVersion ?? {}) }),
     // A slower Desktop build needs seconds for one discovery; a shorter wait would report a healthy app as stalled.
     selectDesktopHost([current, ...hosts],
-      { ...config, desktop: { catalogMs: 1500, listMs: 5000, budgetMs: 8000, ...config.desktop } }, signal),
+      { ...config, desktop: { catalogMs: 3500, listMs: 6000, budgetMs: 12000, ...config.desktop } }, signal),
   ]);
   throwIfStopped(signal);
   if (daemon.threads) {

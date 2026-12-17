@@ -1329,7 +1329,7 @@
     await refresh(); initialLoad = true;
   } else {
     try {
-      const result = await rpc('ui/initialize', { appInfo: { name: 'multi-agent-bridge-panel', version: '2.1.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
+      const result = await rpc('ui/initialize', { appInfo: { name: 'multi-agent-bridge-panel', version: '2.1.1' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
       theme(result.hostContext); hostComposer(result.hostContext); notify('ui/notifications/initialized', {});
       await refresh(false, await waitForInitialPanel());
       initialLoad = true;

@@ -20,6 +20,7 @@ import {
   startAntigravityHostServer,
 } from '../lib/providers/antigravity/host.mjs';
 import { createAntigravityListState, probeAntigravityLsHealth } from '../lib/providers/antigravity/client.mjs';
+import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
 import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
 import { currentTraceId, hashRef, readDiagnosticEvents, resetDiagnosticsCache, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { runAntigravityHostSidecar } from '../scripts/antigravity-host.mjs';
@@ -1918,4 +1919,279 @@ test('Antigravity host coalescedList does not join a shorter-budgetMs in-flight 
   assert.equal(r1.conversations[0].conversation_id, 'conv-budget-1');
   assert.equal(r2.conversations[0].conversation_id, 'conv-budget-2');
   assert.equal(r3.conversations[0].conversation_id, 'conv-budget-2');
+});
+
+test('v2.1.1: /health version mismatch detection, backgroundIndex backfill on host, and single transient liveness timeout stays debug', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  const pkgVersion = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
+  // 1. Live host /health returns runtimeVersion; matching host emits NO antigravity_host_version warning.
+  const appData = path.join(fixture.root, 'bg-app');
+  const convDir = path.join(appData, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const baseSec = Math.floor(Date.now() / 1000) - 500;
+  const rootId = '66666666-6666-4666-8666-000000000001';
+  const deepRootId = '66666666-6666-4666-8666-000000000002';
+  const writeDb = (id, sec) => {
+    const file = path.join(convDir, `${id}.db`);
+    fs.writeFileSync(file, '');
+    fs.utimesSync(file, sec, sec);
+  };
+  writeDb(deepRootId, baseSec + 1);
+  for (let i = 0; i < 34; i++) {
+    writeDb(`77777777-7777-4777-8777-${String(i + 1).padStart(12, '0')}`, baseSec + 10 + i);
+  }
+  writeDb(rootId, baseSec + 100);
+
+  let getCount = 0;
+  const ls = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        getCount++;
+        const id = body.conversationId;
+        if (id === rootId || id === deepRootId) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            conversation: {
+              id,
+              annotations: { title: id === rootId ? 'Top Root' : 'Deep Root' },
+              state: { runState: 'RUN_STATE_IDLE', updateTime: id === rootId ? '2026-12-17T02:00:00Z' : '2026-12-17T01:00:00Z' },
+            },
+          }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversation: {
+            id,
+            metadata: { parentConversationId: rootId },
+            annotations: { title: 'Sub' },
+            state: { runState: 'RUN_STATE_IDLE' },
+          },
+        }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations: [] }));
+    });
+  });
+  await new Promise(resolve => ls.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => ls.close(resolve)));
+  const lsAddress = `127.0.0.1:${ls.address().port}`;
+  const csrfToken = 'csrf-v211-host';
+
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress,
+    csrfToken,
+    binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+    env: { ...process.env, ANTIGRAVITY_LS_ADDRESS: lsAddress, ANTIGRAVITY_APP_DATA_DIR: appData },
+    backgroundIndex: true,
+  });
+  t.after(() => host.close());
+
+  const probed = await probeAntigravityHost({ stateDir: fixture.stateDir, env: {} });
+  assert.equal(probed.reachable, true);
+  assert.equal(probed.hostVersion, pkgVersion);
+
+  const matchingDoc = await antigravityProvider.doctor(
+    { signal: undefined },
+    { stateDir: fixture.stateDir, env: {} },
+    { who: { kind: 'codex', transport: 'desktop', threadId: 't1' } },
+  );
+  assert.equal(matchingDoc.checks.some(c => c.name === 'antigravity_host_version'), false);
+
+  // 1b. SemVer build metadata (+codex.<build>) matches the same base version with NO false version_mismatch!
+  const buildMetaDoc = await antigravityProvider.doctor(
+    { signal: undefined },
+    {
+      stateDir: fixture.stateDir,
+      env: {},
+      antigravity: {
+        probe: async () => ({
+          configured: true,
+          reachable: true,
+          mode: 'host',
+          hostVersion: `${pkgVersion.split('+')[0]}+codex.20261217000000`,
+          binaryAvailable: true,
+          detail: 'ok',
+        }),
+      },
+    },
+    { who: { kind: 'codex', transport: 'desktop', threadId: 't1' } },
+  );
+  assert.equal(buildMetaDoc.checks.some(c => c.name === 'antigravity_host_version'), false);
+
+  // 2. Older or pre-2.1.1 host triggers antigravity_host_version warning with version_mismatch!
+  for (const staleVersion of ['2.0.0', null]) {
+    const staleDoc = await antigravityProvider.doctor(
+      { signal: undefined },
+      {
+        stateDir: fixture.stateDir,
+        env: {},
+        antigravity: {
+          probe: async () => ({
+            configured: true,
+            reachable: true,
+            mode: 'host',
+            hostVersion: staleVersion,
+            binaryAvailable: true,
+            detail: 'ok',
+          }),
+        },
+      },
+      { who: { kind: 'codex', transport: 'desktop', threadId: 't1' } },
+    );
+    const check = staleDoc.checks.find(c => c.name === 'antigravity_host_version');
+    assert.equal(check?.status, 'warning');
+    assert.equal(check?.reason, 'version_mismatch');
+  }
+
+  // 3. backgroundIndex: warmList + subsequent /list resolves both top and deep roots cleanly
+  //    AND detached background indexing writes ZERO debug ls_rpc spans under default warn level!
+  await host.warmList();
+  const listed = await listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 10 });
+  assert.deepEqual(listed.conversations.map(c => c.conversation_id), [rootId, deepRootId]);
+  assert.ok(getCount > 0);
+  await delay(350);
+  const bgDiagEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, limit: 100 })
+    .filter(e => e.phase === 'ls_rpc' && e.lvl === 'debug');
+  assert.equal(bgDiagEvents.length, 0, `background indexer must run outside request ALS context with 0 debug ls_rpc flushes; saw ${JSON.stringify(bgDiagEvents)}`);
+  await host.close();
+
+  // 3b. Sidecar dedup_existing detects a legacy pre-2.1.1 host (no version field on /health) and logs version_mismatch!
+  const legacyStateDir = path.join(fixture.root, 'legacy-dedup-state');
+  fs.mkdirSync(legacyStateDir, { recursive: true, mode: 0o700 });
+  const legacyGen = crypto.randomUUID();
+  const legacyToken = crypto.randomBytes(16).toString('hex');
+  const legacyPsk = Buffer.from(legacyToken, 'hex');
+  const legacyServer = https.createServer({
+    minVersion: 'TLSv1.2',
+    maxVersion: 'TLSv1.2',
+    ciphers: 'PSK-AES128-GCM-SHA256',
+    secureOptions: crypto.constants.SSL_OP_NO_TICKET,
+    pskCallback: (_sock, id) => (id === legacyGen ? legacyPsk : null),
+  }, (req, res) => {
+    req.resume();
+    req.on('end', () => {
+      const body = Buffer.from(JSON.stringify({ ok: true, pid: process.pid, binaryAvailable: true, lsReachable: true }));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': body.length });
+      res.end(body);
+    });
+  });
+  await new Promise(resolve => legacyServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => legacyServer.close(resolve)));
+  const legacyLsKey = crypto.createHmac('sha256', csrfToken).update(lsAddress).digest('hex').slice(0, 16);
+  fs.writeFileSync(path.join(legacyStateDir, 'antigravity-host.json'), JSON.stringify({
+    schemaVersion: 1,
+    pid: process.pid,
+    port: legacyServer.address().port,
+    generation: legacyGen,
+    token: legacyToken,
+    publishedAt: Date.now(),
+    lsKey: legacyLsKey,
+    hosts: [],
+  }));
+  const dedupStderr = new PassThrough();
+  let dedupText = '';
+  dedupStderr.setEncoding('utf8').on('data', chunk => { dedupText += chunk; });
+  const dedupCode = await runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: legacyStateDir,
+      MULTI_AGENT_BRIDGE_LOG: 'warn',
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    },
+    argv: [],
+    stdin: new PassThrough(),
+    stderr: dedupStderr,
+  });
+  assert.equal(dedupCode, 0);
+  assert.match(dedupText, /older than/i);
+  const dedupEvents = readDiagnosticEvents({ stateDir: legacyStateDir, limit: 20 });
+  assert.ok(dedupEvents.some(e => e.op === 'host_start' && e.detail === 'dedup_existing' && e.reason === 'version_mismatch'));
+
+  // 4. Sidecar liveness: single transient timeout logs at debug (0 warn events on default warn level),
+  //    2nd consecutive timeout logs at warn with consecutive_timeouts: 2!
+  const livenessStateDir = path.join(fixture.root, 'liveness-warn-state');
+  fs.mkdirSync(livenessStateDir, { recursive: true, mode: 0o700 });
+  let healthAttempts = 0;
+  const timers = new Set();
+  const flakyLs = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        // First 3 attempts hang (causes 1st tick timeout + 2nd tick timeout), then recover on 4th+.
+        healthAttempts++;
+        if (healthAttempts <= 3) {
+          const timer = setTimeout(() => { if (!res.destroyed && !res.writableEnded) res.end('{}'); }, 30_000);
+          timer.unref?.();
+          timers.add(timer);
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversations: [] }));
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        if (healthAttempts <= 3) {
+          const timer = setTimeout(() => { if (!res.destroyed && !res.writableEnded) res.end('{}'); }, 30_000);
+          timer.unref?.();
+          timers.add(timer);
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'not_found' }));
+        return;
+      }
+      res.writeHead(404).end('{}');
+    });
+  });
+  await new Promise(resolve => flakyLs.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const timer of timers) clearTimeout(timer);
+    return new Promise(resolve => flakyLs.close(resolve));
+  });
+
+  const stdin = new PassThrough();
+  const stderr = new PassThrough();
+  const sidecarDone = runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: livenessStateDir,
+      MULTI_AGENT_BRIDGE_LOG: 'warn',
+      ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${flakyLs.address().port}`,
+      ANTIGRAVITY_CSRF_TOKEN: 'csrf-flaky-liveness',
+    },
+    argv: ['--exit-on-stdin-close'],
+    stdin,
+    stderr,
+    livenessIntervalMs: 80,
+    livenessTimeoutMs: 70,
+    livenessFailureLimit: 3,
+  });
+
+  // Wait until at least 2 consecutive liveness timeouts have occurred, then close cleanly via stdin EOF.
+  const waitUntil = Date.now() + 4000;
+  while (Date.now() < waitUntil) {
+    const events = readDiagnosticEvents({ stateDir: livenessStateDir, limit: 50 })
+      .filter(e => e.comp === 'ag_host' && e.op === 'host_liveness');
+    if (events.length >= 1) break;
+    await delay(40);
+  }
+  stdin.end();
+  const code = await sidecarDone;
+  assert.equal(code, 0);
+
+  const livenessWarns = readDiagnosticEvents({ stateDir: livenessStateDir, limit: 50 })
+    .filter(e => e.comp === 'ag_host' && e.op === 'host_liveness');
+  assert.ok(livenessWarns.length >= 1, 'repeated consecutive transient timeouts must emit a warn event');
+  assert.ok(
+    livenessWarns.every(e => e.counts?.consecutive_timeouts >= 2),
+    `first isolated transient timeout must stay debug (never warn); saw ${JSON.stringify(livenessWarns)}`,
+  );
 });

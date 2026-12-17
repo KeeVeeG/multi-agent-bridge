@@ -1,6 +1,6 @@
 {
   "name": "multi-agent-bridge",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, Google Antigravity, and OpenCode conversations.",
   "author": {
     "name": "KeeVeeG",
@@ -34,7 +34,7 @@
       "command": "node",
       "args": [
         "${CLAUDE_PLUGIN_ROOT}/scripts/mcp.mjs",
-        "--plugin-version=2.1.0"
+        "--plugin-version=2.1.1"
       ],
       "env": {
         "CLAUDE_CODE_MESSAGING_SOCKET": "${CLAUDE_CODE_MESSAGING_SOCKET:-}",

@@ -16,6 +16,9 @@ import { readBoundedJson } from '../lib/state-files.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
 import { findLiveAntigravityHostForLs, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 
+const runtimeVersion = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+const baseVersion = value => (typeof value === 'string' && value ? value.split('+')[0] : null);
+const runtimeBaseVersion = baseVersion(runtimeVersion);
 const MAX_CONFIG_BYTES = 65_536;
 const STAGED_MCP_CONFIG_URL = new URL('../config/mcp-source.json', import.meta.url);
 const PINNED_SIDECAR_KEYS = [
@@ -25,7 +28,7 @@ const PINNED_SIDECAR_KEYS = [
 ];
 const LOG_CONFIG_RE = /^(off|error|warn|info|debug)(,stderr)?$/i;
 const DEFAULT_LIVENESS_INTERVAL_MS = 30_000;
-const DEFAULT_LIVENESS_TIMEOUT_MS = 4_000;
+const DEFAULT_LIVENESS_TIMEOUT_MS = 6_000;
 const DEFAULT_LIVENESS_FAILURE_LIMIT = 3;
 
 function readPinnedSidecarEnv(configUrl = STAGED_MCP_CONFIG_URL) {
@@ -135,6 +138,8 @@ export async function runAntigravityHostSidecar({
       stateDir = defaultStateDir({ env: effectiveEnv });
       const existing = await findLiveAntigravityHostForLs({ stateDir, lsAddress, csrfToken });
       if (existing) {
+        const existingBase = baseVersion(existing.version);
+        const versionMismatch = existingBase !== runtimeBaseVersion;
         diagEvent({
           comp: 'ag_host',
           op: 'host_start',
@@ -142,8 +147,12 @@ export async function runAntigravityHostSidecar({
           ok: true,
           detail: 'dedup_existing',
           host_pid: existing.pid,
+          ...(versionMismatch ? { reason: 'version_mismatch', lvl: 'warn' } : {}),
         }, { stateDir, env: effectiveEnv, stderr });
-        logError.write(`Antigravity bridge host is already running for this Language Server (pid ${existing.pid}, port ${existing.port}).\n`);
+        const versionNote = versionMismatch
+          ? ` Warning: the running host is ${existingBase ?? `older than ${runtimeBaseVersion}`}, while this script is ${runtimeBaseVersion}; stop pid ${existing.pid} and restart to upgrade.`
+          : '';
+        logError.write(`Antigravity bridge host is already running for this Language Server (pid ${existing.pid}, port ${existing.port}).${versionNote}\n`);
         return 0;
       }
       host = await startAntigravityHostServer({
@@ -152,6 +161,7 @@ export async function runAntigravityHostSidecar({
         csrfToken,
         env: effectiveEnv,
         unref: false,
+        backgroundIndex: true,
       });
       diagEvent({
         comp: 'ag_host',
@@ -182,6 +192,7 @@ export async function runAntigravityHostSidecar({
       let stopping = false;
       let probing = false;
       let consecutiveFailures = 0;
+      let consecutiveTimeouts = 0;
       let probeController = null;
       let livenessTimer = null;
 
@@ -225,6 +236,7 @@ export async function runAntigravityHostSidecar({
           try {
             await host.checkLsHealth(probeController.signal, livenessTimeoutMs);
             consecutiveFailures = 0;
+            consecutiveTimeouts = 0;
           } catch (error) {
             if (stopping) return;
             const reason = reasonOf(error);
@@ -234,6 +246,7 @@ export async function runAntigravityHostSidecar({
               error?.reason === 'protocol_incompatible'
             ) {
               consecutiveFailures++;
+              consecutiveTimeouts = 0;
               diagEvent({
                 comp: 'ag_host',
                 op: 'host_liveness',
@@ -248,14 +261,18 @@ export async function runAntigravityHostSidecar({
                 shutdown('ls_unreachable');
               }
             } else {
+              consecutiveTimeouts++;
               diagEvent({
                 comp: 'ag_host',
                 op: 'host_liveness',
                 app: 'antigravity',
                 ok: false,
-                lvl: 'warn',
+                lvl: consecutiveTimeouts >= 2 ? 'warn' : 'debug',
                 reason,
-                counts: { consecutive_failures: consecutiveFailures },
+                counts: {
+                  consecutive_failures: consecutiveFailures,
+                  consecutive_timeouts: consecutiveTimeouts,
+                },
               }, { stateDir, env: effectiveEnv, stderr });
             }
           } finally {

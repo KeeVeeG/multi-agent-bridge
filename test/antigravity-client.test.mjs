@@ -1456,7 +1456,6 @@ test('v2.1.1: knownRootIds-first, caller-hook seeding, foreground cap, timeoutBa
 
   // 3. Stalled subagent enters timeoutBackoffCache on timeout and is skipped on the immediate next pass;
   //    consecutive timeouts bail out early (backedOff: true, remaining: 0) instead of looping forever.
-  perSubDelayMs = 0;
   writeDb(stalledSubId, baseSec + 999);
   const stalledSub2 = '33333333-3333-4333-8333-000000000002';
   writeDb(stalledSub2, baseSec + 998);
@@ -1480,13 +1479,14 @@ test('v2.1.1: knownRootIds-first, caller-hook seeding, foreground cap, timeoutBa
   assert.equal(timedOutBackfill.remaining, 0);
   assert.equal(listState.timeoutBackoffCache.has(stalledSubId), true, 'timed-out uncached candidate must enter timeoutBackoffCache');
 
+  // Keep perSubDelayMs > 0 during foreground skip-check so plenty of uncached subagents remain for backfill below.
   getCalls.length = 0;
   await listAntigravityConversationsDirect({
     lsAddress: server.lsAddress,
     csrfToken: 'tok-v211',
     limit: 20,
     timeoutMs: 10_000,
-    foregroundCapMs: 250,
+    foregroundCapMs: 120,
     env,
     stateDir: fixture.stateDir,
     listState,
@@ -1494,7 +1494,8 @@ test('v2.1.1: knownRootIds-first, caller-hook seeding, foreground cap, timeoutBa
   });
   assert.equal(getCalls.includes(stalledSubId), false, 'fresh timeoutBackoffCache entry must be skipped on the next pass');
 
-  // Clear stall and recover stalledSubId so backfill classifies every remaining file.
+  // Clear stall and per-subagent delay so backfill classifies every remaining file rapidly.
+  perSubDelayMs = 0;
   stallSub = false;
   listState.timeoutBackoffCache.clear();
   records.set(stalledSubId, {
@@ -1504,8 +1505,9 @@ test('v2.1.1: knownRootIds-first, caller-hook seeding, foreground cap, timeoutBa
     state: { runState: 'RUN_STATE_IDLE' },
   });
 
-  // Backfill classifies ALL remaining disk files sequentially while honoring waitForIdle!
+  // Backfill classifies ALL remaining disk files sequentially while honoring waitForIdle before every RPC!
   let idleChecks = 0;
+  let totalBackfillScanned = 0;
   let remaining = 1;
   const attemptedIds = new Set();
   while (remaining > 0) {
@@ -1518,9 +1520,11 @@ test('v2.1.1: knownRootIds-first, caller-hook seeding, foreground cap, timeoutBa
       yieldMs: 0,
       waitForIdle: async () => { idleChecks++; },
     });
+    totalBackfillScanned += step.scanned;
     remaining = step.remaining;
   }
-  assert.ok(idleChecks >= 35, 'backfill must honor waitForIdle before each RPC');
+  assert.ok(totalBackfillScanned >= 10, `expected backfill to classify remaining uncached files, scanned ${totalBackfillScanned}`);
+  assert.equal(idleChecks, totalBackfillScanned, 'backfill must invoke waitForIdle once before each RPC');
   assert.equal(listState.knownRootIds.has(unseededDeepRoot), true, 'backfill must discover deep unseeded root');
   assert.equal(listState.subagentIds.size, 72, 'backfill must classify all 40 + 30 + 2 subagents');
 

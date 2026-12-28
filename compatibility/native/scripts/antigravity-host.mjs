@@ -196,18 +196,48 @@ export async function runAntigravityHostSidecar({
         emitStartupCancelledStop();
         return 0;
       }
-      const existing = await findLiveAntigravityHostForLs({
-        stateDir,
-        lsAddress,
-        csrfToken,
-        signal: startupController.signal,
-      });
-      if (existing) {
-        detachStartupListeners();
-        return reportExistingHost(existing);
-      }
       let allowDedup = true;
       let busyAttempts = 0;
+      const waitBusyBackoff = async () => {
+        const baseMs = 250 + busyAttempts * 150;
+        busyAttempts++;
+        const jitteredMs = Math.max(250, Math.min(1000, Math.round(baseMs * (0.8 + Math.random() * 0.4))));
+        await delay(jitteredMs, undefined, { signal: startupController.signal });
+      };
+      const findLiveHostForStartup = async () => {
+        for (;;) {
+          if (startupController.signal.aborted) return { aborted: true, existing: null };
+          try {
+            return {
+              aborted: false,
+              existing: await findLiveAntigravityHostForLs({
+                stateDir,
+                lsAddress,
+                csrfToken,
+                signal: startupController.signal,
+              }),
+            };
+          } catch (findError) {
+            if (startupController.signal.aborted) throw findError;
+            if (findError?.reason !== 'state_busy' || busyAttempts >= STARTUP_STATE_BUSY_RETRIES) {
+              throw findError;
+            }
+            await waitBusyBackoff();
+          }
+        }
+      };
+
+      const initialCheck = await findLiveHostForStartup();
+      if (initialCheck.aborted) {
+        detachStartupListeners();
+        emitStartupCancelledStop();
+        return 0;
+      }
+      if (initialCheck.existing) {
+        detachStartupListeners();
+        return reportExistingHost(initialCheck.existing);
+      }
+
       for (;;) {
         if (startupController.signal.aborted) {
           detachStartupListeners();
@@ -229,15 +259,15 @@ export async function runAntigravityHostSidecar({
         } catch (startError) {
           if (startupController.signal.aborted) throw startError;
           if (startError?.duplicateLsKey === true && allowDedup) {
-            const existingAfterRace = await findLiveAntigravityHostForLs({
-              stateDir,
-              lsAddress,
-              csrfToken,
-              signal: startupController.signal,
-            });
-            if (existingAfterRace) {
+            const afterRace = await findLiveHostForStartup();
+            if (afterRace.aborted) {
               detachStartupListeners();
-              return reportExistingHost(existingAfterRace);
+              emitStartupCancelledStop();
+              return 0;
+            }
+            if (afterRace.existing) {
+              detachStartupListeners();
+              return reportExistingHost(afterRace.existing);
             }
             // Existing same-lsKey record is stale/unhealthy; retry publication once without dedup.
             allowDedup = false;
@@ -246,19 +276,16 @@ export async function runAntigravityHostSidecar({
           if (startError?.reason !== 'state_busy' || busyAttempts >= STARTUP_STATE_BUSY_RETRIES) {
             throw startError;
           }
-          const baseMs = 250 + busyAttempts * 150;
-          busyAttempts++;
-          const jitteredMs = Math.max(250, Math.min(1000, Math.round(baseMs * (0.8 + Math.random() * 0.4))));
-          await delay(jitteredMs, undefined, { signal: startupController.signal });
-          const existingAfterRetry = await findLiveAntigravityHostForLs({
-            stateDir,
-            lsAddress,
-            csrfToken,
-            signal: startupController.signal,
-          });
-          if (existingAfterRetry) {
+          await waitBusyBackoff();
+          const afterRetry = await findLiveHostForStartup();
+          if (afterRetry.aborted) {
             detachStartupListeners();
-            return reportExistingHost(existingAfterRetry);
+            emitStartupCancelledStop();
+            return 0;
+          }
+          if (afterRetry.existing) {
+            detachStartupListeners();
+            return reportExistingHost(afterRetry.existing);
           }
         }
       }

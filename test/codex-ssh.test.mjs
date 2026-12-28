@@ -203,7 +203,10 @@ for (const thread of [{ name: {} }, { preview: [] }, { cwd: {} }, { cwd: '/a\0b'
 
 test('SSH discovery rejects malformed IDs before reading any thread', async () => {
   const fixture = sshFixture({ loaded: ['target-thread\nother'] });
-  await assert.rejects(listCodexChats(options(fixture)), /control characters/);
+  await assert.rejects(
+    listCodexChats(options(fixture)),
+    err => err.reason === 'protocol_incompatible' && /Unsupported Codex SSH loaded-thread catalog\./.test(err.message),
+  );
   assert.ok(fixture.requests.every(r => r.method !== 'thread/read'));
 });
 
@@ -578,4 +581,36 @@ test('R5-P1-1: SshRpc ignores stdin EPIPE so early SSH close preserves stderr di
     }),
     err => err.reason === 'protocol_incompatible' && /frame/i.test(err.message),
   );
+});
+
+test('R6-P2-1: SSH catalog protocol errors are tagged protocol_incompatible while caller threadId validation stays invalid_argument', async () => {
+  // 1. Malformed thread metadata in summary() is tagged protocol_incompatible.
+  for (const thread of [{ name: {} }, { preview: [] }, { cwd: {} }, { cwd: '/a\0b' }, { cwd: `/${'x'.repeat(4096)}` }]) {
+    const fixture = sshFixture({ thread });
+    await assert.rejects(
+      listCodexChats(options(fixture)),
+      err => err.reason === 'protocol_incompatible' && /Codex SSH returned unsupported thread metadata\./.test(err.message),
+    );
+    assert.equal(fixture.acceptedTurns.length, 0);
+  }
+
+  // 2. Malformed remote loaded.data items in listSshCodexChats() are tagged protocol_incompatible before any thread/read.
+  for (const badLoaded of [['target-thread\nother'], ['target-thread\0other'], [123], ['   '], ['x'.repeat(513)]]) {
+    const fixture = sshFixture({ loaded: badLoaded });
+    await assert.rejects(
+      listCodexChats(options(fixture)),
+      err => err.reason === 'protocol_incompatible' && /Unsupported Codex SSH loaded-thread catalog\./.test(err.message),
+    );
+    assert.ok(fixture.requests.every(r => r.method !== 'thread/read'));
+  }
+
+  // 3. Caller-supplied invalid options.threadId in sendSshCodex() remains tagged invalid_argument without spawning SSH.
+  for (const badThreadId of ['target-thread\nother', 'target-thread\0other', '', '   ', 123, 'x'.repeat(513)]) {
+    const fixture = sshFixture();
+    await assert.rejects(
+      sendToCodex({ ...options(fixture), threadId: badThreadId }),
+      err => err.reason === 'invalid_argument',
+    );
+    assert.equal(fixture.launches.length, 0);
+  }
 });

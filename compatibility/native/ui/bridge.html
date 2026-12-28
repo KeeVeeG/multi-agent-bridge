@@ -1281,9 +1281,11 @@
     }
     const pending = state.sends.get(key); const pendingKey = pending && `${p.direction}:${pending.id}`;
     // While a send is in-flight or unresolved, a previously failed row with its ID and text is superseded:
-    // show Sending… while retrying, or unconfirmed if the handoff outcome is unknown.
+    // show Sending… while retrying, or unconfirmed if the handoff outcome is unknown (including an unsettled
+    // sending row on disk unless another attempt is confirmed in-flight).
     if (pending && ['sending', 'unknown'].includes(pending.phase)) {
-      const i = rows.findIndex(row => keyOf(row) === pendingKey && row.message === pending.message && row.status === 'failed');
+      const i = rows.findIndex(row => keyOf(row) === pendingKey && row.message === pending.message
+        && (row.status === 'failed' || (pending.phase === 'unknown' && pending.reason !== 'in_flight' && row.status === 'sending')));
       if (i >= 0) rows[i] = { ...rows[i], status: pending.phase === 'sending' ? 'sending' : 'uncertain' };
     }
     if (pending && ['sending', 'unknown'].includes(pending.phase) && !cache.index.has(pendingKey) && !state.outbox.get(key)?.has(pendingKey)) {

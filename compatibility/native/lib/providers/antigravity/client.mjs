@@ -1300,14 +1300,20 @@ export async function backfillAntigravityDiskIndex({
   throwIfStopped(signal);
   const boundDir = listState?.boundConversationsDir;
   if (!boundDir) return { scanned: 0, remaining: 0, backedOff: false };
-  const scanNow = performance.now();
-  const shouldSkipBeforeStat = id => (
-    Boolean(attemptedIds?.has(id)) ||
-    listState.subagentIds.has(id) ||
-    listState.knownRootIds.has(id) ||
-    hasFreshCacheTime(listState.archivedCache, id, scanNow, NEGATIVE_CACHE_TTL_MS) ||
-    hasFreshCacheTime(listState.notFoundCache, id, scanNow, NEGATIVE_CACHE_TTL_MS)
-  );
+  const shouldSkipBeforeStat = id => {
+    if (
+      Boolean(attemptedIds?.has(id)) ||
+      listState.subagentIds.has(id) ||
+      listState.knownRootIds.has(id)
+    ) {
+      return true;
+    }
+    const now = performance.now();
+    return (
+      hasFreshCacheTime(listState.archivedCache, id, now, NEGATIVE_CACHE_TTL_MS) ||
+      hasFreshCacheTime(listState.notFoundCache, id, now, NEGATIVE_CACHE_TTL_MS)
+    );
+  };
   const { candidates } = await scanDirCandidateIdsAsync(boundDir, platform, {
     shouldSkipId: shouldSkipBeforeStat,
     signal,

@@ -4102,3 +4102,294 @@ test('R5 P2-1 + P2-2: host hides untagged internal_error messages, validateCsrfT
   );
   t.mock.restoreAll();
 });
+
+test('R6 P2-1: backfillAntigravityDiskIndex preserves and skips archivedCache/notFoundCache entries inserted while waitForIdle yields', async t => {
+  const fixture = await nativeFixture(t);
+  const bfDir = path.join(fixture.root, 'r6-p2-1-bf');
+  fs.mkdirSync(bfDir, { recursive: true });
+  const baseSec = Math.floor(Date.now() / 1000) - 300;
+  const writeDb = (id, sec) => {
+    const file = path.join(bfDir, `${id}.db`);
+    fs.writeFileSync(file, '');
+    fs.utimesSync(file, sec, sec);
+    return file;
+  };
+
+  const initialArchivedId = '50000000-0000-4000-8000-000000000001';
+  const initialNotFoundId = '50000000-0000-4000-8000-000000000002';
+  const initialArchivedPath = writeDb(initialArchivedId, baseSec + 1);
+  const initialNotFoundPath = writeDb(initialNotFoundId, baseSec + 2);
+  const chunkIds = [];
+  const chunkPathsById = new Map();
+  for (let i = 1; i <= 10; i++) {
+    const id = `50000000-0000-4000-8000-${String(10 + i).padStart(12, '0')}`;
+    chunkIds.push(id);
+    chunkPathsById.set(id, writeDb(id, baseSec + 10 + i));
+  }
+
+  const csrfToken = 'csrf-r6-p2-1';
+  const ls = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversation: {
+            id: body.conversationId,
+            metadata: { parentConversationId: '50000000-0000-4000-8000-000000000000' },
+            annotations: { title: 'Sub' },
+            state: { runState: 'RUN_STATE_IDLE' },
+          },
+        }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations: [] }));
+    });
+  });
+  await new Promise(resolve => ls.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => ls.close(resolve)));
+  const lsAddress = `127.0.0.1:${ls.address().port}`;
+
+  const bfState = createAntigravityListState();
+  bfState.boundConversationsDir = bfDir;
+  const stattedPaths = new Set();
+  const origAsyncLstat = fs.promises.lstat;
+  t.mock.method(fs.promises, 'lstat', (target, opts) => {
+    stattedPaths.add(String(target));
+    return origAsyncLstat(target, opts);
+  });
+
+  let idleCalls = 0;
+  let midChunkNotFoundId = null;
+  let midChunkNotFoundPath = null;
+  const outcome = await backfillAntigravityDiskIndex({
+    lsAddress,
+    csrfToken,
+    listState: bfState,
+    maxProbes: 3,
+    yieldMs: 0,
+    scanChunkSize: 4,
+    waitForIdle: async () => {
+      idleCalls++;
+      if (idleCalls === 1) {
+        // Advance performance.now() past backfillAntigravityDiskIndex entry, then simulate a foreground scan
+        // populating archivedCache and notFoundCache while waitForIdle yielded.
+        await delay(20);
+        const freshNow = performance.now();
+        bfState.archivedCache.set(initialArchivedId, { mtimeMs: 1, checkedAt: freshNow });
+        bfState.notFoundCache.set(initialNotFoundId, { mtimeMs: 1, checkedAt: freshNow });
+      } else if (idleCalls === 2) {
+        // Inter-chunk waitForIdle: pick one remaining un-statted ID and populate notFoundCache after yielding.
+        await delay(20);
+        midChunkNotFoundId = chunkIds.find(id => !stattedPaths.has(chunkPathsById.get(id)));
+        assert.ok(midChunkNotFoundId, 'expected an un-statted chunk ID during inter-chunk waitForIdle');
+        midChunkNotFoundPath = chunkPathsById.get(midChunkNotFoundId);
+        bfState.notFoundCache.set(midChunkNotFoundId, { mtimeMs: 1, checkedAt: performance.now() });
+      }
+    },
+  });
+  t.mock.restoreAll();
+
+  assert.equal(bfState.archivedCache.has(initialArchivedId), true, 'fresh archivedCache entry inserted during initial waitForIdle must not be evicted');
+  assert.equal(bfState.notFoundCache.has(initialNotFoundId), true, 'fresh notFoundCache entry inserted during initial waitForIdle must not be evicted');
+  assert.equal(bfState.notFoundCache.has(midChunkNotFoundId), true, 'fresh notFoundCache entry inserted during inter-chunk waitForIdle must not be evicted');
+  assert.equal(stattedPaths.has(initialArchivedPath), false, 'fresh archivedCache entry must be skipped before lstat');
+  assert.equal(stattedPaths.has(initialNotFoundPath), false, 'fresh notFoundCache entry must be skipped before lstat');
+  assert.equal(stattedPaths.has(midChunkNotFoundPath), false, 'inter-chunk notFoundCache entry must be skipped before lstat');
+  assert.equal(outcome.scanned, 3);
+  assert.equal(outcome.remaining, 6);
+});
+
+test('R6 P2-2: runAntigravityHostSidecar retries all three findLiveAntigravityHostForLs sites on transient state_busy within STARTUP_STATE_BUSY_RETRIES', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `csrf-r6-p2-2-${crypto.randomUUID()}`;
+  const ls = await mockLsServer(t, {
+    csrfToken,
+    conversations: new Map([
+      ['conv-r6-p2-2', { id: 'conv-r6-p2-2', annotations: { title: 'Busy Retry' }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ]),
+  });
+
+  // Helper that forces readRawHosts to exhaust its 1000ms retry loop (throwing state_busy)
+  // on specific logical host-registry read indices, leaving all other reads intact.
+  const mockHostBusyReads = busyAtLogicalReadIndices => {
+    const origOpenSync = fs.openSync;
+    const origCloseSync = fs.closeSync;
+    const origFstatSync = fs.fstatSync;
+    const hostFds = new Set();
+    const pendingFaults = new Set(busyAtLogicalReadIndices);
+    let logicalRead = 0;
+    let activeFaultStart = null;
+    let injectedFaults = 0;
+    let bypassMock = false;
+
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      const fd = origOpenSync(target, ...args);
+      if (!bypassMock && path.basename(String(target)) === 'antigravity-host.json') hostFds.add(fd);
+      return fd;
+    });
+    t.mock.method(fs, 'closeSync', fd => {
+      hostFds.delete(fd);
+      return origCloseSync(fd);
+    });
+    t.mock.method(fs, 'fstatSync', (fd, opts) => {
+      const stat = origFstatSync(fd, opts);
+      if (!hostFds.has(fd)) return stat;
+      if (activeFaultStart !== null) {
+        if (performance.now() - activeFaultStart < 1100) {
+          return {
+            ...stat,
+            isFile: () => true,
+            isSymbolicLink: () => false,
+            size: typeof stat.size === 'bigint' ? stat.size + 1n : stat.size + 1,
+          };
+        }
+        activeFaultStart = null;
+      }
+      logicalRead++;
+      if (pendingFaults.delete(logicalRead)) {
+        injectedFaults++;
+        activeFaultStart = performance.now();
+        return {
+          ...stat,
+          isFile: () => true,
+          isSymbolicLink: () => false,
+          size: typeof stat.size === 'bigint' ? stat.size + 1n : stat.size + 1,
+        };
+      }
+      return stat;
+    });
+    return {
+      getFaults: () => injectedFaults,
+      hasPublishedPid: (dir, expectedPid) => {
+        bypassMock = true;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(dir, 'antigravity-host.json'), 'utf8'));
+          return parsed.pid === expectedPid;
+        } catch {
+          return false;
+        } finally {
+          bypassMock = false;
+        }
+      },
+    };
+  };
+
+  // Site 1: Pre-publish findLiveAntigravityHostForLs hits transient state_busy -> retries cleanly and starts host!
+  {
+    const dir = path.join(fixture.root, 'r6-p2-2-site1');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dir, 'antigravity-host.json'), JSON.stringify({
+      schemaVersion: 1,
+      pid: 2_147_483_647,
+      port: 49991,
+      generation: crypto.randomUUID(),
+      token: '1'.repeat(32),
+      publishedAt: Date.now() - 10_000,
+      hosts: [],
+    }));
+    const fault = mockHostBusyReads([1]);
+    const stdin = new PassThrough();
+    const stderr = new PassThrough();
+    const done = runAntigravityHostSidecar({
+      env: { MULTI_AGENT_BRIDGE_STATE_DIR: dir, ANTIGRAVITY_LS_ADDRESS: ls.lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken },
+      argv: ['--exit-on-stdin-close'],
+      stdin,
+      stderr,
+      livenessIntervalMs: 0,
+    });
+    const waitUntil = Date.now() + 8_000;
+    while (Date.now() < waitUntil && !fault.hasPublishedPid(dir, process.pid)) {
+      await delay(50);
+    }
+    t.mock.restoreAll();
+    const live = await findLiveAntigravityHostForLs({ stateDir: dir, lsAddress: ls.lsAddress, csrfToken });
+    assert.equal(fault.getFaults(), 1, 'Site 1 must have triggered state_busy on pre-publish findLiveAntigravityHostForLs');
+    assert.ok(live && live.pid === process.pid, 'Site 1 must recover from pre-publish state_busy and publish host');
+    stdin.end();
+    assert.equal(await done, 0);
+  }
+
+  // Site 2: duplicateLsKey findLiveAntigravityHostForLs hits transient state_busy -> retries cleanly and supersedes stale record!
+  {
+    const dir = path.join(fixture.root, 'r6-p2-2-site2');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30_000)'], { stdio: 'ignore', windowsHide: true });
+    t.after(() => { if (sleeper.exitCode === null && sleeper.signalCode === null) sleeper.kill(); });
+    fs.writeFileSync(path.join(dir, 'antigravity-host.json'), JSON.stringify({
+      schemaVersion: 1,
+      pid: sleeper.pid,
+      port: 1,
+      generation: crypto.randomUUID(),
+      token: '2'.repeat(32),
+      publishedAt: Date.now(),
+      lsKey: computeLsKey(ls.lsAddress, csrfToken),
+      callerRoles: true,
+      hosts: [],
+    }));
+    // Logical read 1: pre-publish findLiveAntigravityHostForLs (clean -> null)
+    // Logical read 2: startAntigravityHostServer (clean -> throws duplicateLsKey)
+    // Logical read 3: duplicateLsKey findLiveAntigravityHostForLs (state_busy!) -> retries cleanly on read 4!
+    const fault = mockHostBusyReads([3]);
+    const stdin = new PassThrough();
+    const stderr = new PassThrough();
+    const done = runAntigravityHostSidecar({
+      env: { MULTI_AGENT_BRIDGE_STATE_DIR: dir, ANTIGRAVITY_LS_ADDRESS: ls.lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken },
+      argv: ['--exit-on-stdin-close'],
+      stdin,
+      stderr,
+      livenessIntervalMs: 0,
+    });
+    const waitUntil = Date.now() + 8_000;
+    while (Date.now() < waitUntil && !fault.hasPublishedPid(dir, process.pid)) {
+      await delay(50);
+    }
+    t.mock.restoreAll();
+    const live = await findLiveAntigravityHostForLs({ stateDir: dir, lsAddress: ls.lsAddress, csrfToken });
+    assert.equal(fault.getFaults(), 1, 'Site 2 must have triggered state_busy on duplicateLsKey findLiveAntigravityHostForLs');
+    assert.ok(live && live.pid === process.pid, 'Site 2 must recover from duplicateLsKey state_busy and supersede stale host');
+    stdin.end();
+    assert.equal(await done, 0);
+  }
+
+  // Site 3: state_busy retry's findLiveAntigravityHostForLs hits transient state_busy -> retries cleanly and starts host!
+  {
+    const dir = path.join(fixture.root, 'r6-p2-2-site3');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(dir, 'antigravity-host.json'), JSON.stringify({
+      schemaVersion: 1,
+      pid: 2_147_483_647,
+      port: 49993,
+      generation: crypto.randomUUID(),
+      token: '3'.repeat(32),
+      publishedAt: Date.now() - 10_000,
+      hosts: [],
+    }));
+    // Logical read 1: pre-publish findLiveAntigravityHostForLs (clean -> null)
+    // Logical read 2: startAntigravityHostServer (state_busy!)
+    // Logical read 3: afterRetry findLiveAntigravityHostForLs (state_busy!) -> retries cleanly on read 4!
+    const fault = mockHostBusyReads([2, 3]);
+    const stdin = new PassThrough();
+    const stderr = new PassThrough();
+    const done = runAntigravityHostSidecar({
+      env: { MULTI_AGENT_BRIDGE_STATE_DIR: dir, ANTIGRAVITY_LS_ADDRESS: ls.lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken },
+      argv: ['--exit-on-stdin-close'],
+      stdin,
+      stderr,
+      livenessIntervalMs: 0,
+    });
+    const waitUntil = Date.now() + 10_000;
+    while (Date.now() < waitUntil && !fault.hasPublishedPid(dir, process.pid)) {
+      await delay(50);
+    }
+    t.mock.restoreAll();
+    const live = await findLiveAntigravityHostForLs({ stateDir: dir, lsAddress: ls.lsAddress, csrfToken });
+    assert.equal(fault.getFaults(), 2, 'Site 3 must have triggered state_busy on both startAntigravityHostServer and afterRetry findLiveAntigravityHostForLs');
+    assert.ok(live && live.pid === process.pid, 'Site 3 must recover from afterRetry state_busy and publish host');
+    stdin.end();
+    assert.equal(await done, 0);
+  }
+});

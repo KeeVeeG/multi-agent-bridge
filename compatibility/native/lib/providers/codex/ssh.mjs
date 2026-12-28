@@ -25,15 +25,22 @@ export function validateSshHostAlias(value) {
 
 function text(value, name, limit = 65536) {
   if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > limit) {
-    throw new Error(`${name} must be nonempty bounded text.`);
+    throw failure(`${name} must be nonempty bounded text.`, 'invalid_argument');
   }
   return value;
 }
 
 function selectedThreadId(value) {
   const id = text(value, 'Selected Codex task ID', 512);
-  if (/[\r\n\0]/.test(id)) throw new Error('Selected Codex task ID contains invalid control characters.');
+  if (/[\r\n\0]/.test(id)) throw failure('Selected Codex task ID contains invalid control characters.', 'invalid_argument');
   return normalizeCodexThreadId(id);
+}
+
+function loadedThreadId(value) {
+  if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > 512 || /[\r\n\0]/.test(value)) {
+    throw failure('Unsupported Codex SSH loaded-thread catalog.', 'protocol_incompatible');
+  }
+  return normalizeCodexThreadId(value);
 }
 
 function clientFrame(payload, opcode = 1) {
@@ -339,7 +346,7 @@ function summary(thread, threadId, sshHostAlias) {
   if ((thread.name != null && typeof thread.name !== 'string') ||
       (thread.preview != null && typeof thread.preview !== 'string') ||
       (thread.cwd != null && (typeof thread.cwd !== 'string' || Buffer.byteLength(thread.cwd) > 4096 || thread.cwd.includes('\0')))) {
-    throw new Error('Codex SSH returned unsupported thread metadata.');
+    throw failure('Codex SSH returned unsupported thread metadata.', 'protocol_incompatible');
   }
   const title = [thread.name, thread.preview, threadId]
     .find(value => typeof value === 'string' && value.trim());
@@ -354,7 +361,7 @@ export async function listSshCodexChats(options = {}) {
   try {
     const loaded = await rpc.request('thread/loaded/list', {});
     if (!Array.isArray(loaded.data)) throw failure('Unsupported Codex SSH loaded-thread catalog.', 'protocol_incompatible');
-    const ids = [...new Set(loaded.data.map(selectedThreadId))];
+    const ids = [...new Set(loaded.data.map(loadedThreadId))];
     const chats = [];
     for (const id of ids.slice(0, 200)) {
       if (chats.length >= limit) break;

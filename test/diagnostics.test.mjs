@@ -2948,7 +2948,7 @@ test('R5-P2-2: retry_failed on a legacy to_codex failed record without requested
   delete state.messages[keys[0]].requestedTransport;
   fs.writeFileSync(ledger.stateFile, JSON.stringify(state, null, 2));
 
-  // Retrying with default transport ('auto') or explicit transport ('desktop') fails closed without claiming 'bound to transport "auto"'.
+  // Retrying with default transport ('auto') or explicit transport ('desktop') fails closed with retry: 'new_id' without claiming 'bound to transport "auto"'.
   for (const transport of [undefined, 'desktop']) {
     await assert.rejects(
       executeBridgeTool('send', {
@@ -2958,6 +2958,12 @@ test('R5-P2-2: retry_failed on a legacy to_codex failed record without requested
       }, ctx),
       err => {
         assert.equal(err.reason, 'invalid_argument');
+        assert.deepEqual(err.outcome, {
+          delivered: false,
+          retry: 'new_id',
+          reason: 'invalid_argument',
+          record: { message_id: args.message_id, status: 'failed' },
+        });
         assert.match(err.message, /No new send was made\. This message_id was recorded without a bound transport\. Retrying requires a fresh message_id without retry_failed\./);
         assert.doesNotMatch(err.message, /bound to transport "auto"/i);
         return true;

@@ -2141,3 +2141,120 @@ test('R5-P2#6: #demo includes OpenCode provider and chat, and bridge SVG icons r
   assert.match(lightSvg, /stroke="#0F172A"/);
   assert.match(darkSvg, /stroke="#FFFFFF" stroke-opacity="0\.16"/);
 });
+
+test('R6-P2-3: timelineRows keeps unconfirmed sends as Handoff not confirmed when history returns an unsettled sending row, while in_flight keeps Sending…', async () => {
+  // 1. delivery_unconfirmed: quiet history + Check again returning unsettled status: 'sending' must never regress to Sending….
+  {
+    const h = await live();
+    await h.choose('a', []);
+    type(h, 'Unconfirmed disk sending');
+    h.node('composer').dispatch('submit');
+    await flush();
+
+    const sent = h.requests('panel_send').at(-1);
+    const id = sent.message.params.arguments.message_id;
+    h.result(sent, errorResult('Delivery unconfirmed.', { delivered: 'unknown', reason: 'delivery_unconfirmed', retry: 'inspect' }));
+    await flush();
+
+    // Immediate quiet panel_history returns the unsettled disk row with status: 'sending'.
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record(id, 'Unconfirmed disk sending', { status: 'sending', manual: true })],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+
+    let rows = descendants(h.node('timeline')).filter(node => node.className === 'message-row outgoing');
+    assert.equal(rows.length, 1);
+    assert.match(rows[0].textContent, /Handoff not confirmed/);
+    assert.doesNotMatch(rows[0].textContent, /Sending…/);
+    assert.match(descendants(rows[0]).find(n => n.className.startsWith('message-meta')).className, /\bwarning\b/);
+
+    // Clicking Check again with the row still status: 'sending' stays Handoff not confirmed.
+    alertButton(h, 'Check again').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record(id, 'Unconfirmed disk sending', { status: 'sending', manual: true })],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+
+    rows = descendants(h.node('timeline')).filter(node => node.className === 'message-row outgoing');
+    assert.equal(rows.length, 1);
+    assert.match(rows[0].textContent, /Handoff not confirmed/);
+    assert.doesNotMatch(rows[0].textContent, /Sending…/);
+
+    // Once disk history settles to submitted, it transitions cleanly to Handed to Claude Code.
+    alertButton(h, 'Check again').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record(id, 'Unconfirmed disk sending', { status: 'submitted', manual: true })],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+    assert.match(h.node('timeline').textContent, /Handed to Claude Code/);
+    assert.doesNotMatch(h.node('timeline').textContent, /Handoff not confirmed|Sending…/);
+  }
+
+  // 2. no_answer (JSON-RPC error without outcome): unsettled status: 'sending' row stays Handoff not confirmed.
+  {
+    const h = await live();
+    await h.choose('a', []);
+    type(h, 'RPC timeout sending');
+    h.node('composer').dispatch('submit');
+    await flush();
+
+    const sent = h.requests('panel_send').at(-1);
+    const id = sent.message.params.arguments.message_id;
+    h.emit({ jsonrpc: '2.0', id: sent.message.id, error: { code: -32000, message: 'Host timeout' } });
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record(id, 'RPC timeout sending', { status: 'sending', manual: true })],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+
+    const rows = descendants(h.node('timeline')).filter(node => node.className === 'message-row outgoing');
+    assert.equal(rows.length, 1);
+    assert.match(rows[0].textContent, /Handoff not confirmed/);
+    assert.doesNotMatch(rows[0].textContent, /Sending…/);
+  }
+
+  // 3. in_flight: history returning status: 'sending' keeps Sending… (matching the in-flight alert).
+  {
+    const h = await live();
+    await h.choose('a', []);
+    type(h, 'Confirmed in flight');
+    h.node('composer').dispatch('submit');
+    await flush();
+
+    const sent = h.requests('panel_send').at(-1);
+    const id = sent.message.params.arguments.message_id;
+    h.result(sent, errorResult('Still running.', { delivered: 'unknown', reason: 'in_flight', retry: 'inspect' }));
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record(id, 'Confirmed in flight', { status: 'sending', manual: true })],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+
+    const rows = descendants(h.node('timeline')).filter(node => node.className === 'message-row outgoing');
+    assert.equal(rows.length, 1);
+    assert.match(rows[0].textContent, /Sending…/);
+    assert.doesNotMatch(rows[0].textContent, /Handoff not confirmed/);
+  }
+});

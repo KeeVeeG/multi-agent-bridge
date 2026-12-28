@@ -288,7 +288,7 @@ export async function doctor(context, config, state = {}) {
   const hostReason = probe.reason ?? 'route_unavailable';
   const hostStatus = probe.reachable ? 'pass'
     : hostReason === 'state_unavailable' ? 'fail'
-    : hostReason === 'route_unverified' ? 'warning'
+    : (hostReason === 'route_unverified' || hostReason === 'state_busy') ? 'warning'
     : agCaller ? 'fail' : 'warning';
   const hostDetail = probe.reachable
     ? (probe.mode === 'direct'
@@ -323,6 +323,8 @@ export async function doctor(context, config, state = {}) {
     let next_action;
     if (hostReason === 'state_unavailable') {
       next_action = 'Check the shared state directory and its saved Antigravity host records.';
+    } else if (hostReason === 'state_busy') {
+      next_action = 'Retry the same call.';
     } else if (hostReason === 'route_unverified') {
       next_action = 'Antigravity or its bridge host appears busy under load and did not answer the health probe in time. Wait a few seconds and retry bridge_doctor (no host restart is needed unless timeouts persist).';
     } else if (hostReason === 'access_denied') {

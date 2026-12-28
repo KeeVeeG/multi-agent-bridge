@@ -2196,3 +2196,116 @@ test('R5 P2-2: OpenCode backup pruning uses removeVerifiedTree and preserves con
     );
   }
 });
+
+test('R6 P2-4: prepareOpenCodeStage validates destination before mkdir and removes newly created empty configDir when staging fails while preserving pre-existing configDir', t => {
+  const hookFs = (methodName, wrap) => {
+    const original = fs[methodName];
+    fs[methodName] = wrap(original);
+    const restore = () => { fs[methodName] = original; };
+    t.after(restore);
+    return restore;
+  };
+
+  // 1. Fresh configDir (did not exist): failure during staging cleans up temporary stage AND removes newly created empty configDir.
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, 'fresh-opencode-config');
+    assert.equal(fs.existsSync(configDir), false);
+
+    const unhookCopy = hookFs('copyFileSync', original => (src, dest, mode) => {
+      if (path.resolve(String(dest)).startsWith(path.resolve(configDir) + path.sep)) {
+        throw Object.assign(new Error('simulated staging copy ENOSPC'), { code: 'ENOSPC' });
+      }
+      return original(src, dest, mode);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: configDir },
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+      }),
+      /ENOSPC/,
+    );
+    unhookCopy();
+
+    assert.equal(fs.existsSync(configDir), false, 'newly created empty configDir must be removed when OpenCode staging fails');
+  }
+
+  // 2. Pre-existing empty configDir: failure during staging cleans up temporary stage while preserving existing configDir.
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, 'existing-opencode-config');
+    fs.mkdirSync(configDir, { recursive: true });
+
+    const unhookCopy = hookFs('copyFileSync', original => (src, dest, mode) => {
+      if (path.resolve(String(dest)).startsWith(path.resolve(configDir) + path.sep)) {
+        throw Object.assign(new Error('simulated staging copy ENOSPC'), { code: 'ENOSPC' });
+      }
+      return original(src, dest, mode);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: configDir },
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+      }),
+      /ENOSPC/,
+    );
+    unhookCopy();
+
+    assert.equal(fs.existsSync(configDir), true, 'pre-existing configDir must be preserved when OpenCode staging fails');
+    assert.deepEqual(fs.readdirSync(configDir), [], 'temporary stage inside pre-existing configDir must be cleaned up');
+  }
+
+  // 3. samePath(ocDestination, root) validation rejects before fs.mkdirSync(configDir, ...).
+  {
+    const { homeDir: srcHome } = installerFixture(t);
+    const { homeDir } = installerFixture(t);
+    const stagedSource = prepareInstallation({
+      homeDir: srcHome,
+      env: {},
+      codex: true,
+      claude: false,
+      antigravity: false,
+      opencode: false,
+      log() {},
+    });
+    const conflictingConfigDir = path.dirname(stagedSource.destination);
+    const mkdirTargets = [];
+    const unhookMkdir = hookFs('mkdirSync', original => (target, opts) => {
+      mkdirTargets.push(path.resolve(String(target)));
+      return original(target, opts);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: stagedSource.destination,
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: conflictingConfigDir },
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+      }),
+      /The OpenCode staging destination must be separate from the source repository\./,
+    );
+    unhookMkdir();
+
+    assert.equal(
+      mkdirTargets.includes(path.resolve(conflictingConfigDir)),
+      false,
+      'samePath/contained validation must reject before fs.mkdirSync(configDir, ...)',
+    );
+  }
+});

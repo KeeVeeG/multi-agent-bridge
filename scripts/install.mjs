@@ -2171,12 +2171,11 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
   const configBackupDirExisted = fs.existsSync(configBackupDir);
   const priorSkill = readRawIfPresent(skillPath);
 
-  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
   if (!contained(configDir, ocDestination) || samePath(ocDestination, root) || (fs.existsSync(ocDestination) && contained(fs.realpathSync(ocDestination), root))) {
     throw new InstallerError('The OpenCode staging destination must be separate from the source repository.');
   }
 
-  const names = fs.readdirSync(configDir), stagePrefix = `.${PLUGIN_NAME}.stage-`;
+  const names = configDirExisted ? fs.readdirSync(configDir) : [], stagePrefix = `.${PLUGIN_NAME}.stage-`;
   const pendingStamps = new Set(names.filter(name => name.startsWith(stagePrefix) && backupSuffix.test(name.slice(stagePrefix.length)))
     .map(name => name.slice(stagePrefix.length, stagePrefix.length + 17)));
   const predecessor = names.filter(name => namedBackup(name) && pendingStamps.has(name.slice(`.${PLUGIN_NAME}.backup-`.length).slice(0, 17)))
@@ -2188,6 +2187,8 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
 
   const ocTemporary = path.join(configDir, `.${PLUGIN_NAME}.stage-${build}-${randomUUID()}`);
   if (!contained(configDir, ocTemporary)) throw new InstallerError('Invalid OpenCode staging path.');
+
+  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
   const checkConfigParent = () => refuseOpenCodeConfigLinks(homeDir, configDir, env);
   const inPlace = inPlacePublisher(ocTemporary, ocDestination, fileRetryOptions, checkConfigParent);
   let ocBackupDirectory = null, opencodeUnchangedStage, opencodeMatchesRuntimeFiles, opencodeExpectedFiles, preserveTemporary = false, inPlaceReplaced = false, stagingFailed = false;
@@ -2333,6 +2334,9 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       } else {
         inPlace.cleanup();
       }
+    }
+    if (stagingFailed && !configDirExisted) {
+      try { fs.rmdirSync(configDir); } catch { /* Leave non-empty or lock-holding directory alone. */ }
     }
   }
 

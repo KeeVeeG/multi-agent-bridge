@@ -6041,3 +6041,566 @@ test('R11 C1 P1-1 / P2-1 / P2-2 & C2 P2-2: concurrent /health probing, min-2 ret
     }
   }
 });
+
+test('R12 C1 P1-1 / P2-1 / P2-2 / P2-3 / P2-4: per-group list headroom, binding BRIDGE_DEADLINE, probe fallback + error priority, non-loopback isolation, and platform forwarding', async t => {
+  const fixture = await nativeFixture(t);
+
+  async function createMockPskHost(tRef, { lsKey, publishedAt, callerRoles = true, handler }) {
+    const generation = crypto.randomUUID();
+    const token = crypto.randomBytes(16).toString('hex');
+    const psk = Buffer.from(token, 'hex');
+    const sockets = new Set();
+    const server = https.createServer({
+      minVersion: 'TLSv1.2',
+      maxVersion: 'TLSv1.2',
+      ciphers: 'PSK-AES128-GCM-SHA256',
+      secureOptions: crypto.constants.SSL_OP_NO_TICKET,
+      pskCallback: (_sock, id) => (id === generation ? psk : null),
+    }, (req, res) => {
+      req.on('error', () => {});
+      res.on('error', () => {});
+      const chunks = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => {
+        let body = {};
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {}
+        handler(req, res, body);
+      });
+    });
+    server.on('connection', socket => {
+      sockets.add(socket);
+      socket.on('error', () => {});
+      socket.once('close', () => sockets.delete(socket));
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    tRef.after(async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise(resolve => server.close(resolve));
+    });
+    return {
+      record: {
+        schemaVersion: 1,
+        pid: process.pid,
+        port: server.address().port,
+        generation,
+        token,
+        publishedAt,
+        lsKey,
+        ...(callerRoles ? { callerRoles: true } : {}),
+      },
+      server,
+    };
+  }
+
+  function writeHostRegistry(stateDir, records) {
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const [primary, ...hosts] = records;
+    fs.writeFileSync(path.join(stateDir, 'antigravity-host.json'), JSON.stringify({ ...primary, hosts }));
+  }
+
+  async function closedLoopbackPort() {
+    const srv = http.createServer();
+    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+    await new Promise(resolve => srv.close(resolve));
+    return port;
+  }
+
+  const baseTs = Date.now();
+
+  // 1. C1 P1-1: listFromHostGroups per-group headroom + requestAntigravityHost binding BRIDGE_DEADLINE.
+  {
+    // 1a. Hung sibling group times out locally with 250ms headroom so healthy surface's conversations still return!
+    const dirHeadroom = path.join(fixture.root, 'r12-list-headroom');
+    const hungGroupHost = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48201', 'csrf-r12-hung'),
+      publishedAt: baseTs + 2000,
+      handler: () => { /* intentionally hung */ },
+    });
+    const healthyGroupHost = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48202', 'csrf-r12-ok'),
+      publishedAt: baseTs + 1000,
+      handler: (_req, res) => {
+        const payload = JSON.stringify({
+          ok: true,
+          result: {
+            conversations: [
+              { conversation_id: 'conv-r12-healthy', title: 'Healthy Surface', status: 'idle', updated_at: '2026-12-28T10:00:00Z' },
+            ],
+            warnings: [],
+          },
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+        res.end(payload);
+      },
+    });
+    writeHostRegistry(dirHeadroom, [hungGroupHost.record, healthyGroupHost.record]);
+
+    const callHeadroom = startCall({ deadlineMs: 1_100 });
+    const t0 = performance.now();
+    let listed;
+    try {
+      listed = await listAntigravityConversations({ stateDir: dirHeadroom, env: {}, limit: 20, signal: callHeadroom.signal });
+    } finally {
+      callHeadroom.dispose();
+    }
+    const elapsed = performance.now() - t0;
+    assert.equal(callHeadroom.signal.aborted, false, 'listFromHostGroups must complete before outer deadline fires');
+    assert.deepEqual(listed.conversations.map(c => c.conversation_id), ['conv-r12-healthy']);
+    assert.ok(listed.warnings.some(w => /did not answer/i.test(w)), 'must warn that sibling host did not answer');
+    assert.ok(listed.issues?.some(i => i.source === 'antigravity' && i.reason === 'route_unverified'));
+    assert.ok(elapsed >= 700 && elapsed < 1_080, `expected ~850ms headroom timeout (<1080ms), got ${Math.round(elapsed)}ms`);
+
+    // 1b. Same-lsKey group failover within bounded groupDeadline: hung newest host times out in its share so backup host answers!
+    const dirSameGroup = path.join(fixture.root, 'r12-list-same-group');
+    const sharedKey = computeLsKey('127.0.0.1:48203', 'csrf-r12-shared');
+    const groupHung0 = await createMockPskHost(t, {
+      lsKey: sharedKey,
+      publishedAt: baseTs + 2000,
+      handler: () => { /* intentionally hung */ },
+    });
+    const groupBackup1 = await createMockPskHost(t, {
+      lsKey: sharedKey,
+      publishedAt: baseTs + 1000,
+      handler: (_req, res) => {
+        const payload = JSON.stringify({
+          ok: true,
+          result: {
+            conversations: [
+              { conversation_id: 'conv-r12-backup', title: 'Backup Same LS', status: 'idle', updated_at: '2026-12-28T10:05:00Z' },
+            ],
+            warnings: [],
+          },
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+        res.end(payload);
+      },
+    });
+    writeHostRegistry(dirSameGroup, [groupHung0.record, groupBackup1.record]);
+    const callSameGroup = startCall({ deadlineMs: 1_300 });
+    let listedBackup;
+    try {
+      listedBackup = await listAntigravityConversations({ stateDir: dirSameGroup, env: {}, limit: 20, signal: callSameGroup.signal });
+    } finally {
+      callSameGroup.dispose();
+    }
+    assert.equal(callSameGroup.signal.aborted, false);
+    assert.deepEqual(listedBackup.conversations.map(c => c.conversation_id), ['conv-r12-backup']);
+    assert.deepEqual(listedBackup.warnings, []);
+
+    // 1c. Tight outer deadline (rem <= 500): BRIDGE_DEADLINE binds and must NOT be beaten by a truncated local route_unverified timer!
+    const dirTight = path.join(fixture.root, 'r12-list-tight-deadline');
+    const tightHung = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48204', 'csrf-r12-tight'),
+      publishedAt: baseTs + 1000,
+      handler: () => { /* intentionally hung */ },
+    });
+    writeHostRegistry(dirTight, [tightHung.record]);
+
+    const callTightList = startCall({ deadlineMs: 300 });
+    try {
+      await assert.rejects(
+        listAntigravityConversations({ stateDir: dirTight, env: {}, limit: 20, signal: callTightList.signal }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+        'tight outer deadline (<=500ms) must reject with BRIDGE_DEADLINE, not local route_unverified',
+      );
+    } finally {
+      callTightList.dispose();
+    }
+
+    // 1d. requestAntigravityHost via getAntigravityConversation with binding outer deadline also preserves BRIDGE_DEADLINE!
+    const callTightGet = startCall({ deadlineMs: 250 });
+    try {
+      await assert.rejects(
+        getAntigravityConversation({ stateDir: dirTight, env: {}, conversationId: 'conv-any', signal: callTightGet.signal }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+        'binding outer deadline on requestAntigravityHost must produce BRIDGE_DEADLINE, not route_unverified',
+      );
+    } finally {
+      callTightGet.dispose();
+    }
+  }
+
+  // 2. C1 P2-1 & C1 P2-2: direct route_unverified fallback in probeAntigravityHost (bounded + skipped when <250ms)
+  //    and ANTIGRAVITY_NON_LOOPBACK excluded from fallback in BOTH probeAntigravityHost and listFromHostGroups!
+  {
+    const dirProbeFb = path.join(fixture.root, 'r12-probe-fallback');
+    const csrfDirect = 'csrf-r12-direct';
+    const ls408 = http.createServer((req, res) => {
+      req.resume();
+      req.once('end', () => {
+        res.writeHead(408, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'deadline_exceeded' }));
+      });
+    });
+    await new Promise(resolve => ls408.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => ls408.close(resolve)));
+    const ls408Addr = `127.0.0.1:${ls408.address().port}`;
+
+    const healthySibling = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48210', 'csrf-r12-sib'),
+      publishedAt: baseTs + 2000,
+      handler: (req, res) => {
+        const payload = req.url === '/health'
+          ? JSON.stringify({ ok: true, callerRoles: true, lsReachable: true, binaryAvailable: true, version: '2.9.5' })
+          : JSON.stringify({
+              ok: true,
+              result: {
+                conversations: [{ conversation_id: 'conv-r12-sibling', title: 'Sibling', status: 'idle', updated_at: '2026-12-28T11:00:00Z' }],
+                warnings: [],
+              },
+            });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+        res.end(payload);
+      },
+    });
+    writeHostRegistry(dirProbeFb, [healthySibling.record]);
+
+    // 2a. probeAntigravityHost falls back to healthy sibling host on direct route_unverified (HTTP 408).
+    const probeFallbackOk = await probeAntigravityHost({
+      stateDir: dirProbeFb,
+      env: { ANTIGRAVITY_LS_ADDRESS: ls408Addr, ANTIGRAVITY_CSRF_TOKEN: csrfDirect },
+      binary: { command: process.execPath, prefixArgs: [] },
+    });
+    assert.equal(probeFallbackOk.reachable, true);
+    assert.equal(probeFallbackOk.mode, 'host');
+    assert.equal(probeFallbackOk.hostVersion, '2.9.5');
+
+    // Regular direct route_unverified in listAntigravityConversations still falls back to sibling host with warning.
+    const listFallbackOk = await listAntigravityConversations({
+      stateDir: dirProbeFb,
+      env: { ANTIGRAVITY_LS_ADDRESS: ls408Addr, ANTIGRAVITY_CSRF_TOKEN: csrfDirect },
+    });
+    assert.deepEqual(listFallbackOk.conversations.map(c => c.conversation_id), ['conv-r12-sibling']);
+    assert.ok(listFallbackOk.warnings.some(w => /used registered Antigravity host/i.test(w)));
+
+    // 2b. ANTIGRAVITY_NON_LOOPBACK must NOT fall back in probeAntigravityHost OR listFromHostGroups!
+    const origLookup = dns.lookup;
+    t.mock.method(dns, 'lookup', (hostname, options, callback) => {
+      const cb = typeof options === 'function' ? options : callback;
+      if (String(hostname).toLowerCase() === 'localhost') {
+        if (options && typeof options === 'object' && options.all) {
+          return process.nextTick(() => cb(null, [{ address: '93.184.216.34', family: 4 }]));
+        }
+        return process.nextTick(() => cb(null, '93.184.216.34', 4));
+      }
+      return origLookup(hostname, options, callback);
+    });
+    try {
+      const probeNonLoop = await probeAntigravityHost({
+        stateDir: dirProbeFb,
+        env: { ANTIGRAVITY_LS_ADDRESS: `localhost:${ls408.address().port}`, ANTIGRAVITY_CSRF_TOKEN: csrfDirect },
+        binary: { command: process.execPath, prefixArgs: [] },
+      });
+      assert.equal(probeNonLoop.reachable, false);
+      assert.equal(probeNonLoop.mode, 'direct');
+      assert.equal(probeNonLoop.hostState, 'non_loopback');
+      assert.equal(probeNonLoop.reason, 'route_unverified');
+
+      await assert.rejects(
+        listAntigravityConversations({
+          stateDir: dirProbeFb,
+          env: { ANTIGRAVITY_LS_ADDRESS: `localhost:${ls408.address().port}`, ANTIGRAVITY_CSRF_TOKEN: csrfDirect },
+        }),
+        err => err?.reason === 'route_unverified' && err?.code === 'ANTIGRAVITY_NON_LOOPBACK',
+        'listFromHostGroups must surface ANTIGRAVITY_NON_LOOPBACK directly instead of falling back to registered hosts',
+      );
+    } finally {
+      t.mock.restoreAll();
+    }
+
+    // 2c. Bounded fallbackTimeoutMs = Math.min(6500, Math.floor(rem - 500)) & skip when < 250ms.
+    const dirBoundedFb = path.join(fixture.root, 'r12-probe-bounded-fb');
+    let hungSiblingHits = 0;
+    const hungSibling = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48211', 'csrf-r12-hung-sib'),
+      publishedAt: baseTs + 2000,
+      handler: () => { hungSiblingHits++; /* intentionally hung */ },
+    });
+    writeHostRegistry(dirBoundedFb, [hungSibling.record]);
+
+    // With rem=1200ms -> fallbackTimeoutMs ~= 700ms: hung sibling times out BEFORE outer deadline, returning direct timeout cleanly!
+    const callBounded = startCall({ deadlineMs: 1_200 });
+    const tBounded = performance.now();
+    let probeBounded;
+    try {
+      probeBounded = await probeAntigravityHost({
+        stateDir: dirBoundedFb,
+        env: { ANTIGRAVITY_LS_ADDRESS: ls408Addr, ANTIGRAVITY_CSRF_TOKEN: csrfDirect },
+        binary: { command: process.execPath, prefixArgs: [] },
+        signal: callBounded.signal,
+      });
+    } finally {
+      callBounded.dispose();
+    }
+    const elapsedBounded = performance.now() - tBounded;
+    assert.equal(callBounded.signal.aborted, false, 'bounded fallback must return before outer deadline');
+    assert.equal(hungSiblingHits, 1);
+    assert.equal(probeBounded.reachable, false);
+    assert.equal(probeBounded.mode, 'direct');
+    assert.equal(probeBounded.hostState, 'timeout');
+    assert.equal(probeBounded.reason, 'route_unverified');
+    assert.ok(elapsedBounded < 1_150, `bounded fallback must leave ~500ms headroom, took ${Math.round(elapsedBounded)}ms`);
+
+    // With rem=650ms -> fallbackTimeoutMs = Math.floor(650 - 500) = 150 < 250: skip fallback completely (0 sibling hits)!
+    hungSiblingHits = 0;
+    const callSkip = startCall({ deadlineMs: 650 });
+    let probeSkipped;
+    try {
+      probeSkipped = await probeAntigravityHost({
+        stateDir: dirBoundedFb,
+        env: { ANTIGRAVITY_LS_ADDRESS: ls408Addr, ANTIGRAVITY_CSRF_TOKEN: csrfDirect },
+        binary: { command: process.execPath, prefixArgs: [] },
+        signal: callSkip.signal,
+      });
+    } finally {
+      callSkip.dispose();
+    }
+    assert.equal(callSkip.signal.aborted, false);
+    assert.equal(hungSiblingHits, 0, 'fallback probe must be skipped cleanly when fallbackTimeoutMs < 250');
+    assert.equal(probeSkipped.reachable, false);
+    assert.equal(probeSkipped.mode, 'direct');
+    assert.equal(probeSkipped.hostState, 'timeout');
+    assert.equal(probeSkipped.reason, 'route_unverified');
+  }
+
+  // 3. C1 P2-3: probeHostsConcurrently prefers non-route_unavailable errors over route_unavailable,
+  //    preserving newest-first priority within the same tier!
+  {
+    const deadPort = await closedLoopbackPort();
+    const deadRecord = (publishedAt, lsPort) => ({
+      schemaVersion: 1,
+      pid: process.pid,
+      port: deadPort,
+      generation: crypto.randomUUID(),
+      token: crypto.randomBytes(16).toString('hex'),
+      publishedAt,
+      lsKey: computeLsKey(`127.0.0.1:${lsPort}`, `csrf-dead-${lsPort}`),
+      callerRoles: true,
+    });
+
+    // 3a. Newer route_unverified (HTTP 408) beats older route_unavailable (closed port).
+    const dirErr1 = path.join(fixture.root, 'r12-err-prio-1');
+    const host408 = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48220', 'csrf-408'),
+      publishedAt: baseTs + 2000,
+      handler: (_req, res) => {
+        res.writeHead(408, { 'Content-Type': 'text/plain' });
+        res.end('timeout');
+      },
+    });
+    writeHostRegistry(dirErr1, [host408.record, deadRecord(baseTs + 1000, 48221)]);
+    const probeErr1 = await probeAntigravityHost({ stateDir: dirErr1, env: {} });
+    assert.equal(probeErr1.reachable, false);
+    assert.equal(probeErr1.hostState, 'timeout');
+    assert.equal(probeErr1.reason, 'route_unverified');
+
+    // 3b. Newer route_unavailable (closed port) yields to older non-route_unavailable (access_denied 403).
+    const dirErr2 = path.join(fixture.root, 'r12-err-prio-2');
+    const host403 = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48222', 'csrf-403'),
+      publishedAt: baseTs + 1000,
+      handler: (_req, res) => {
+        const payload = JSON.stringify({ ok: false, reason: 'access_denied', message: 'Invalid bridge host generation.', deliveryUnknown: false });
+        res.writeHead(403, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+        res.end(payload);
+      },
+    });
+    writeHostRegistry(dirErr2, [deadRecord(baseTs + 2000, 48223), host403.record]);
+    const probeErr2 = await probeAntigravityHost({ stateDir: dirErr2, env: {} });
+    assert.equal(probeErr2.reachable, false);
+    assert.equal(probeErr2.hostState, 'access_denied');
+    assert.equal(probeErr2.reason, 'access_denied');
+
+    // 3c. Same tier (both non-route_unavailable): newest-first priority keeps newer protocol_incompatible over older access_denied!
+    const dirErr3 = path.join(fixture.root, 'r12-err-prio-3');
+    const hostProto = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48224', 'csrf-proto'),
+      publishedAt: baseTs + 2000,
+      handler: (_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html>invalid</html>');
+      },
+    });
+    const hostDeniedOld = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48225', 'csrf-403-old'),
+      publishedAt: baseTs + 1000,
+      handler: (_req, res) => {
+        const payload = JSON.stringify({ ok: false, reason: 'access_denied', message: 'Denied.', deliveryUnknown: false });
+        res.writeHead(403, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+        res.end(payload);
+      },
+    });
+    writeHostRegistry(dirErr3, [hostProto.record, hostDeniedOld.record]);
+    const probeErr3 = await probeAntigravityHost({ stateDir: dirErr3, env: {} });
+    assert.equal(probeErr3.reachable, false);
+    assert.equal(probeErr3.hostState, 'protocol_incompatible');
+    assert.equal(probeErr3.reason, 'protocol_incompatible');
+  }
+
+  // 4. C1 P2-4: runAntigravityHostSidecar forwards platform to startAntigravityHostServer,
+  //    and startAntigravityHostServer forwards platform to backfillAntigravityDiskIndex!
+  {
+    const lsPlat = await mockLsServer(t, { csrfToken: 'csrf-r12-sidecar-plat', conversations: new Map() });
+    const fakeBin = path.join(fixture.root, 'r12-sidecar-agy.exe');
+    fs.writeFileSync(fakeBin, '');
+
+    if (process.platform === 'win32') {
+      // 4a. Sidecar with platform: 'linux' ignores lowercase multi_agent_bridge_antigravity_bin in startAntigravityHostServer.
+      const dirSidecarLinux = path.join(fixture.root, 'r12-sidecar-linux');
+      const stdinLinux = new PassThrough();
+      const stderrLinux = new PassThrough();
+      const sidecarLinux = runAntigravityHostSidecar({
+        env: {
+          MULTI_AGENT_BRIDGE_STATE_DIR: dirSidecarLinux,
+          ANTIGRAVITY_LS_ADDRESS: lsPlat.lsAddress,
+          ANTIGRAVITY_CSRF_TOKEN: 'csrf-r12-sidecar-plat',
+          multi_agent_bridge_antigravity_bin: fakeBin,
+          PATH: '',
+          LOCALAPPDATA: '',
+          USERPROFILE: '',
+          HOME: '',
+        },
+        argv: ['--exit-on-stdin-close'],
+        stdin: stdinLinux,
+        stderr: stderrLinux,
+        platform: 'linux',
+        livenessIntervalMs: 0,
+      });
+      t.after(async () => {
+        if (!stdinLinux.writableEnded) stdinLinux.end();
+        await sidecarLinux;
+      });
+      const hostFileLinux = path.join(dirSidecarLinux, 'antigravity-host.json');
+      const waitL = Date.now() + 5000;
+      while (!fs.existsSync(hostFileLinux) && Date.now() < waitL) await delay(20);
+      assert.equal(fs.existsSync(hostFileLinux), true);
+      const probeSidecarLinux = await probeAntigravityHost({ stateDir: dirSidecarLinux, env: {} });
+      assert.equal(probeSidecarLinux.reachable, true);
+      assert.equal(probeSidecarLinux.binaryAvailable, false, 'sidecar(platform:linux) must forward platform to startAntigravityHostServer and ignore lowercase win32 bin env');
+      stdinLinux.end();
+      assert.equal(await sidecarLinux, 0);
+
+      // Sidecar with platform: 'win32' resolves lowercase multi_agent_bridge_antigravity_bin.
+      const dirSidecarWin = path.join(fixture.root, 'r12-sidecar-win');
+      const stdinWin = new PassThrough();
+      const stderrWin = new PassThrough();
+      const sidecarWin = runAntigravityHostSidecar({
+        env: {
+          MULTI_AGENT_BRIDGE_STATE_DIR: dirSidecarWin,
+          antigravity_ls_address: lsPlat.lsAddress,
+          antigravity_csrf_token: 'csrf-r12-sidecar-plat',
+          multi_agent_bridge_antigravity_bin: fakeBin,
+          PATH: '',
+          LOCALAPPDATA: '',
+          USERPROFILE: '',
+          HOME: '',
+        },
+        argv: ['--exit-on-stdin-close'],
+        stdin: stdinWin,
+        stderr: stderrWin,
+        platform: 'win32',
+        livenessIntervalMs: 0,
+      });
+      t.after(async () => {
+        if (!stdinWin.writableEnded) stdinWin.end();
+        await sidecarWin;
+      });
+      const hostFileWin = path.join(dirSidecarWin, 'antigravity-host.json');
+      const waitW = Date.now() + 5000;
+      while (!fs.existsSync(hostFileWin) && Date.now() < waitW) await delay(20);
+      assert.equal(fs.existsSync(hostFileWin), true);
+      const probeSidecarWin = await probeAntigravityHost({ stateDir: dirSidecarWin, env: {} });
+      assert.equal(probeSidecarWin.reachable, true);
+      assert.equal(probeSidecarWin.binaryAvailable, true, 'sidecar(platform:win32) must resolve lowercase multi_agent_bridge_antigravity_bin');
+      stdinWin.end();
+      assert.equal(await sidecarWin, 0);
+
+      // 4b. startAntigravityHostServer forwards platform to backfillAntigravityDiskIndex!
+      //     Use a drive-relative POSIX path (/...) on same drive so platform:'linux' passes isLocalAbsolutePath
+      //     and observe path.posix.join (forward slashes) during background backfill lstat calls.
+      const resolvedAppData = path.resolve(path.join(fixture.root, 'r12-bg-appdata'));
+      if (path.parse(resolvedAppData).root.toUpperCase() === path.parse(process.cwd()).root.toUpperCase()) {
+        const convDir = path.join(resolvedAppData, 'conversations');
+        fs.mkdirSync(convDir, { recursive: true });
+        for (let i = 1; i <= 50; i++) {
+          const id = `99000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+          fs.writeFileSync(path.join(convDir, `${id}.db`), '');
+        }
+        const posixAppData = `/${resolvedAppData.slice(path.parse(resolvedAppData).root.length).replaceAll('\\', '/')}`;
+        const bgConvs = new Map();
+        for (let i = 1; i <= 50; i++) {
+          const id = `99000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+          bgConvs.set(id, {
+            conversationId: id,
+            annotations: { title: `BG ${i}`, archived: false },
+            state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-28T09:00:00Z' },
+          });
+        }
+        let getCount = 0;
+        const lsBg = http.createServer((req, res) => {
+          const chunks = [];
+          req.on('data', c => chunks.push(c));
+          req.on('end', () => {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            if (req.url === '/product.v1.ConversationService/GetConversation') {
+              getCount++;
+              const found = bgConvs.get(body.conversationId);
+              if (!found) {
+                res.writeHead(404, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ code: 'not_found' }));
+                return;
+              }
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ conversation: found }));
+              return;
+            }
+            res.writeHead(404).end('{}');
+          });
+        });
+        await new Promise(resolve => lsBg.listen(0, '127.0.0.1', resolve));
+        t.after(() => new Promise(resolve => lsBg.close(resolve)));
+        const lsBgAddr = `127.0.0.1:${lsBg.address().port}`;
+
+        const dirBg = path.join(fixture.root, 'r12-bg-host');
+        const bgHost = await startAntigravityHostServer({
+          stateDir: dirBg,
+          lsAddress: lsBgAddr,
+          csrfToken: 'csrf-r12-bg',
+          env: {
+            ANTIGRAVITY_LS_ADDRESS: lsBgAddr,
+            ANTIGRAVITY_APP_DATA_DIR: posixAppData,
+          },
+          backgroundIndex: true,
+          platform: 'linux',
+        });
+        t.after(() => bgHost.close());
+
+        // Trigger a foreground /list with limit: 1 so boundConversationsDir is set AND uncached items remain for background backfill.
+        const listedBg = await listAntigravityConversations({ stateDir: dirBg, env: {}, limit: 1 });
+        assert.equal(listedBg.conversations.length, 1);
+
+        // Spy on fs.promises.lstat after /list returns to capture paths built by backfillAntigravityDiskIndex!
+        const origPromiseLstat = fs.promises.lstat;
+        const backfillStatPaths = [];
+        t.mock.method(fs.promises, 'lstat', (target, ...rest) => {
+          const str = String(target);
+          if (str.includes('r12-bg-appdata') && str.endsWith('.db')) backfillStatPaths.push(str);
+          return origPromiseLstat.call(fs.promises, target, ...rest);
+        });
+        try {
+          const waitBg = Date.now() + 3_000;
+          while (backfillStatPaths.length === 0 && Date.now() < waitBg) await delay(25);
+          assert.ok(backfillStatPaths.length > 0, 'background backfill must scan boundConversationsDir');
+          assert.ok(
+            backfillStatPaths.every(p => !p.includes('\\') && p.startsWith(posixAppData)),
+            `backfillAntigravityDiskIndex must receive forwarded platform:'linux' (POSIX separators), got ${backfillStatPaths[0]}`,
+          );
+        } finally {
+          t.mock.restoreAll();
+        }
+        await bgHost.close();
+      }
+    }
+  }
+});

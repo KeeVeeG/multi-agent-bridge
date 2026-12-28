@@ -326,7 +326,7 @@ function collectDirChildren(relPaths) {
     const key = dirRel === '.' ? '' : fold(dirRel);
     let set = byDir.get(key);
     if (!set) { set = new Set(); byDir.set(key, set); }
-    set.add(childName);
+    set.add(fold(childName));
   };
   for (const rel of relPaths) {
     for (let cur = rel; cur && cur !== '.'; cur = path.posix.dirname(cur)) {
@@ -707,15 +707,7 @@ function removeObsoleteDirs(baseDir, obsoleteDirs, retryOptions, { tolerateLocke
       return true;
     };
     try {
-      if (tolerateLockedEmpty) {
-        retryOnSharingError(() => {
-          if (!beforeRemove()) return;
-          try { fs.rmdirSync(full); }
-          catch (error) { if (error.code !== 'ENOENT') throw error; }
-        }, dirRetry);
-      } else {
-        rmdirWithDeletePendingRetry(full, allowedChildrenByDir?.get(fold(rel)), dirRetry, { beforeRemove });
-      }
+      rmdirWithDeletePendingRetry(full, allowedChildrenByDir?.get(fold(rel)), dirRetry, { beforeRemove });
     } catch (error) {
       if (tolerateLockedEmpty && ['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(error?.code) && directoryHasOnlyEmptySubdirs(full)) {
         continue;
@@ -917,7 +909,8 @@ function syncStageInPlace({ sourceDir, srcTree, destination, destTree, retryOpti
   for (const rel of triggers) moveStagedFile(rel);
 
   const obsoleteDirs = [...destTree.dirs].filter(dir => !srcDirsByFolded.has(fold(dir)));
-  removeObsoleteDirs(destination, obsoleteDirs, retryOptions, { tolerateLockedEmpty: true });
+  const allowedChildrenByDir = collectDirChildren([...staleFiles, ...obsoleteDirs]);
+  removeObsoleteDirs(destination, obsoleteDirs, retryOptions, { tolerateLockedEmpty: true, allowedChildrenByDir });
   for (const dir of obsoleteDirs) {
     if (!fs.existsSync(path.join(destination, dir))) destTree.dirs.delete(dir);
   }
@@ -925,20 +918,17 @@ function syncStageInPlace({ sourceDir, srcTree, destination, destTree, retryOpti
 }
 
 function removeStageInPlace(destination, destTree, retryOptions) {
+  const allowedChildrenByDir = collectDirChildren([...destTree.files.keys(), ...destTree.dirs]);
   const { regular, triggers } = partitionSyncFiles(destTree.files.keys());
   const nonMarkerTriggers = triggers.filter(rel => rel !== stageMarker).reverse();
   const markerFiles = triggers.filter(rel => rel === stageMarker);
   for (const rel of [...nonMarkerTriggers, ...regular, ...markerFiles]) {
     unlinkStageFile(destination, rel, destTree, retryOptions);
   }
-  removeObsoleteDirs(destination, [...destTree.dirs], retryOptions, { tolerateLockedEmpty: true });
+  removeObsoleteDirs(destination, [...destTree.dirs], retryOptions, { tolerateLockedEmpty: true, allowedChildrenByDir });
   const dirRetry = { ...retryOptions, timeoutMs: Math.min(retryOptions.timeoutMs ?? 3000, 300) };
   try {
-    retryOnSharingError(() => {
-      refuseLink(destination);
-      try { fs.rmdirSync(destination); }
-      catch (error) { if (error.code !== 'ENOENT') throw error; }
-    }, dirRetry);
+    rmdirWithDeletePendingRetry(destination, allowedChildrenByDir.get(''), dirRetry);
   } catch (error) {
     if (!(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(error?.code) && directoryHasOnlyEmptySubdirs(destination))) {
       throw attachLockedPath(error, destination);
@@ -1030,7 +1020,19 @@ function inPlacePublisher(sourceDir, destination, fileRetryOptions, checkParent)
         return;
       }
       const scratchDir = path.join(sourceDir, `.restore-${randomUUID()}`);
-      fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
+      retryOnSharingError(() => {
+        refuseLink(sourceDir);
+        const sourceStat = fs.lstatSync(sourceDir, { throwIfNoEntry: false });
+        if (!sourceStat) {
+          fs.mkdirSync(sourceDir, { mode: 0o700 });
+          retryOptions.checkParent();
+          restrictDirectory(sourceDir);
+        } else if (sourceStat.isSymbolicLink() || !sourceStat.isDirectory()) {
+          throw new InstallerError('Refusing to traverse symbolic link or non-directory.');
+        }
+        refuseLink(scratchDir);
+        fs.mkdirSync(scratchDir, { mode: 0o700 });
+      }, retryOptions);
       try {
         syncStageInPlace({
           sourceDir: backupDirectory, srcTree: previous, destination,
@@ -2791,7 +2793,12 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       if (!opencodeStageKind(ocBackupDirectory)) {
         throw new InstallerError(`The preserved OpenCode predecessor ${path.basename(ocBackupDirectory)} is no longer a verified installer stage.`);
       }
-      fs.mkdirSync(ocTemporary, { mode: 0o700 });
+      retryOnSharingError(() => {
+        refuseLink(ocTemporary);
+        fs.mkdirSync(ocTemporary, { mode: 0o700 });
+      }, { ...fileRetryOptions, checkParent: checkConfigParent });
+      checkConfigParent();
+      refuseLink(ocTemporary);
       restrictDirectory(ocTemporary);
       inPlace.restore(ocBackupDirectory);
       let cleanupError = null;
@@ -3205,7 +3212,12 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       if (!antigravityStageKind(agBackupDirectory)) {
         throw new InstallerError(`The preserved Antigravity predecessor ${path.basename(agBackupDirectory)} is no longer a verified installer stage.`);
       }
-      fs.mkdirSync(agTemporary, { mode: 0o700 });
+      retryOnSharingError(() => {
+        refuseLink(agTemporary);
+        fs.mkdirSync(agTemporary, { mode: 0o700 });
+      }, { ...fileRetryOptions, checkParent: checkStageParent });
+      checkStageParent();
+      refuseLink(agTemporary);
       restrictDirectory(agTemporary);
       inPlace.restore(agBackupDirectory);
       let cleanupError = null;

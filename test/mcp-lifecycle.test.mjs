@@ -969,8 +969,12 @@ test('R11 C1 P2-1: readEnvLast honors win32 last-key case-insensitive overrides 
     const fixture = await nativeFixture(t);
     fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
     const codexHostFile = path.join(fixture.stateDir, 'codex-host.json');
-    const suppressedPipe = process.platform === 'win32' ? '\\\\.\\pipe\\codex-r11-suppressed' : path.join(fixture.root, 'codex-r11-suppressed.sock');
-    const okPipe = process.platform === 'win32' ? '\\\\.\\pipe\\codex-r11-ok' : path.join(fixture.root, 'codex-r11-ok.sock');
+    const suppressedPipe = process.platform === 'win32'
+      ? '\\\\.\\pipe\\codex-r11-suppressed'
+      : path.join('/tmp', `mab-r11-sup-${randomUUID().slice(0, 8)}.sock`);
+    const okPipe = process.platform === 'win32'
+      ? '\\\\.\\pipe\\codex-r11-ok'
+      : path.join('/tmp', `mab-r11-ok-${randomUUID().slice(0, 8)}.sock`);
 
     const suppressed = server(t, undefined, {
       platform: 'win32',
@@ -1061,5 +1065,114 @@ test('R11 C1 P2-1: readEnvLast honors win32 last-key case-insensitive overrides 
     assert.equal(modReply.result._meta['multi-agent-bridge/outcome'].outcome.reason, 'access_denied');
     modClient.input.end();
     await modClient.done;
+  }
+});
+
+test('R12 C9 P2-1: runMcpServer forwards platform consistently to defaultStateDir, safeStateDir, host initializers, and callTool context', async t => {
+  const { readDiagnosticEvents, resetDiagnosticsCache } = await import('../lib/diagnostics.mjs');
+  t.after(() => resetDiagnosticsCache());
+
+  const source = fs.readFileSync(new URL('../scripts/mcp.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /\bdefaultStateDir\(\{\s*env\s*\}\)/, 'scripts/mcp.mjs must forward platform to every defaultStateDir call');
+  assert.doesNotMatch(source, /\bsafeStateDir\(\s*env\s*\)/, 'scripts/mcp.mjs must forward platform to every safeStateDir call');
+
+  for (const targetPlatform of ['win32', 'linux']) {
+    // 1. callTool forwards platform in context and safeStateDir(env, platform) routes initialize & tool diagnostics.
+    {
+      const fixture = await nativeFixture(t);
+      const dirA = path.join(fixture.root, 'state-upper');
+      const dirB = path.join(fixture.root, 'state-lower');
+      fs.mkdirSync(dirA, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(dirB, { recursive: true, mode: 0o700 });
+      const expectedDir = targetPlatform === 'win32' ? dirB : dirA;
+      const otherDir = targetPlatform === 'win32' ? dirA : dirB;
+
+      const seenContexts = [];
+      const client = server(t, async (_name, _args, ctx) => {
+        seenContexts.push(ctx);
+        return {};
+      }, {
+        platform: targetPlatform,
+        env: {
+          MULTI_AGENT_BRIDGE_STATE_DIR: dirA,
+          multi_agent_bridge_state_dir: dirB,
+          MULTI_AGENT_BRIDGE_LOG: 'info',
+          CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+        },
+      });
+      await client.initialize();
+      client.write(send(`ping-${targetPlatform}`));
+      const reply = await client.response(`ping-${targetPlatform}`);
+      assert.equal(reply.result.isError, undefined);
+      client.input.end();
+      await client.done;
+
+      assert.equal(seenContexts.length, 1);
+      assert.equal(seenContexts[0].platform, targetPlatform, `callTool context.platform must be forwarded for ${targetPlatform}`);
+      const expectedEvents = readDiagnosticEvents({ stateDir: expectedDir });
+      const otherEvents = readDiagnosticEvents({ stateDir: otherDir });
+      assert.ok(expectedEvents.some(e => e.op === 'initialize'), `initialize diag event must route to ${targetPlatform} stateDir`);
+      assert.ok(expectedEvents.some(e => e.op === 'send'), `tools/call diag event must route to ${targetPlatform} stateDir`);
+      assert.equal(otherEvents.length, 0, `inactive stateDir must not receive diag events for ${targetPlatform}`);
+    }
+
+    // 2. publishHostOnInitialize routes codex-host.json via defaultStateDir({ env, platform }).
+    {
+      const fixture = await nativeFixture(t);
+      const dirA = path.join(fixture.root, 'codex-upper');
+      const dirB = path.join(fixture.root, 'codex-lower');
+      fs.mkdirSync(dirA, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(dirB, { recursive: true, mode: 0o700 });
+      const expectedDir = targetPlatform === 'win32' ? dirB : dirA;
+      const otherDir = targetPlatform === 'win32' ? dirA : dirB;
+      const pipePath = process.platform === 'win32'
+        ? `\\\\.\\pipe\\codex-r12-p21-${randomUUID()}`
+        : path.join('/tmp', `mab-r12-p21-${randomUUID().slice(0, 8)}.sock`);
+
+      const client = server(t, undefined, {
+        platform: targetPlatform,
+        env: {
+          MULTI_AGENT_BRIDGE_STATE_DIR: dirA,
+          multi_agent_bridge_state_dir: dirB,
+          CODEX_APP_TOOLS_PIPE_PATH: pipePath,
+          CODEX_THREAD_ID: `r12-codex-${targetPlatform}`,
+          CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+        },
+      });
+      await client.initialize();
+      assert.equal(fs.existsSync(path.join(expectedDir, 'codex-host.json')), true, `publishHostOnInitialize must write codex-host.json to ${targetPlatform} stateDir`);
+      assert.equal(fs.existsSync(path.join(otherDir, 'codex-host.json')), false, `publishHostOnInitialize must not write codex-host.json to inactive stateDir for ${targetPlatform}`);
+      client.input.end();
+      await client.done;
+    }
+
+    // 3. startAntigravityHostOnInitialize routes antigravity-host.json via defaultStateDir({ env, platform }).
+    {
+      const fixture = await nativeFixture(t);
+      const dirA = path.join(fixture.root, 'ag-upper');
+      const dirB = path.join(fixture.root, 'ag-lower');
+      fs.mkdirSync(dirA, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(dirB, { recursive: true, mode: 0o700 });
+      const expectedDir = targetPlatform === 'win32' ? dirB : dirA;
+      const otherDir = targetPlatform === 'win32' ? dirA : dirB;
+
+      const client = server(t, undefined, {
+        platform: targetPlatform,
+        env: {
+          MULTI_AGENT_BRIDGE_STATE_DIR: dirA,
+          multi_agent_bridge_state_dir: dirB,
+          MULTI_AGENT_BRIDGE_CLIENT: 'antigravity',
+          ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42221',
+          ANTIGRAVITY_CSRF_TOKEN: `r12-ag-${targetPlatform}`,
+          CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+        },
+      });
+      await client.initialize();
+      assert.equal(fs.existsSync(path.join(expectedDir, 'antigravity-host.json')), true, `startAntigravityHostOnInitialize must write antigravity-host.json to ${targetPlatform} stateDir`);
+      assert.equal(fs.existsSync(path.join(otherDir, 'antigravity-host.json')), false, `startAntigravityHostOnInitialize must not write antigravity-host.json to inactive stateDir for ${targetPlatform}`);
+      client.input.end();
+      await client.done;
+      assert.equal(fs.existsSync(path.join(expectedDir, 'antigravity-host.json')), false);
+    }
   }
 });

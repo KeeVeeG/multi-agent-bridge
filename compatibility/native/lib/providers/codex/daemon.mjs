@@ -48,6 +48,7 @@ export class DaemonUnavailableError extends Error {
 
 export const NOT_RUNNING_MESSAGE = 'No Codex daemon is running; `codex app-server daemon start` starts one. The bridge never starts it.';
 const DAEMON_NOT_RUNNING_RE = /connection refused|no such file or directory|cannot find the (?:file|path)|os error (?:2|3|61|111|10050|10054|10061)\b/i;
+const ACCESS_DENIED_STDERR_RE = /permission denied|access is denied|os error (?:5|13)\b/i;
 /** An open proxy exited abnormally, or the server indicated an internal error, restart or temporary outage. */
 export const ABNORMAL_CLOSE = 'DAEMON_ABNORMAL_CLOSE';
 const CMD_SHIM_MESSAGE = 'MULTI_AGENT_BRIDGE_CODEX_BIN must point to a native Codex .exe, not a script or another file.';
@@ -263,7 +264,7 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
         }, async rpcSpan => {
           if (closed || stdoutEnded || child.stdin?.destroyed || child.stdin?.writableEnded) {
             const err = closeCause ?? (opened
-              ? failure('The Codex daemon connection is closed.', 'route_unavailable', { code: ABNORMAL_CLOSE })
+              ? postOpenCloseError(child.exitCode ?? exitedCode ?? null, 'The Codex daemon connection is closed.')
               : Object.assign(new DaemonUnavailableError('The Codex daemon connection is closed.'), { reason: 'route_unavailable' }));
             const reason = err?.reason
               ?? (err?.code === 'DAEMON_TIMEOUT' ? 'route_unverified'
@@ -417,7 +418,7 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
         if (closed) return;
         const stderrBytes = Buffer.byteLength(stderr, 'utf8');
         const stderrClass = classifyStderr(stderr);
-        const openDetail = /permission denied|access is denied|os error (?:5|13)\b/i.test(stderr) ? 'daemon_access_denied'
+        const openDetail = ACCESS_DENIED_STDERR_RE.test(stderr) ? 'daemon_access_denied'
           : /SUN_LEN|socket path (?:is )?too long/i.test(stderr) ? 'daemon_socket_too_long'
           : (/failed to connect/i.test(stderr) && DAEMON_NOT_RUNNING_RE.test(stderr)) ? 'daemon_not_running'
           : 'daemon_unreachable';
@@ -450,12 +451,16 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
         fail(new DaemonUnavailableError(detail));
       }
 
+      function postOpenCloseError(code, unexpectedMessage) {
+        if (ACCESS_DENIED_STDERR_RE.test(stderr)) return denied();
+        return code === 0
+          ? new DaemonUnavailableError('The Codex daemon proxy disconnected.')
+          : failure(unexpectedMessage, 'route_unavailable', { code: ABNORMAL_CLOSE });
+      }
+
       function failPostOpenClose(code) {
         if (closed) return;
-        if (/permission denied|access is denied|os error (?:5|13)\b/i.test(stderr)) { fail(denied()); return; }
-        fail(code === 0
-          ? new DaemonUnavailableError('The Codex daemon proxy disconnected.')
-          : failure('The Codex daemon connection closed unexpectedly.', 'route_unavailable', { code: ABNORMAL_CLOSE }));
+        fail(postOpenCloseError(code, 'The Codex daemon connection closed unexpectedly.'));
       }
 
       function handleStdoutEnd() {

@@ -588,9 +588,11 @@ async function bridgeDoctor(context, config) {
         } else {
           const peerNames = PROVIDER_IDS.filter(id => id !== who.kind).map(id => PROVIDERS[id].displayName);
           const peerList = peerNames.length <= 1 ? peerNames[0] : `${peerNames.slice(0, -1).join(', ')}, or ${peerNames.at(-1)}`;
+          const otherAltDiag = who.kind === 'antigravity' ? opencode?.diagnosis : antigravity?.diagnosis;
           outboundDiagnosis = (!codexUnused && codex.diagnosis)
-            ? codex.diagnosis
-            : { reason: 'route_unavailable', next_action: `Start a live ${peerList} conversation so ${PROVIDERS[who.kind].displayName} has a reachable peer.` };
+            || (!claudeUnused && claude.diagnosis)
+            || otherAltDiag
+            || { reason: 'route_unavailable', next_action: `Start a live ${peerList} conversation so ${PROVIDERS[who.kind].displayName} has a reachable peer.` };
         }
       }
     } else if (who && !byId[who.kind]?.ready && byId[who.kind]?.report?.diagnosis) {
@@ -1048,7 +1050,10 @@ export async function executeBridgeTool(name, args = {}, context = {}) {
     try {
       const result = await runBridgeTool(name, args, { ...context, signal: call.signal });
       const out = name === 'panel_retry_notice' ? (result?.notice_outcome ?? result?.outcome) : result?.outcome;
-      const noticeDegraded = name === 'panel_send' && result?.notice_outcome && result.notice_outcome.delivered !== true;
+      const settlementDegraded = out?.reason === 'settlement_failed' ||
+        result?.outcome?.reason === 'settlement_failed' ||
+        result?.notice_outcome?.reason === 'settlement_failed';
+      const noticeDegraded = (name === 'panel_send' && result?.notice_outcome && result.notice_outcome.delivered !== true) || settlementDegraded;
       const ok = out ? out.delivered === true : true;
       annotateDiag({
         ok,

@@ -851,3 +851,113 @@ test('R11 [C6 P1-2]: transient root EACCES after Project 0 clears nativeProjects
     nowMock.mock.restore();
   }
 });
+
+test('R12 [C6 P2-2]: continuation page ENOENT and post-identity root ENOENT warn with root DIRECTORY_CHANGED while fresh absent root stays quiet', async t => {
+  const ROOT_CHANGED_WARNING = 'The Claude project metadata directory changed during the read; native metadata was skipped. Refresh to retry.';
+
+  // 1. Fresh first page (no cursor) with nonexistent projectsDir stays quiet with zero warnings.
+  {
+    const fixture = await nativeFixture(t);
+    const res = await listClaudeConversations({
+      projectsDir: path.join(fixture.root, 'projects-r12-never-existed'),
+      registryDir: path.join(fixture.root, 'absent'),
+      stateDir: fixture.stateDir,
+      ownerThreadId: 'owner-r12-fresh',
+      exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+    });
+    assert.deepEqual(res.conversations, []);
+    assert.equal(res.next_cursor, null);
+    assert.deepEqual(res.warnings, []);
+  }
+
+  // 2. Continuation page (cursor present) warns with root DIRECTORY_CHANGED when projectsDir vanishes before page 2.
+  {
+    const fixture = await nativeFixture(t);
+    const projectsDir = path.join(fixture.root, 'projects-r12-continuation-enoent');
+    const ordered = ['proj-first', 'proj-second']
+      .map(name => ({ name, key: hash(name) }))
+      .sort((a, b) => (a.key < b.key ? -1 : 1));
+    const id0 = randomUUID();
+    const id1 = randomUUID();
+    const file0 = path.join(projectsDir, ordered[0].name, `${id0}.jsonl`);
+    writeHistory(path.join(projectsDir, ordered[0].name), id0, [{ type: 'custom-title', sessionId: id0, customTitle: 'Page 1 Project', cwd: fixture.cwd }]);
+    writeHistory(path.join(projectsDir, ordered[1].name), id1, [{ type: 'custom-title', sessionId: id1, customTitle: 'Page 2 Project', cwd: fixture.cwd }]);
+
+    let now = performance.now();
+    const origOpen = fsPromises.open;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const openMock = t.mock.method(fsPromises, 'open', async (target, ...args) => {
+      const handle = await origOpen.call(fsPromises, target, ...args);
+      if (String(target) === file0) {
+        const origClose = handle.close.bind(handle);
+        handle.close = async () => {
+          const result = await origClose();
+          now += 60_000;
+          return result;
+        };
+      }
+      return handle;
+    });
+    let page1;
+    try {
+      page1 = await listClaudeConversations({
+        projectsDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-r12-continuation',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+    } finally {
+      openMock.mock.restore();
+      nowMock.mock.restore();
+    }
+    assert.equal(page1.conversations.length, 1);
+    assert.equal(typeof page1.next_cursor, 'string');
+
+    fs.rmSync(projectsDir, { recursive: true, force: true });
+
+    const page2 = await listClaudeConversations({
+      projectsDir,
+      registryDir: path.join(fixture.root, 'absent'),
+      stateDir: fixture.stateDir,
+      ownerThreadId: 'owner-r12-continuation',
+      cursor: page1.next_cursor,
+      exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+    });
+    assert.deepEqual(page2.conversations, []);
+    assert.equal(page2.next_cursor, null);
+    assert.deepEqual(page2.warnings, [ROOT_CHANGED_WARNING]);
+  }
+
+  // 3. First page (no cursor) where root exists for directoryIdentity(root) then vanishes (ENOENT) before opendir(root) warns with DIRECTORY_CHANGED (not unavailable).
+  {
+    const fixture = await nativeFixture(t);
+    const projectsDir = path.join(fixture.root, 'projects-r12-post-identity-enoent');
+    writeHistory(path.join(projectsDir, 'proj-only'), randomUUID(), [{ type: 'custom-title', customTitle: 'Vanishing Root', cwd: fixture.cwd }]);
+
+    const origOpendir = fsPromises.opendir;
+    let removed = false;
+    const opendirMock = t.mock.method(fsPromises, 'opendir', async (target, ...args) => {
+      if (!removed && String(target) === projectsDir) {
+        removed = true;
+        fs.rmSync(projectsDir, { recursive: true, force: true });
+      }
+      return origOpendir.call(fsPromises, target, ...args);
+    });
+    try {
+      const res = await listClaudeConversations({
+        projectsDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-r12-post-identity',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.equal(removed, true);
+      assert.deepEqual(res.conversations, []);
+      assert.equal(res.next_cursor, null);
+      assert.deepEqual(res.warnings, [ROOT_CHANGED_WARNING]);
+    } finally {
+      opendirMock.mock.restore();
+    }
+  }
+});

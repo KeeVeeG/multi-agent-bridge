@@ -1853,3 +1853,286 @@ test('R11 [C7 P2-1]: pre-connect aborts/errors/timeouts on mutating requestBound
     }
   }
 });
+
+test('R12 [C6 P1-1]: requestBounded skips competing local timer when call deadline binds, uses Math.ceil for local timeout, and prefers BRIDGE_DEADLINE when remainingMs <= 0', async t => {
+  // 1. When signal call deadline binds (remainingMs <= timeoutMs), no competing local setTimeout is armed (node:http and fetchImpl).
+  {
+    const origSetTimeout = globalThis.setTimeout;
+    const makePendingHttpMock = () => t.mock.method(http, 'request', () => {
+      const req = new EventEmitter();
+      req.destroy = () => {};
+      req.end = () => {};
+      return req;
+    });
+
+    // (a) node:http path
+    {
+      const reqMock = makePendingHttpMock();
+      const call = startCall({ deadlineMs: 40 });
+      const keepAlive = origSetTimeout(() => {}, 2_000);
+      let localTimersArmed = 0;
+      const timerMock = t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+        localTimersArmed++;
+        return origSetTimeout(fn, ms, ...args);
+      });
+      try {
+        await assert.rejects(
+          requestBounded('http://127.0.0.1:4371/api/session/ses_bind/prompt', {
+            method: 'POST',
+            body: '{}',
+            signal: call.signal,
+            timeoutMs: 5_000,
+          }),
+          err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.deliveryUnknown === false,
+        );
+        assert.equal(localTimersArmed, 0, 'node:http must not arm a competing local timer when call deadline binds');
+        assert.equal(getEventListeners(call.signal, 'abort').length, 0);
+      } finally {
+        timerMock.mock.restore();
+        clearTimeout(keepAlive);
+        call.dispose();
+        reqMock.mock.restore();
+      }
+    }
+
+    // (b) fetchImpl path
+    {
+      const call = startCall({ deadlineMs: 40 });
+      const keepAlive = origSetTimeout(() => {}, 2_000);
+      let localTimersArmed = 0;
+      const timerMock = t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+        localTimersArmed++;
+        return origSetTimeout(fn, ms, ...args);
+      });
+      const pendingFetch = (_url, { signal }) => new Promise((_resolve, reject) => {
+        const onAbort = () => reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      try {
+        await assert.rejects(
+          requestBounded('http://127.0.0.1:4372/api/info', {
+            method: 'GET',
+            signal: call.signal,
+            timeoutMs: 5_000,
+            fetchImpl: pendingFetch,
+          }),
+          err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+        );
+        assert.equal(localTimersArmed, 0, 'fetchImpl must not arm a competing local timer when call deadline binds');
+        assert.equal(getEventListeners(call.signal, 'abort').length, 0);
+      } finally {
+        timerMock.mock.restore();
+        clearTimeout(keepAlive);
+        call.dispose();
+      }
+    }
+  }
+
+  // 2. When local timeout binds (!deadlineBinds), setTimeout uses Math.max(1, Math.ceil(timeoutMs)) rather than truncating floats.
+  {
+    const origSetTimeout = globalThis.setTimeout;
+
+    // (a) node:http path
+    {
+      const armedDelays = [];
+      const reqMock = t.mock.method(http, 'request', () => {
+        const req = new EventEmitter();
+        req.destroy = () => {};
+        req.end = () => {};
+        return req;
+      });
+      const keepAlive = origSetTimeout(() => {}, 2_000);
+      const timerMock = t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+        armedDelays.push(ms);
+        return origSetTimeout(fn, ms, ...args);
+      });
+      try {
+        await assert.rejects(
+          requestBounded('http://127.0.0.1:4373/api/info', {
+            method: 'GET',
+            timeoutMs: 25.2,
+          }),
+          err => err.code === 'OPENCODE_TIMEOUT',
+        );
+        assert.deepEqual(armedDelays, [26], 'node:http local timeout must ceil fractional timeoutMs');
+      } finally {
+        timerMock.mock.restore();
+        clearTimeout(keepAlive);
+        reqMock.mock.restore();
+      }
+    }
+
+    // (b) fetchImpl path
+    {
+      const armedDelays = [];
+      const keepAlive = origSetTimeout(() => {}, 2_000);
+      const timerMock = t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+        armedDelays.push(ms);
+        return origSetTimeout(fn, ms, ...args);
+      });
+      const pendingFetch = (_url, { signal }) => new Promise((_resolve, reject) => {
+        const onAbort = () => reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      try {
+        await assert.rejects(
+          requestBounded('http://127.0.0.1:4374/api/info', {
+            method: 'GET',
+            timeoutMs: 25.2,
+            fetchImpl: pendingFetch,
+          }),
+          err => err.code === 'OPENCODE_TIMEOUT',
+        );
+        assert.deepEqual(armedDelays, [26], 'fetchImpl local timeout must ceil fractional timeoutMs');
+      } finally {
+        timerMock.mock.restore();
+        clearTimeout(keepAlive);
+      }
+    }
+  }
+
+  // 3. When local timer fires after monotonic call deadline expired (remainingMs <= 0) before startCall aborts signal, BRIDGE_DEADLINE wins.
+  {
+    const origSetTimeout = globalThis.setTimeout;
+    const baseNow = performance.now();
+
+    // (a) node:http pre-connect POST
+    {
+      let fakeNow = baseNow;
+      const nowMock = t.mock.method(performance, 'now', () => fakeNow);
+      const call = startCall({ deadlineMs: 500, startedAt: fakeNow });
+      const keepAlive = origSetTimeout(() => {}, 2_000);
+      const reqMock = t.mock.method(http, 'request', () => {
+        const req = new EventEmitter();
+        req.destroy = () => {};
+        req.end = () => {};
+        return req;
+      });
+      const timerMock = t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => origSetTimeout(() => {
+        fakeNow += 600;
+        fn(...args);
+      }, Math.min(ms, 15)));
+      try {
+        await assert.rejects(
+          requestBounded('http://127.0.0.1:4375/api/session/ses_stall/prompt', {
+            method: 'POST',
+            body: '{}',
+            signal: call.signal,
+            timeoutMs: 20,
+          }),
+          err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.deliveryUnknown === false,
+        );
+        assert.equal(call.signal.aborted, false, 'deadline classification must not depend on startCall timer having already run');
+      } finally {
+        timerMock.mock.restore();
+        reqMock.mock.restore();
+        clearTimeout(keepAlive);
+        call.dispose();
+        nowMock.mock.restore();
+      }
+    }
+
+    // (b) fetchImpl GET
+    {
+      let fakeNow = baseNow;
+      const nowMock = t.mock.method(performance, 'now', () => fakeNow);
+      const call = startCall({ deadlineMs: 500, startedAt: fakeNow });
+      const keepAlive = origSetTimeout(() => {}, 2_000);
+      const pendingFetch = (_url, { signal }) => new Promise((_resolve, reject) => {
+        const onAbort = () => reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      const timerMock = t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => origSetTimeout(() => {
+        fakeNow += 600;
+        fn(...args);
+      }, Math.min(ms, 15)));
+      try {
+        await assert.rejects(
+          requestBounded('http://127.0.0.1:4376/api/info', {
+            method: 'GET',
+            signal: call.signal,
+            timeoutMs: 20,
+            fetchImpl: pendingFetch,
+          }),
+          err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+        );
+        assert.equal(call.signal.aborted, false, 'fetchImpl deadline classification must win even before signal.aborted flips');
+      } finally {
+        timerMock.mock.restore();
+        clearTimeout(keepAlive);
+        call.dispose();
+        nowMock.mock.restore();
+      }
+    }
+  }
+});
+
+test('R12 [C6 P2-1]: resolveLiveOpenCodeService fails fast with serviceChanged on disk PID mismatch without probing restarted process', async t => {
+  const stateDir = makeTempDir(t);
+  const serviceFile = path.join(stateDir, 'service.json');
+  fs.writeFileSync(
+    serviceFile,
+    JSON.stringify({ url: 'http://127.0.0.1:4391', pid: 22222, version: '2.6.0' }),
+    { mode: 0o600 },
+  );
+
+  // 1. Both dead and live restarted PIDs on the same port skip probeOneRegistration completely and fail fast with serviceChanged: true.
+  for (const restartedAlive of [false, true]) {
+    let fetchCalls = 0;
+    let isAliveCalls = 0;
+    await assert.rejects(
+      resolveLiveOpenCodeService({
+        env: {},
+        opencode: {
+          stateDir,
+          fetch: async () => {
+            fetchCalls++;
+            return new Response('restarting', { status: 503 });
+          },
+          isAlive: () => {
+            isAliveCalls++;
+            return restartedAlive;
+          },
+        },
+        expectedService: {
+          origin: 'http://127.0.0.1:4391',
+          source: 'disk',
+          channel: 'default',
+          sortKey: '',
+          pid: 11111,
+          version: '2.6.0',
+        },
+      }),
+      err => err.reason === 'route_unverified' && err.deliveryUnknown === false && err.serviceChanged === true,
+      `restartedAlive=${restartedAlive}: mismatched disk PID must fail fast with serviceChanged=true`,
+    );
+    assert.equal(fetchCalls, 0, `restartedAlive=${restartedAlive}: must not send HTTP probe to restarted PID`);
+    assert.equal(isAliveCalls, 0, `restartedAlive=${restartedAlive}: must skip registration before liveness probe`);
+  }
+
+  // 2. Env URL override (reg.pid === undefined) still probes /api/info and detects restarted PID post-probe.
+  {
+    let fetchCalls = 0;
+    await assert.rejects(
+      resolveLiveOpenCodeService({
+        env: { MULTI_AGENT_BRIDGE_OPENCODE_URL: 'http://127.0.0.1:4392' },
+        fetchImpl: async () => {
+          fetchCalls++;
+          return Response.json({ version: '2.6.0', pid: 22222 });
+        },
+        expectedService: {
+          origin: 'http://127.0.0.1:4392',
+          source: 'env',
+          channel: 'override',
+          pid: 11111,
+          version: '2.6.0',
+        },
+      }),
+      err => err.reason === 'route_unverified' && err.deliveryUnknown === false && err.serviceChanged === true,
+    );
+    assert.equal(fetchCalls, 1, 'env URL without reg.pid must still verify PID via /api/info');
+  }
+});

@@ -1698,3 +1698,122 @@ test('R10 C8-P1-3: backward NTP jump prunes stale future-dated segments (> +1d) 
     );
   }
 });
+
+test('R12 C8-P2-4: appendPayloadToFileSink fails open after 2 missing rescans without resurrecting pruned lower segments behind burst frontier', t => {
+  const stateDir = makeTempDir(t);
+  const fixedNow = Date.UTC(2026, 11, 28, 16, 0, 0);
+  const env = { MULTI_AGENT_BRIDGE_LOG: 'debug' };
+  const diagDir = path.join(stateDir, 'diagnostics');
+  fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+  const realDiag = fs.realpathSync.native(diagDir);
+
+  const line = detail => `${JSON.stringify({
+    v: 1,
+    ts: '2026-12-28T16:00:00.000Z',
+    pid: 1,
+    comp: 'mcp',
+    lvl: 'info',
+    op: 'rpc',
+    detail,
+  })}\n`;
+
+  const seg = idx => path.join(realDiag, `bridge-20261228-${String(idx).padStart(2, '0')}.jsonl`);
+  // Initial frontier at 02; each attempt sees the candidate pruned while peers jump ahead: 02 -> 05 -> 08 -> 11.
+  fs.writeFileSync(seg(2), line('peer_02'), { mode: 0o600 });
+
+  const jumps = new Map([[2, 5], [5, 8], [8, 11]]);
+  const origLstat = fs.lstatSync;
+  let simulatedMisses = 0;
+  t.mock.method(fs, 'lstatSync', (target, opts) => {
+    const resolved = path.resolve(String(target));
+    for (const [fromIdx, toIdx] of jumps.entries()) {
+      if (resolved === path.resolve(seg(fromIdx))) {
+        jumps.delete(fromIdx);
+        simulatedMisses++;
+        fs.unlinkSync(seg(fromIdx));
+        fs.writeFileSync(seg(toIdx), line(`peer_${toIdx}`), { mode: 0o600 });
+        if (process.platform === 'win32') {
+          throw Object.assign(new Error('STATUS_DELETE_PENDING'), { code: 'EPERM' });
+        }
+        break;
+      }
+    }
+    return origLstat(target, opts);
+  });
+
+  assert.doesNotThrow(() => {
+    diagEvent({ comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'burst_lagging_event' }, { stateDir, env, now: () => fixedNow });
+  });
+  fs.lstatSync.mock.restore();
+
+  assert.equal(simulatedMisses, 3, 'must exhaust initial attempt plus 2 rescans (02 -> 05 -> 08)');
+  assert.equal(fs.existsSync(seg(9)), false, 'must fail open instead of creating candidateIndex + 1 (09) behind live frontier 11');
+  assert.deepEqual(
+    fs.readdirSync(realDiag).sort(),
+    ['bridge-20261228-11.jsonl'],
+    'only the live frontier segment 11 may exist on disk',
+  );
+});
+
+test('R12 C8-P2-4: pruneSegments enforces maxSegments cap across UTC midnight clock rollback within +1d tolerance window', t => {
+  const fixedNow = Date.UTC(2026, 11, 28, 23, 55, 0);
+  const env = { MULTI_AGENT_BRIDGE_LOG: 'debug' };
+
+  const writeSeg = (dir, name, ts, detail) => {
+    fs.writeFileSync(
+      path.join(dir, name),
+      `${JSON.stringify({ v: 1, ts, pid: 1, comp: 'mcp', lvl: 'info', op: 'rpc', detail })}\n`,
+      { mode: 0o600 },
+    );
+  };
+
+  // 1. Creating today-00 while 3 tomorrow (+1d tolerance) segments exist must prune tomorrow-00,
+  //    keeping <= maxSegments (3) instead of leaving maxSegments + 1 (4) on disk.
+  {
+    const stateDir = makeTempDir(t);
+    const diagDir = path.join(stateDir, 'diagnostics');
+    fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+    const realDiag = fs.realpathSync.native(diagDir);
+
+    writeSeg(realDiag, 'bridge-20261229-00.jsonl', '2026-12-29T00:01:00.000Z', 'tomorrow_00');
+    writeSeg(realDiag, 'bridge-20261229-01.jsonl', '2026-12-29T00:02:00.000Z', 'tomorrow_01');
+    writeSeg(realDiag, 'bridge-20261229-02.jsonl', '2026-12-29T00:03:00.000Z', 'tomorrow_02');
+
+    diagEvent(
+      { comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'rollback_today_00' },
+      { stateDir, env, now: () => fixedNow, maxSegments: 3 },
+    );
+
+    const remaining = fs.readdirSync(realDiag).sort();
+    assert.equal(remaining.length, 3, `must never leave maxSegments + 1 segments on disk, got: ${remaining.join(', ')}`);
+    assert.deepEqual(
+      remaining,
+      ['bridge-20261228-00.jsonl', 'bridge-20261229-01.jsonl', 'bridge-20261229-02.jsonl'],
+    );
+  }
+
+  // 2. Subsequent rollover to today-01 while today-00 and 3 tomorrow (+1d) segments exist also stays at maxSegments (3).
+  {
+    const stateDir = makeTempDir(t);
+    const diagDir = path.join(stateDir, 'diagnostics');
+    fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+    const realDiag = fs.realpathSync.native(diagDir);
+
+    writeSeg(realDiag, 'bridge-20261228-00.jsonl', '2026-12-28T23:54:00.000Z', 'rollback_today_00');
+    writeSeg(realDiag, 'bridge-20261229-00.jsonl', '2026-12-29T00:01:00.000Z', 'tomorrow_00');
+    writeSeg(realDiag, 'bridge-20261229-01.jsonl', '2026-12-29T00:02:00.000Z', 'tomorrow_01');
+    writeSeg(realDiag, 'bridge-20261229-02.jsonl', '2026-12-29T00:03:00.000Z', 'tomorrow_02');
+
+    diagEvent(
+      { comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'rollback_today_01' },
+      { stateDir, env, now: () => fixedNow, maxSegmentBytes: 10, maxSegments: 3 },
+    );
+
+    const remaining = fs.readdirSync(realDiag).sort();
+    assert.equal(remaining.length, 3, `rollover after midnight rollback must cap at maxSegments (3), got: ${remaining.join(', ')}`);
+    assert.deepEqual(
+      remaining,
+      ['bridge-20261228-01.jsonl', 'bridge-20261229-01.jsonl', 'bridge-20261229-02.jsonl'],
+    );
+  }
+});

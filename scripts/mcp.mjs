@@ -486,7 +486,7 @@ function publishHostOnInitialize(env, { claudeClient = false, antigravityClient 
       client === 'antigravity' ||
       readEnvLast(env, 'CLAUDE_CODE_MESSAGING_SOCKET', platform) ||
       fs.existsSync(path.join(registryOf(env, platform), `${process.ppid}.json`))) return;
-    const stateDir = defaultStateDir({ env });
+    const stateDir = defaultStateDir({ env, platform });
     // Optional registration never blocks control input, even if an older writer owns the registry.
     fallbackCall = signal ? null : startCall({ deadlineMs: 5000 });
     const opSignal = signal ?? fallbackCall.signal;
@@ -497,9 +497,9 @@ function publishHostOnInitialize(env, { claudeClient = false, antigravityClient 
   } catch { fallbackCall?.dispose(); /* Registration is best effort here; bridge_doctor verifies and reports it. */ }
 }
 
-function safeStateDir(env) {
+function safeStateDir(env, platform = process.platform) {
   try {
-    return defaultStateDir({ env });
+    return defaultStateDir({ env, platform });
   } catch {
     return undefined;
   }
@@ -519,7 +519,7 @@ function startAntigravityHostOnInitialize(env, { claudeClient = false, antigravi
     if (!antigravityClient && client !== 'antigravity') {
       if (readEnvLast(env, 'CODEX_APP_TOOLS_PIPE_PATH', platform) || readEnvLast(env, 'CODEX_THREAD_ID', platform) || callerSessionId({ registryDir: registryOf(env, platform), parentPid: process.ppid }) !== null) return null;
     }
-    const stateDir = defaultStateDir({ env });
+    const stateDir = defaultStateDir({ env, platform });
     fallbackCall = signal ? null : startCall({ deadlineMs: 5000 });
     const opSignal = signal ?? fallbackCall.signal;
     return startAntigravityHostServer({
@@ -527,6 +527,7 @@ function startAntigravityHostOnInitialize(env, { claudeClient = false, antigravi
       lsAddress,
       csrfToken,
       env,
+      platform,
       signal: opSignal,
     }).catch(error => {
       if (opSignal.aborted && opSignal.reason?.code === 'ABORT_ERR') return null;
@@ -555,7 +556,7 @@ function startAntigravityHostOnInitialize(env, { claudeClient = false, antigravi
       reason: reasonOf(error),
       ...(typeof error?.code === 'string' ? { err_code: error.code } : {}),
       detail: 'ag_host_init_failed',
-    }, { stateDir: safeStateDir(env), env });
+    }, { stateDir: safeStateDir(env, platform), env });
     return null;
   }
 }
@@ -571,7 +572,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
   const shutdown = new AbortController();
   const receiver = claudeModReceiver({
     resolve: signal => resolveClaudeCaller({ registryDir: registryOf(env, platform), socketPath: readEnvLast(env, 'CLAUDE_CODE_MESSAGING_SOCKET', platform), signal }),
-    open: endpoint => createClaudeModInbox(defaultStateDir({ env }), endpoint),
+    open: endpoint => createClaudeModInbox(defaultStateDir({ env, platform }), endpoint),
     // Without a state directory this is a native write, verified against the window that queued it.
     async forward(endpoint, { text, from }, signal) {
       const call = startCall({ cancelSignal: signal });
@@ -708,7 +709,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
         phase: 'finish',
         ok: true,
         ...(initClient ? { client: initClient } : {}),
-      }, { stateDir: safeStateDir(env), env });
+      }, { stateDir: safeStateDir(env, platform), env });
       const reply = respond({
         protocolVersion,
         capabilities: { tools: {}, resources: {} },
@@ -758,7 +759,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     const tool = claudeClient && params.name === modInboxTool.name ? modInboxTool : TOOLS.find(item => item.name === params.name);
     if (!tool) return rpcError(id, -32602, 'Unknown bridge tool.', 'invalid_argument');
     const args = Object.hasOwn(params, 'arguments') ? params.arguments : {};
-    const resolvedStateDir = safeStateDir(env);
+    const resolvedStateDir = safeStateDir(env, platform);
     return runWithDiagContext({
       stateDir: resolvedStateDir,
       env,
@@ -774,6 +775,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
         const context = {
           metadata: params._meta ?? {},
           env,
+          platform,
           signal: request.call.signal,
           callerSessionId: request.callerSessionId,
           receivedAt: request.receivedAt,
@@ -932,7 +934,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
           delivered: out.delivered,
           retry: out.retry,
           detail: 'queued_send_aborted',
-        }, { stateDir: safeStateDir(env), env });
+        }, { stateDir: safeStateDir(env, platform), env });
         request.finish(rpcResult(id, errorResult(err, params.name)));
       };
       request.call.signal.addEventListener('abort', request.abortQueued, { once: true });
@@ -955,7 +957,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
           reason: 'server_busy',
           err_code: 'BRIDGE_OUTPUT_BUSY',
           detail: 'suspend_mutation',
-        }, { stateDir: safeStateDir(env), env });
+        }, { stateDir: safeStateDir(env, platform), env });
       }
       activeSend.call.cancel(Object.assign(new Error('The reply stream is busy.'),
         { reason: 'server_busy', code: 'BRIDGE_OUTPUT_BUSY' }));
@@ -1001,7 +1003,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
         ok: false,
         reason: 'server_busy',
         detail: batch ? 'batch_queue_full' : 'queue_full',
-      }, { stateDir: safeStateDir(env), env });
+      }, { stateDir: safeStateDir(env, platform), env });
       // Admit a batch as a unit: overload replies can go out now, rather than
       // waiting for some accepted members to finish before sending the array.
       send(batch ? batchLine(rejectBatch(message)) : jsonLine(busy(message.id)));

@@ -1728,3 +1728,173 @@ test('R10 C3-P2-5: beforeWrite reports the binding parent deadlineMs and elapsed
     },
   );
 });
+
+test('R12: Codex Desktop avoids binding-deadline timer truncation races, ceils local delays, and lets BRIDGE_DEADLINE win on expiry', async t => {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+
+  // 1. Exact reproduction of Windows Node 20 CI race: binding startCall + fractional inquire timeoutMs
+  //    arms neither connectTimer nor replyTimer in desktop.mjs, so BRIDGE_DEADLINE always wins.
+  await t.test('binding signal skips competing connectTimer and replyTimer under fractional elapsed time', async sub => {
+    let fakeNow = 1000.0;
+    sub.mock.method(performance, 'now', () => fakeNow);
+
+    const call = startCall({ deadlineMs: 80, startedAt: fakeNow });
+    sub.after(() => call.dispose());
+    setCallPhase(call.signal, 'route');
+
+    const fakeSocket = new EventEmitter();
+    fakeSocket.write = () => true;
+    fakeSocket.destroy = () => { fakeSocket.destroyed = true; };
+    sub.mock.method(net, 'createConnection', () => fakeSocket);
+
+    const desktopTimers = [];
+    let captureDesktopTimers = false;
+    sub.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (captureDesktopTimers) desktopTimers.push({ fn, delay });
+      return realSetTimeout(fn, delay, ...rest);
+    });
+
+    fakeNow = 1000.7; // inquire sees rem = 79.3 ms
+    await assert.rejects(
+      inquire(async attempt => {
+        captureDesktopTimers = true;
+        const req = listCodexTools('\\\\.\\pipe\\r12-binding-race', {
+          signal: attempt.signal,
+          timeoutMs: attempt.timeoutMs,
+          connectTimeoutMs: 4_000,
+        });
+        assert.equal(desktopTimers.length, 0, 'binding signal must not arm a competing connectTimer');
+        fakeNow = 1001.3; // 0.6 ms elapsed (previously rounded up to 1 ms and truncated replyTimer to 78 ms)
+        fakeSocket.emit('connect');
+        assert.equal(desktopTimers.length, 0, 'binding signal must not arm a competing replyTimer');
+        captureDesktopTimers = false;
+        return req;
+      }, { signal: call.signal, attempts: 3, attemptMs: 5_000, until: deadlineOf(call.signal) }),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
+    );
+  });
+
+  // 2. Non-binding timeoutMs / connectTimeoutMs ceils fractional delays and preserves DESKTOP_TIMEOUT;
+  //    if signal expires monotonically before a local timer callback runs, BRIDGE_DEADLINE wins;
+  //    if a non-binding attempt signal expires before a local timer callback runs, ATTEMPT_TIMEOUT maps cleanly without recursion.
+  await t.test('local timers ceil fractional delays and onTimeout checks signal expiry without recursion', async sub => {
+    let fakeNow = 20_000.0;
+    sub.mock.method(performance, 'now', () => fakeNow);
+
+    const captured = [];
+    let capture = false;
+    sub.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (capture) {
+        const handle = { cancelled: false, fn, delay };
+        captured.push(handle);
+        return handle;
+      }
+      return realSetTimeout(fn, delay, ...rest);
+    });
+    sub.mock.method(globalThis, 'clearTimeout', handle => {
+      if (handle && typeof handle === 'object' && 'cancelled' in handle) {
+        handle.cancelled = true;
+        return;
+      }
+      return realClearTimeout(handle);
+    });
+
+    const makeFakeSocket = () => {
+      const sock = new EventEmitter();
+      sock.write = () => true;
+      sock.destroy = () => { sock.destroyed = true; };
+      return sock;
+    };
+    let nextSock;
+    sub.mock.method(net, 'createConnection', () => nextSock);
+
+    // 2a. Non-binding signal: fractional connectTimeoutMs (25.2 -> 26) and replyRem (79.7 -> 80) are ceiled.
+    const wideCall = startCall({ deadlineMs: 30_000, startedAt: fakeNow });
+    sub.after(() => wideCall.dispose());
+    nextSock = makeFakeSocket();
+    captured.length = 0;
+    capture = true;
+    const req1 = listCodexTools('\\\\.\\pipe\\r12-ceil', {
+      signal: wideCall.signal,
+      timeoutMs: 80.3,
+      connectTimeoutMs: 25.2,
+    });
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].delay, 26, 'connectTimer must ceil fractional connectTimeoutMs');
+    fakeNow += 0.6; // elapsedExact = 0.6, replyRem = 79.7
+    nextSock.emit('connect');
+    assert.equal(captured[0].cancelled, true);
+    assert.equal(captured.length, 2);
+    assert.equal(captured[1].delay, 80, 'replyTimer must ceil exact remaining replyRem (not round elapsed up and truncate)');
+    capture = false;
+    captured[1].fn();
+    await assert.rejects(req1, err => err.code === 'DESKTOP_TIMEOUT' && err.wrote === true && err.phase === 'reply');
+
+    // 2b. Monotonically expired BRIDGE_DEADLINE wins when a tighter local connectTimer callback fires late.
+    const tightCall = startCall({ deadlineMs: 50, startedAt: fakeNow });
+    sub.after(() => tightCall.dispose());
+    setCallPhase(tightCall.signal, 'route');
+    nextSock = makeFakeSocket();
+    captured.length = 0;
+    capture = true;
+    const req2 = listCodexTools('\\\\.\\pipe\\r12-late-connect', {
+      signal: tightCall.signal,
+      timeoutMs: 5_000,
+      connectTimeoutMs: 30,
+    });
+    capture = false;
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].delay, 30);
+    fakeNow += 60; // pass tightCall 50 ms deadline before its timer runs
+    captured[0].fn();
+    await assert.rejects(
+      req2,
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.phase === 'route',
+    );
+
+    // 2c. Non-binding expired inquire attempt on local connectTimer callback maps to DESKTOP_TIMEOUT without recursion.
+    nextSock = makeFakeSocket();
+    let mappedErr = null;
+    await inquire(async attempt => {
+      captured.length = 0;
+      capture = true;
+      const req3 = listCodexTools('\\\\.\\pipe\\r12-attempt-norecurse', {
+        signal: attempt.signal,
+        timeoutMs: 1_000,
+        connectTimeoutMs: 200,
+      });
+      capture = false;
+      assert.equal(captured.length, 1);
+      fakeNow += 1_500; // pass 1 s non-binding attempt deadline, still inside 30 s wideCall
+      captured[0].fn();
+      try {
+        await req3;
+      } catch (err) {
+        mappedErr = err;
+        throw err;
+      }
+    }, { signal: wideCall.signal, attempts: 1, attemptMs: 1_000 }).catch(() => {});
+    assert.equal(mappedErr?.code, 'DESKTOP_TIMEOUT');
+    assert.equal(mappedErr?.wrote, false);
+    assert.equal(mappedErr?.phase, 'connect');
+  });
+
+  // 3. Real-clock repeated check of the silent tools/list binding deadline path.
+  await t.test('real-clock binding call deadline against silent tools/list pipe consistently throws BRIDGE_DEADLINE', async sub => {
+    const { config } = await desktopProbe(sub, method => method === 'tools/list');
+    for (let i = 0; i < 5; i++) {
+      const shortCall = startCall({ deadlineMs: 40 });
+      sub.after(() => shortCall.dispose());
+      setCallPhase(shortCall.signal, 'route');
+      await assert.rejects(
+        codexProvider.list({}, { signal: shortCall.signal }, {
+          ...config,
+          desktop: { connectMs: 4_000, catalogMs: 5_000, listMs: 5_000, budgetMs: 10_000 },
+        }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
+        `iteration ${i + 1}`,
+      );
+    }
+  });
+});

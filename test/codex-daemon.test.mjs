@@ -1751,3 +1751,129 @@ test('R10 C4-P1-1, P1-2, P1-3, P2-1 & P2-4: daemon closed-request fallback, exit
     }
   });
 });
+
+test('R12 C4-P2-1: postOpenCloseError classifies clean exit(0) and permission-denied stderr consistently across request() pre-write fallback and failPostOpenClose', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+
+  function wsTextFrame(obj) {
+    const b = Buffer.from(JSON.stringify(obj));
+    const h = b.length < 126 ? Buffer.from([0x81, b.length]) : Buffer.from([0x81, 126, b.length >> 8, b.length & 255]);
+    return Buffer.concat([h, b]);
+  }
+
+  let nextChild;
+  const origSpawn = childProcess.spawn;
+  const mockSpawn = t.mock.method(childProcess, 'spawn', (cmd, args, opts) =>
+    cmd === 'mock-r12-daemon' ? nextChild(args, opts) : origSpawn(cmd, args, opts));
+  syncBuiltinESMExports();
+  t.after(() => { mockSpawn.mock.restore(); syncBuiltinESMExports(); });
+
+  function makeChild() {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.unref = () => {};
+    child.kill = () => true;
+    const decoder = new FrameDecoder({ upgraded: true, clientFrames: true });
+    let buf = Buffer.alloc(0);
+    let upgraded = false;
+    child.stdin.on('data', chunk => {
+      let data = chunk;
+      if (!upgraded) {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        upgraded = true;
+        const key = /Sec-WebSocket-Key: (.+)\r\n/i.exec(buf.subarray(0, end).toString('latin1'))[1].trim();
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+        data = buf.subarray(end + 4);
+        if (!data.length) return;
+      }
+      for (const ev of decoder.push(data)) {
+        if (ev.type !== 'text') continue;
+        const req = JSON.parse(ev.text);
+        if (req.method === 'initialize') {
+          child.stdout.write(wsTextFrame({ id: req.id, result: { userAgent: 'r12-daemon' } }));
+        }
+      }
+    });
+    return child;
+  }
+
+  // 1. Pre-write fallback in request() after clean exit(0) (both child.exitCode=0 and exitedCode=0 only)
+  //    returns DaemonUnavailableError without ABNORMAL_CLOSE.
+  for (const [label, setExitCodeProp] of [['child.exitCode=0', true], ['exitedCode=0 only', false]]) {
+    let c;
+    nextChild = () => (c = makeChild());
+    const conn = await openDaemon({ command: 'mock-r12-daemon', args: [] });
+    t.after(() => conn.close());
+    if (setExitCodeProp) c.exitCode = 0;
+    c.emit('exit', 0, null); // ends stdin + starts 250 ms grace timer; closeCause is still undefined
+    let trace;
+    await assert.rejects(
+      runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'send', app: 'codex' }, () => {
+        trace = currentTraceId();
+        return conn.request('thread/read', { threadId: 't-clean-0' });
+      }),
+      err => err instanceof DaemonUnavailableError && /proxy disconnected/.test(err.message) && err.code === undefined,
+      label,
+    );
+    const span = readDiagnosticEvents({ stateDir: fixture.stateDir, trace, limit: 50 })
+      .find(e => e.comp === 'codex' && e.phase === 'daemon_rpc');
+    assert.equal(span.reason, 'route_unavailable', label);
+    assert.equal(span.err_code, undefined, label);
+  }
+
+  // 2. Pre-write fallback in request() when stderr contains permission denied returns access_denied
+  //    (both after stdout.end() and even if exit(0) was recorded).
+  for (const [label, stderrText, emitCleanExit] of [
+    ['stdout.end + permission denied', 'permission denied\n', false],
+    ['exit(0) + Access is denied', 'Access is denied. (os error 5)\n', true],
+  ]) {
+    let c;
+    nextChild = () => (c = makeChild());
+    const conn = await openDaemon({ command: 'mock-r12-daemon', args: [] });
+    t.after(() => conn.close());
+    c.stderr.write(stderrText);
+    if (emitCleanExit) {
+      c.exitCode = 0;
+      c.emit('exit', 0, null);
+    } else {
+      c.stdout.end();
+    }
+    let trace;
+    await assert.rejects(
+      runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'send', app: 'codex' }, () => {
+        trace = currentTraceId();
+        return conn.request('thread/read', { threadId: 't-denied' });
+      }),
+      err => !(err instanceof DaemonUnavailableError) && err.reason === 'access_denied' && err.code === undefined,
+      label,
+    );
+    const span = readDiagnosticEvents({ stateDir: fixture.stateDir, trace, limit: 50 })
+      .find(e => e.comp === 'codex' && e.phase === 'daemon_rpc');
+    assert.equal(span.reason, 'access_denied', label);
+  }
+
+  // 3. failPostOpenClose(code) on child 'close' matches: exit(0) -> DaemonUnavailableError,
+  //    permission denied + exit(0) -> access_denied, exit(1) -> ABNORMAL_CLOSE.
+  for (const [label, closeCode, stderrText, check] of [
+    ['close(0) clean', 0, '', err => err instanceof DaemonUnavailableError && /proxy disconnected/.test(err.message)],
+    ['close(0) with permission denied', 0, 'permission denied (os error 13)\n', err => err.reason === 'access_denied' && err.code === undefined],
+    ['close(1) abnormal', 1, '', err => !(err instanceof DaemonUnavailableError) && err.reason === 'route_unavailable' && err.code === ABNORMAL_CLOSE],
+  ]) {
+    let c;
+    nextChild = () => (c = makeChild());
+    const conn = await openDaemon({ command: 'mock-r12-daemon', args: [] });
+    t.after(() => conn.close());
+    const pending = conn.request('thread/read', { threadId: 't-close' }, { timeoutMs: 15_000 });
+    if (stderrText) c.stderr.write(stderrText);
+    c.emit('close', closeCode, null);
+    await assert.rejects(() => pending, check, label);
+  }
+});

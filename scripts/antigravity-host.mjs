@@ -265,6 +265,7 @@ export async function runAntigravityHostSidecar({
             unref: false,
             backgroundIndex: true,
             dedupLsKey: allowDedup,
+            platform,
           });
           break;
         } catch (startError) {

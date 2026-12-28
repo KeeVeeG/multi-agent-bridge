@@ -2497,7 +2497,7 @@ export async function sendAntigravityMessageDirect({
   targetStatus,
 } = {}) {
   throwIfStopped(signal);
-  if (hasUnsafeNodeDebug(process.env) || hasUnsafeNodeDebug(env)) {
+  if (hasUnsafeNodeDebug(process.env) || hasUnsafeNodeDebug(env, { platform })) {
     throw failure(
       `Node debug tracing can expose Antigravity credentials and message text. ${UNSAFE_NODE_DEBUG_ADVICE}`,
       'access_denied',
@@ -2507,7 +2507,7 @@ export async function sendAntigravityMessageDirect({
   const parsedAddr = validateLoopbackAddress(lsAddress);
   const token = validateCsrfToken(csrfToken);
   const validId = validateConversationId(conversationId);
-  validateAntigravityMessageArgs(text, { platform: process.platform });
+  validateAntigravityMessageArgs(text, { platform });
   if (text.startsWith('-')) {
     throw failure('Antigravity message payload cannot begin with a leading hyphen.', 'invalid_argument', { deliveryUnknown: false });
   }
@@ -2534,9 +2534,10 @@ export async function sendAntigravityMessageDirect({
     return directReceipt;
   }
 
-  const resolved = binary ?? resolveAntigravityExecutable({ env });
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const resolved = binary ?? resolveAntigravityExecutable({ env, platform });
   const cliKind = resolved && typeof resolved.command === 'string' &&
-    path.basename(resolved.command).toLowerCase().startsWith('agentapi')
+    pathMod.basename(resolved.command).toLowerCase().startsWith('agentapi')
     ? 'agentapi'
     : 'agy';
 
@@ -2547,7 +2548,7 @@ export async function sendAntigravityMessageDirect({
     }
 
     const argv = [...resolved.prefixArgs, 'send-message', `--title=${safeTitle}`, validId, text];
-    validateAntigravityMessageArgs(text, { platform: process.platform, command: resolved.command, args: argv });
+    validateAntigravityMessageArgs(text, { platform, command: resolved.command, args: argv });
 
     const childEnv = scrubChildEnv(env);
     childEnv.ANTIGRAVITY_LS_ADDRESS = parsedAddr.address;

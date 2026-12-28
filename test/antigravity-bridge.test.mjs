@@ -13,12 +13,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
 import { antigravityConversationId, BRIDGE_SERVER_NAMES, CALLER_TTL_MS, hasAntigravityCallerMetadata, hasAntigravitySubagentMetadata, hasFreshAntigravityCaller, hashAntigravityArgs, lookupAntigravityCaller, normalizeBridgeToolName, recordAntigravityCaller, recordDeniedAntigravityCall, resolveAntigravityCaller, TOOL_ARGS_TTL_MS } from '../lib/providers/antigravity/caller.mjs';
-import { ANTIGRAVITY_PARTIAL_LIST_WARNING, ANTIGRAVITY_STALE_LIST_WARNING } from '../lib/providers/antigravity/client.mjs';
+import { ANTIGRAVITY_PARTIAL_LIST_WARNING, ANTIGRAVITY_STALE_LIST_WARNING, sendAntigravityMessageDirect } from '../lib/providers/antigravity/client.mjs';
 import { computeLsKey, listAntigravityConversations, probeAntigravityHost, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { CallDeadlineError } from '../lib/call-time.mjs';
+import { readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { failure } from '../lib/outcome.mjs';
 import { defaultStateDir } from '../lib/state-directory.mjs';
 import { readProcessStart, stopProcessProbe } from '../lib/providers/claude/process.mjs';
@@ -6465,5 +6466,542 @@ test('R11 C2 P1-1 / P2-1 & C1 P2-1: corrupt-host autostart recovery, onBeforeCla
       }),
       err => err?.reason === 'caller_invalid',
     );
+  }
+});
+
+test('R12 C2 P1-1 / P2-1 / P2-2: metadata-rejected subagent denial cleanup and platform forwarding in client.mjs & hooks/antigravity-caller.mjs', async t => {
+  // 1. C2 P1-1: Metadata-rejected subagents clean up hook denied-*.json so main calls are never poisoned for 30s!
+  {
+    const fixture = await nativeFixture(t);
+    const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+    const listDenied = () => (fs.existsSync(callersDir)
+      ? fs.readdirSync(callersDir).filter(n => n.startsWith('denied-')).sort()
+      : []);
+    const listPtu = () => (fs.existsSync(callersDir)
+      ? fs.readdirSync(callersDir).filter(n => n.startsWith('ptu-')).sort()
+      : []);
+    const now = Date.now();
+    const args = { app: 'claude', limit: 10 };
+    const argsHash = hashAntigravityArgs(args);
+
+    // 1a. Exact toolCallId match when assertNotAntigravitySubagent rejects parent_conversation_id:
+    //     strips toolName/argsHash (unblocking main calls) while preserving toolCallId replay protection!
+    recordDeniedAntigravityCall({
+      stateDir: fixture.stateDir,
+      toolCallId: 'tc-r12-sub-exact',
+      toolName: 'list_conversations',
+      argsHash,
+      now,
+    });
+    assert.equal(listDenied().length, 1);
+
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: {
+          'antigravity.google/parent_conversation_id': 'ag-r12-main',
+          toolCallId: 'tc-r12-sub-exact',
+        },
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+        toolName: 'list_conversations',
+        args,
+        now,
+      }),
+      err => err?.reason === 'access_denied' && err?.subagent === true,
+    );
+    const afterExactFiles = listDenied();
+    assert.equal(afterExactFiles.length, 1);
+    const strippedExact = JSON.parse(fs.readFileSync(path.join(callersDir, afterExactFiles[0]), 'utf8'));
+    assert.equal(strippedExact.toolCallId, 'tc-r12-sub-exact', 'exact toolCallId must stay preserved for replay denial');
+    assert.equal(strippedExact.toolName, undefined, 'toolName must be stripped so main calls are not blocked');
+    assert.equal(strippedExact.argsHash, undefined, 'argsHash must be stripped so main calls are not blocked');
+
+    // Main call with identical (toolName, args) and NO toolCallId now succeeds cleanly!
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'ag-r12-main',
+      event: 'PreToolUse',
+      toolName: 'list_conversations',
+      argsHash,
+      now: now + 10,
+    });
+    const mainAfterExact = await resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: {},
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      toolName: 'list_conversations',
+      args,
+      now: now + 20,
+    });
+    assert.equal(mainAfterExact.conversationId, 'ag-r12-main');
+    assert.equal(mainAfterExact.source, 'hook');
+
+    // Replay of the denied toolCallId WITHOUT parent_conversation_id is STILL refused!
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: { toolCallId: 'tc-r12-sub-exact' },
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'ag-r12-main' },
+        toolName: 'list_conversations',
+        args,
+        now: now + 30,
+      }),
+      err => err?.reason === 'access_denied' && err?.subagent === true,
+    );
+    for (const file of listDenied()) fs.unlinkSync(path.join(callersDir, file));
+
+    // 1b. No toolCallId in _meta, two toolCallId-less denied-*.json files exist -> claims ONLY 1 oldest matching entry!
+    recordDeniedAntigravityCall({
+      stateDir: fixture.stateDir,
+      toolName: 'list_conversations',
+      argsHash,
+      now: now - 200,
+    });
+    recordDeniedAntigravityCall({
+      stateDir: fixture.stateDir,
+      toolName: 'list_conversations',
+      argsHash,
+      now: now - 100,
+    });
+    const twoDeniedBefore = listDenied();
+    assert.equal(twoDeniedBefore.length, 2);
+
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: { parent_conversation_id: 'ag-r12-main' },
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+        toolName: 'list_conversations',
+        args,
+        now,
+      }),
+      err => err?.reason === 'access_denied' && err?.subagent === true,
+    );
+    const remainingAfterOne = listDenied();
+    assert.equal(remainingAfterOne.length, 1, 'must claim exactly 1 oldest matching denied-*.json');
+    assert.equal(remainingAfterOne[0], twoDeniedBefore[1], 'newer denied-*.json must stay intact for second subagent');
+
+    // Second subagent rejection claims the remaining denied-*.json; then main call succeeds!
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: { parent_conversation_id: 'ag-r12-main' },
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+        toolName: 'list_conversations',
+        args,
+        now,
+      }),
+      err => err?.reason === 'access_denied' && err?.subagent === true,
+    );
+    assert.deepEqual(listDenied(), []);
+
+    // 1c. No toolCallId in _meta, but hook recorded denied-*.json WITH toolCallId -> strips toolName/argsHash and preserves toolCallId!
+    recordDeniedAntigravityCall({
+      stateDir: fixture.stateDir,
+      toolCallId: 'tc-r12-hook-only',
+      toolName: 'list_conversations',
+      argsHash,
+      now,
+    });
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: { parent_conversation_id: 'ag-r12-main' },
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+        toolName: 'list_conversations',
+        args,
+        now,
+      }),
+      err => err?.reason === 'access_denied' && err?.subagent === true,
+    );
+    const hookOnlyFiles = listDenied();
+    assert.equal(hookOnlyFiles.length, 1);
+    const strippedHookOnly = JSON.parse(fs.readFileSync(path.join(callersDir, hookOnlyFiles[0]), 'utf8'));
+    assert.equal(strippedHookOnly.toolCallId, 'tc-r12-hook-only');
+    assert.equal(strippedHookOnly.toolName, undefined);
+    assert.equal(strippedHookOnly.argsHash, undefined);
+    for (const file of listDenied()) fs.unlinkSync(path.join(callersDir, file));
+
+    // 1d. antigravityConversationId rejection (root_conversation_id !== conversation_id) ALSO cleans up denied-*.json
+    //     without touching a concurrent main conversation's ptu-*.json!
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'ag-r12-main',
+      event: 'PreToolUse',
+      toolName: 'send',
+      argsHash: hashAntigravityArgs({ app: 'claude', target_id: 'c1', message: 'hi' }),
+      now,
+    });
+    const sendArgs = { app: 'claude', target_id: 'c1', message: 'hi' };
+    recordDeniedAntigravityCall({
+      stateDir: fixture.stateDir,
+      toolName: 'send',
+      argsHash: hashAntigravityArgs(sendArgs),
+      now,
+    });
+    assert.equal(listDenied().length, 1);
+    assert.equal(listPtu().length, 1);
+
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: {
+          conversation_id: 'ag-r12-sub-child',
+          root_conversation_id: 'ag-r12-main',
+        },
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+        toolName: 'send',
+        args: sendArgs,
+        now,
+      }),
+      err => err?.reason === 'access_denied' && err?.subagent === true,
+    );
+    assert.deepEqual(listDenied(), [], 'antigravityConversationId subagent rejection must clean up matching denied-*.json');
+    assert.equal(listPtu().length, 1, 'concurrent main ptu-*.json must remain untouched');
+
+    const mainSend = await resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: {},
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      toolName: 'send',
+      args: sendArgs,
+      now: now + 10,
+    });
+    assert.equal(mainSend.conversationId, 'ag-r12-main');
+    assert.equal(mainSend.source, 'hook');
+  }
+
+  // 2. C2 P2-1: sendAntigravityMessageDirect forwards platform to hasUnsafeNodeDebug,
+  //    both validateAntigravityMessageArgs calls, resolveAntigravityExecutable, and path.win32/path.posix basename!
+  {
+    const fixture = await nativeFixture(t);
+    const csrfToken = 'csrf-r12-send-plat';
+    let rpcMode = 'ok';
+    const sendServer = http.createServer((req, res) => {
+      req.resume();
+      req.once('end', () => {
+        if (rpcMode === 'ok') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'unimplemented' }));
+      });
+    });
+    await new Promise(resolve => sendServer.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => sendServer.close(resolve)));
+    const lsAddress = `127.0.0.1:${sendServer.address().port}`;
+
+    // 2a. hasUnsafeNodeDebug(env, { platform }): lowercase node_debug blocked on win32, ignored on linux.
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress,
+        csrfToken,
+        conversationId: 'conv-r12-nd',
+        text: 'hello',
+        env: { node_debug: 'http' },
+        platform: 'win32',
+      }),
+      err => err?.reason === 'access_denied' && err?.deliveryUnknown === false,
+      'platform:win32 must detect lowercase node_debug',
+    );
+    const okLinuxNd = await sendAntigravityMessageDirect({
+      lsAddress,
+      csrfToken,
+      conversationId: 'conv-r12-nd',
+      text: 'hello',
+      env: { node_debug: 'http' },
+      platform: 'linux',
+    });
+    assert.equal(okLinuxNd.status, 'submitted');
+
+    // 2b. First validateAntigravityMessageArgs: >16,000 UTF-16 units rejected on win32, accepted on linux!
+    const longText = 'a'.repeat(16_001);
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress,
+        csrfToken,
+        conversationId: 'conv-r12-len1',
+        text: longText,
+        env: {},
+        platform: 'win32',
+      }),
+      err => err?.reason === 'queued_message_too_long',
+      'platform:win32 must enforce 16,000-unit arg limit',
+    );
+    const okLinuxLong = await sendAntigravityMessageDirect({
+      lsAddress,
+      csrfToken,
+      conversationId: 'conv-r12-len1',
+      text: longText,
+      env: {},
+      platform: 'linux',
+    });
+    assert.equal(okLinuxLong.status, 'submitted');
+
+    // 2c. Second validateAntigravityMessageArgs (CLI fallback command-line quoting limit):
+    //     15,600 quotes (quoted ~31,202 + ~703 default overhead = 31,905 <= 32,000) PASSES the first check,
+    //     then a long binary path pushes the SECOND check over 32,000 on win32 (while passing on linux)!
+    rpcMode = 'fallback';
+    const quotedText = '"'.repeat(15_600);
+    const longWinCommand = `C:\\${'d'.repeat(1_000)}\\agentapi.exe`;
+    let cliSpawnedCount = 0;
+    const fakeExecFile = (_cmd, _args, _opts, cb) => {
+      cliSpawnedCount++;
+      process.nextTick(() => cb(null, JSON.stringify({ response: { sendMessage: { recipientId: 'conv-r12-len2' } } }), ''));
+      return { stdin: { on() {}, end() {} } };
+    };
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress,
+        csrfToken,
+        conversationId: 'conv-r12-len2',
+        text: quotedText,
+        binary: { command: longWinCommand, prefixArgs: [] },
+        env: {},
+        platform: 'win32',
+        execFileImpl: fakeExecFile,
+      }),
+      err => err?.reason === 'queued_message_too_long',
+      'platform:win32 must enforce the second Windows CLI command-line length check before spawning',
+    );
+    assert.equal(cliSpawnedCount, 0);
+
+    const okLinuxQuoted = await sendAntigravityMessageDirect({
+      lsAddress,
+      csrfToken,
+      conversationId: 'conv-r12-len2',
+      text: quotedText,
+      binary: { command: `/${'d'.repeat(1_000)}/agentapi`, prefixArgs: [] },
+      env: {},
+      platform: 'linux',
+      execFileImpl: fakeExecFile,
+    });
+    assert.equal(okLinuxQuoted.status, 'submitted');
+    assert.equal(cliSpawnedCount, 1);
+
+    // 2d. resolveAntigravityExecutable({ env, platform }): lowercase multi_agent_bridge_antigravity_bin resolved on win32, ignored on linux.
+    if (process.platform === 'win32') {
+      const fakeExe = path.join(fixture.root, 'r12-client-agentapi.exe');
+      fs.writeFileSync(fakeExe, '');
+      const envLower = {
+        multi_agent_bridge_antigravity_bin: fakeExe,
+        PATH: '',
+        LOCALAPPDATA: '',
+        USERPROFILE: '',
+        HOME: '',
+      };
+      let resolvedCmd = null;
+      const winResolved = await sendAntigravityMessageDirect({
+        lsAddress,
+        csrfToken,
+        conversationId: 'conv-r12-bin',
+        text: 'hello bin',
+        env: envLower,
+        platform: 'win32',
+        execFileImpl: (cmd, _args, _opts, cb) => {
+          resolvedCmd = cmd;
+          process.nextTick(() => cb(null, JSON.stringify({ response: { sendMessage: { recipientId: 'conv-r12-bin' } } }), ''));
+          return { stdin: { on() {}, end() {} } };
+        },
+      });
+      assert.equal(winResolved.status, 'submitted');
+      assert.equal(resolvedCmd, fakeExe);
+
+      await assert.rejects(
+        sendAntigravityMessageDirect({
+          lsAddress,
+          csrfToken,
+          conversationId: 'conv-r12-bin',
+          text: 'hello bin',
+          env: envLower,
+          platform: 'linux',
+          execFileImpl: fakeExecFile,
+        }),
+        err => err?.reason === 'route_unavailable',
+        'platform:linux must ignore lowercase win32 bin env in resolveAntigravityExecutable',
+      );
+    }
+
+    // 2e. path.win32 vs path.posix basename for cli_kind diagnostics!
+    const diagDir = path.join(fixture.root, 'r12-clikind-diag');
+    fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+    await runWithDiagContext({
+      stateDir: diagDir,
+      env: { MULTI_AGENT_BRIDGE_LOG: 'debug' },
+      comp: 'service',
+      op: 'send',
+      app: 'antigravity',
+    }, async () => {
+      await sendAntigravityMessageDirect({
+        lsAddress,
+        csrfToken,
+        conversationId: 'conv-r12-kind-win',
+        text: 'hello kind',
+        binary: { command: 'C:\\tools\\agentapi.exe', prefixArgs: [] },
+        env: {},
+        platform: 'win32',
+        execFileImpl: (_cmd, _args, _opts, cb) => {
+          process.nextTick(() => cb(null, JSON.stringify({ response: { sendMessage: { recipientId: 'conv-r12-kind-win' } } }), ''));
+          return { stdin: { on() {}, end() {} } };
+        },
+      });
+      await sendAntigravityMessageDirect({
+        lsAddress,
+        csrfToken,
+        conversationId: 'conv-r12-kind-posix',
+        text: 'hello kind',
+        binary: { command: '/opt/dir\\agentapi', prefixArgs: [] },
+        env: {},
+        platform: 'linux',
+        execFileImpl: (_cmd, _args, _opts, cb) => {
+          process.nextTick(() => cb(null, JSON.stringify({ response: { sendMessage: { recipientId: 'conv-r12-kind-posix' } } }), ''));
+          return { stdin: { on() {}, end() {} } };
+        },
+      });
+    });
+    const cliEvents = readDiagnosticEvents({ stateDir: diagDir, limit: 50 }).filter(e => e.phase === 'cli_exec');
+    assert.equal(cliEvents.length, 2);
+    assert.equal(cliEvents[0].cli_kind, 'agentapi', 'path.win32.basename must classify C:\\tools\\agentapi.exe as agentapi');
+    assert.equal(cliEvents[1].cli_kind, 'agy', 'path.posix.basename must not split backslash on linux (/opt/dir\\agentapi -> agy)');
+  }
+
+  // 3. C2 P2-2: hooks/antigravity-caller.mjs forwards platform to hasUnsafeNodeDebug,
+  //    maybeAutoStartHost, buildAutoStartEnv, readEnvLast, and isLocalAbsolutePath!
+  {
+    const now = Date.now();
+
+    // 3a. hasUnsafeNodeDebug(env, { platform }): lowercase node_debug blocks recording on win32, allowed on linux.
+    const fixNdWin = await nativeFixture(t);
+    await runHookRaw(
+      { hookEventName: 'SessionStart', conversationId: 'ag-r12-nd-win' },
+      { MULTI_AGENT_BRIDGE_STATE_DIR: fixNdWin.stateDir, node_debug: 'http' },
+      [],
+      { now, platform: 'win32' },
+    );
+    assert.equal(hasFreshAntigravityCaller({ stateDir: fixNdWin.stateDir, now }), false, 'platform:win32 must treat lowercase node_debug as unsafe');
+
+    const fixNdLinux = await nativeFixture(t);
+    await runHookRaw(
+      { hookEventName: 'SessionStart', conversationId: 'ag-r12-nd-linux' },
+      { MULTI_AGENT_BRIDGE_STATE_DIR: fixNdLinux.stateDir, node_debug: 'http' },
+      [],
+      { now, platform: 'linux' },
+    );
+    assert.equal(hasFreshAntigravityCaller({ stateDir: fixNdLinux.stateDir, now }), true, 'platform:linux must ignore lowercase node_debug');
+
+    // Error-handler catch path also forwards platform to hasUnsafeNodeDebug:
+    // on platform:'linux' with lowercase node_debug, malformed JSON reaches the catch block AND passes
+    // the catch-path !hasUnsafeNodeDebug(env, { platform }) guard to lstat diagStateDir; on win32 it never runs!
+    fs.mkdirSync(fixNdWin.stateDir, { recursive: true, mode: 0o700 });
+    let winCatchLstats = 0;
+    let linuxCatchLstats = 0;
+    const origLstatNd = fs.lstatSync;
+    t.mock.method(fs, 'lstatSync', (target, ...rest) => {
+      const resolved = path.resolve(String(target));
+      if (resolved === path.resolve(fixNdWin.stateDir)) winCatchLstats++;
+      if (resolved === path.resolve(fixNdLinux.stateDir)) linuxCatchLstats++;
+      return origLstatNd.call(fs, target, ...rest);
+    });
+    try {
+      await runHookRaw(
+        '{malformed-json',
+        { MULTI_AGENT_BRIDGE_STATE_DIR: fixNdWin.stateDir, node_debug: 'http' },
+        [],
+        { now, platform: 'win32' },
+      );
+      await runHookRaw(
+        '{malformed-json',
+        { MULTI_AGENT_BRIDGE_STATE_DIR: fixNdLinux.stateDir, node_debug: 'http' },
+        [],
+        { now, platform: 'linux' },
+      );
+    } finally {
+      t.mock.restoreAll();
+    }
+    assert.equal(winCatchLstats, 0, 'win32 guard must short-circuit before touching stateDir when lowercase node_debug is set');
+    assert.ok(linuxCatchLstats >= 1, 'linux error-path guard must ignore lowercase node_debug and proceed to lstat diagStateDir');
+
+    // 3b. maybeAutoStartHost + buildAutoStartEnv + readEnvLast + isLocalAbsolutePath under platform: 'win32':
+    //     reads lowercase LS/path/log vars, preserves local drive path, drops POSIX path!
+    const fixAutoWin = await nativeFixture(t);
+    let winSpawnedEnv = null;
+    await runHookRaw(
+      { hookEventName: 'SessionStart', conversationId: 'ag-r12-auto-win' },
+      {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixAutoWin.stateDir,
+        antigravity_ls_address: '127.0.0.1:49801',
+        antigravity_csrf_token: 'csrf-r12-auto-win',
+        antigravity_app_data_dir: 'C:\\Users\\demo\\.gemini\\antigravity',
+        antigravity_agentapi_exe: '/usr/local/bin/agentapi',
+        multi_agent_bridge_log: 'debug',
+      },
+      [],
+      {
+        now,
+        platform: 'win32',
+        spawnImpl: (_cmd, _args, opts) => {
+          winSpawnedEnv = opts.env;
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.ok(winSpawnedEnv, 'platform:win32 must spawn host from lowercase antigravity_ls_address/antigravity_csrf_token');
+    assert.equal(winSpawnedEnv.ANTIGRAVITY_LS_ADDRESS, '127.0.0.1:49801');
+    assert.equal(winSpawnedEnv.ANTIGRAVITY_CSRF_TOKEN, 'csrf-r12-auto-win');
+    assert.equal(winSpawnedEnv.ANTIGRAVITY_APP_DATA_DIR, 'C:\\Users\\demo\\.gemini\\antigravity');
+    assert.equal(winSpawnedEnv.ANTIGRAVITY_AGENTAPI_EXE, undefined, 'POSIX path must fail isLocalAbsolutePath(..., win32)');
+    assert.equal(winSpawnedEnv.MULTI_AGENT_BRIDGE_LOG, 'debug');
+
+    // 3c. maybeAutoStartHost + buildAutoStartEnv + readEnvLast + isLocalAbsolutePath under platform: 'linux':
+    //     reads POSIX path, rejects Windows drive path, ignores lowercase multi_agent_bridge_log and lowercase LS vars!
+    const fixAutoLinux = await nativeFixture(t);
+    let linuxSpawnedEnv = null;
+    await runHookRaw(
+      { hookEventName: 'SessionStart', conversationId: 'ag-r12-auto-linux' },
+      {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixAutoLinux.stateDir,
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49802',
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-r12-auto-linux',
+        ANTIGRAVITY_APP_DATA_DIR: '/home/demo/.gemini/antigravity',
+        ANTIGRAVITY_AGENTAPI_EXE: 'C:\\tools\\agentapi.exe',
+        multi_agent_bridge_log: 'debug',
+      },
+      [],
+      {
+        now,
+        platform: 'linux',
+        spawnImpl: (_cmd, _args, opts) => {
+          linuxSpawnedEnv = opts.env;
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.ok(linuxSpawnedEnv, 'platform:linux must spawn host for uppercase LS env vars');
+    assert.equal(linuxSpawnedEnv.ANTIGRAVITY_APP_DATA_DIR, '/home/demo/.gemini/antigravity');
+    assert.equal(linuxSpawnedEnv.ANTIGRAVITY_AGENTAPI_EXE, undefined, 'Windows drive path must fail isLocalAbsolutePath(..., linux)');
+    assert.equal(linuxSpawnedEnv.MULTI_AGENT_BRIDGE_LOG, undefined, 'lowercase multi_agent_bridge_log must be ignored on linux');
+
+    const fixAutoLinuxLower = await nativeFixture(t);
+    let lowerLinuxSpawns = 0;
+    await runHookRaw(
+      { hookEventName: 'SessionStart', conversationId: 'ag-r12-auto-linux-lower' },
+      {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixAutoLinuxLower.stateDir,
+        antigravity_ls_address: '127.0.0.1:49803',
+        antigravity_csrf_token: 'csrf-r12-auto-linux-lower',
+      },
+      [],
+      {
+        now,
+        platform: 'linux',
+        spawnImpl: () => {
+          lowerLinuxSpawns++;
+          return { on() {}, unref() {} };
+        },
+      },
+    );
+    assert.equal(lowerLinuxSpawns, 0, 'platform:linux must ignore lowercase antigravity_ls_address/antigravity_csrf_token');
   }
 });

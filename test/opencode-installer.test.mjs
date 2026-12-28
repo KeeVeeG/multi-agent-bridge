@@ -2796,3 +2796,272 @@ test('R11 C10 P1-1: OpenCode undoInPlace restore scratchDir and removeTemporaryS
     'rollback cleanup must leave zero stray backup or stage folders',
   );
 });
+
+test('R12 C10 P1-1 & P2-1: OpenCode removeStageInPlace ENOTEMPTY retry, undoInPlace ocTemporary mkdirSync retry/refuseLink/checkParent, and inPlace.restore scratchDir retry', async t => {
+  const caseFold = process.platform === 'win32' || process.platform === 'darwin';
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  const hookFs = (methodName, wrap) => {
+    const original = fs[methodName];
+    fs[methodName] = wrap(original);
+    const restore = () => { fs[methodName] = original; };
+    t.after(restore);
+    return restore;
+  };
+
+  // 1. removeStageInPlace snapshots allowedChildrenByDir before unlinkStageFile and retries ENOTEMPTY on subdir and root.
+  {
+    const { homeDir } = installerFixture(t);
+    const ocConfigDir = path.join(homeDir, '.config', 'opencode');
+    const ocDestination = path.join(ocConfigDir, PLUGIN_NAME);
+    const configSubdir = path.join(ocDestination, 'config');
+    const configPath = path.join(ocConfigDir, 'opencode.json');
+    let inRollback = false;
+    let configDirAttempts = 0;
+    let rootAttempts = 0;
+
+    const unhookLink = hookFs('linkSync', original => (from, to) => {
+      if (path.resolve(String(to)) === path.resolve(configPath)) {
+        inRollback = true;
+        throw Object.assign(new Error('simulated opencode.json publish EIO'), { code: 'EIO' });
+      }
+      return original(from, to);
+    });
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (inRollback && path.resolve(String(from)) === path.resolve(ocDestination)) {
+        throw Object.assign(new Error('locked oc destination forces undoInPlace remove'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRmdir = hookFs('rmdirSync', original => target => {
+      const resolved = path.resolve(String(target));
+      if (inRollback && resolved === path.resolve(configSubdir) && ++configDirAttempts === 1) {
+        throw Object.assign(new Error('delete-pending oc subdir ENOTEMPTY'), { code: 'ENOTEMPTY' });
+      }
+      if (inRollback && resolved === path.resolve(ocDestination) && ++rootAttempts === 1) {
+        throw Object.assign(new Error('delete-pending oc root ENOTEMPTY'), { code: 'ENOTEMPTY' });
+      }
+      return original(target);
+    });
+    const unhookReaddir = hookFs('readdirSync', original => (target, options) => {
+      const resolved = path.resolve(String(target));
+      if (inRollback && options === undefined && resolved === path.resolve(configSubdir) && configDirAttempts === 1) {
+        return [caseFold ? 'PLUGIN-SOURCE.JSON' : 'plugin-source.json'];
+      }
+      if (inRollback && options === undefined && resolved === path.resolve(ocDestination) && rootAttempts === 1) {
+        return [caseFold ? '.BRIDGE-INSTALLED' : '.bridge-installed', caseFold ? 'CONFIG' : 'config'];
+      }
+      return original(target, options);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 20, fileTimeoutMs: 500 },
+      }),
+      err => err?.code === 'EIO' && !/Rollback could not finish/.test(err.message),
+    );
+    unhookReaddir();
+    unhookRmdir();
+    unhookRename();
+    unhookLink();
+
+    assert.equal(configDirAttempts, 2, 'OpenCode removeStageInPlace subdir must retry ENOTEMPTY for unlinked file ghost');
+    assert.equal(rootAttempts, 2, 'OpenCode removeStageInPlace root must retry ENOTEMPTY for snapshotted direct children');
+    assert.equal(fs.existsSync(ocDestination), false);
+  }
+
+  // 2. undoInPlace retries transient EACCES on ocTemporary mkdirSync and EBUSY on scratchDir mkdirSync,
+  //    and recovers when sourceDir was deleted before scratchDir mkdirSync retry.
+  {
+    const { homeDir } = installerFixture(t);
+    const ocConfigDir = path.join(homeDir, '.config', 'opencode');
+    const ocDestination = path.join(ocConfigDir, PLUGIN_NAME);
+    const configPath = path.join(ocConfigDir, 'opencode.json');
+    prepareInstallation({ sourceRoot: repoRoot, homeDir, env: {}, codex: false, claude: false, antigravity: false, opencode: true, log() {} });
+    fs.writeFileSync(configPath, `${JSON.stringify({ theme: 'dark' }, null, 2)}\n`);
+
+    let inRollback = false;
+    let ocTempMkdirAttempts = 0;
+    let scratchMkdirAttempts = 0;
+
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('live oc dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      if (path.resolve(String(to)) === path.resolve(configPath)) {
+        inRollback = true;
+        throw Object.assign(new Error('simulated opencode.json publish EIO'), { code: 'EIO' });
+      }
+      return original(from, to);
+    });
+    const unhookMkdir = hookFs('mkdirSync', original => (target, opts) => {
+      const targetStr = String(target);
+      const base = path.basename(targetStr);
+      if (inRollback && base.startsWith(`.${PLUGIN_NAME}.stage-`) && ++ocTempMkdirAttempts === 1) {
+        throw Object.assign(new Error('NTFS delete-pending ocTemporary EACCES'), { code: 'EACCES' });
+      }
+      if (inRollback && base.startsWith('.restore-') && ++scratchMkdirAttempts === 1) {
+        // Also simulate sourceDir (ocTemporary) disappearing before retry so inPlace.restore must recreate it safely.
+        fs.rmdirSync(path.dirname(targetStr));
+        throw Object.assign(new Error('transient scratchDir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 20, fileTimeoutMs: 500 },
+      }),
+      err => err?.code === 'EIO' && !/Rollback could not finish/.test(err.message),
+    );
+    unhookMkdir();
+    unhookRename();
+
+    assert.equal(ocTempMkdirAttempts, 3, 'undoInPlace retries ocTemporary mkdirSync once, and inPlace.restore recreates missing sourceDir once');
+    assert.equal(scratchMkdirAttempts, 2, 'inPlace.restore must retry transient EBUSY on scratchDir mkdirSync');
+    assert.equal(opencodeStageKind(ocDestination), 'owned');
+    assert.deepEqual(
+      fs.readdirSync(ocConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.backup-`) || name.startsWith(`.${PLUGIN_NAME}.stage-`)),
+      [],
+    );
+  }
+
+  // 3. Symlink/junction at ocTemporary during undoInPlace mkdirSync retry is refused by refuseLink.
+  {
+    const { homeDir } = installerFixture(t);
+    const outsideDir = path.join(homeDir, 'outside-oc-temp');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const ocConfigDir = path.join(homeDir, '.config', 'opencode');
+    const ocDestination = path.join(ocConfigDir, PLUGIN_NAME);
+    const configPath = path.join(ocConfigDir, 'opencode.json');
+    prepareInstallation({ sourceRoot: repoRoot, homeDir, env: {}, codex: false, claude: false, antigravity: false, opencode: true, log() {} });
+    fs.writeFileSync(configPath, `${JSON.stringify({ theme: 'dark' }, null, 2)}\n`);
+
+    let inRollback = false;
+    let ocTempMkdirAttempts = 0;
+
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('live oc dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      if (path.resolve(String(to)) === path.resolve(configPath)) {
+        inRollback = true;
+        throw Object.assign(new Error('simulated opencode.json publish EIO'), { code: 'EIO' });
+      }
+      return original(from, to);
+    });
+    const unhookTempMkdir = hookFs('mkdirSync', original => (target, opts) => {
+      const targetStr = String(target);
+      if (inRollback && path.basename(targetStr).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        ocTempMkdirAttempts++;
+        if (ocTempMkdirAttempts === 1) {
+          fs.symlinkSync(outsideDir, targetStr, linkType);
+          throw Object.assign(new Error('transient ocTemporary EACCES'), { code: 'EACCES' });
+        }
+      }
+      return original(target, opts);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 20, fileTimeoutMs: 500 },
+      }),
+      error => /Rollback could not finish/.test(error.message) && /Refusing to replace a symbolic link/.test(error.message),
+    );
+    unhookTempMkdir();
+    unhookRename();
+
+    assert.equal(ocTempMkdirAttempts, 1, 'refuseLink must abort before second mkdirSync on symlinked ocTemporary');
+    assert.deepEqual(fs.readdirSync(outsideDir), [], 'must never create restore scratch inside symlinked ocTemporary target');
+  }
+
+  // 4. Parent configDir swapped to a symlink/junction during undoInPlace mkdirSync retry is caught by checkConfigParent.
+  {
+    const { homeDir } = installerFixture(t);
+    const ocConfigDir = path.join(homeDir, 'oc-parent-swap');
+    const outsideConfigDir = path.join(homeDir, 'outside-oc-config');
+    fs.mkdirSync(outsideConfigDir, { recursive: true });
+    const ocDestination = path.join(ocConfigDir, PLUGIN_NAME);
+    const configPath = path.join(ocConfigDir, 'opencode.json');
+    prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+      codex: false,
+      claude: false,
+      antigravity: false,
+      opencode: true,
+      log() {},
+    });
+    fs.writeFileSync(configPath, `${JSON.stringify({ theme: 'dark' }, null, 2)}\n`);
+
+    let inRollback = false;
+    let ocTempMkdirAttempts = 0;
+
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('live oc dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      if (path.resolve(String(to)) === path.resolve(configPath)) {
+        inRollback = true;
+        throw Object.assign(new Error('simulated opencode.json publish EIO'), { code: 'EIO' });
+      }
+      return original(from, to);
+    });
+    const unhookMkdir = hookFs('mkdirSync', original => (target, opts) => {
+      const targetStr = String(target);
+      if (inRollback && path.basename(targetStr).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        ocTempMkdirAttempts++;
+        if (ocTempMkdirAttempts === 1) {
+          fs.renameSync(ocConfigDir, path.join(homeDir, 'relocated-oc-parent'));
+          fs.symlinkSync(outsideConfigDir, ocConfigDir, linkType);
+          throw Object.assign(new Error('transient ocTemporary EACCES'), { code: 'EACCES' });
+        }
+      }
+      return original(target, opts);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 20, fileTimeoutMs: 500 },
+      }),
+      error => /Rollback could not finish/.test(error.message) && /Refusing to replace a symbolic link/.test(error.message),
+    );
+    unhookMkdir();
+    unhookRename();
+
+    assert.equal(ocTempMkdirAttempts, 1, 'checkConfigParent must abort before second mkdirSync when configDir becomes a link');
+    assert.deepEqual(fs.readdirSync(outsideConfigDir), [], 'must never create temporary stage inside symlinked configDir');
+  }
+});

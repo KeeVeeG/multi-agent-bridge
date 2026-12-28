@@ -4009,3 +4009,382 @@ test('R11 C9 P2-3: keepChat retains deselected offline conversations with unsett
   await flush();
   assert.deepEqual(bubbles(h).map(n => n.textContent), ['Unsettled receipt message']);
 });
+
+test('R12 C9 P2-2: confirmReceipts propagates accepted_into_queue to cache.index and evicts settled queued sends from state.outbox', async () => {
+  const { panelProviderDescriptors } = await import('../lib/providers/index.mjs');
+  const descriptors = panelProviderDescriptors();
+  const publicDescriptors = panelProviderDescriptors({ publicOnly: true });
+  const makeCatalog = (sessions, cursor = null, pendingCursorApps = []) => ({
+    structuredContent: {
+      owner_thread_id: 'codex-owner',
+      application: 'codex',
+      default_app: 'claude',
+      providers: publicDescriptors,
+      sessions: sessions.filter(s => s.live),
+      warnings: [],
+    },
+    _meta: {
+      [CATALOG]: {
+        history_order: 'commit',
+        default_app: 'claude',
+        providers: descriptors,
+        sessions,
+        warnings: [],
+        next_cursor: cursor,
+        pending_cursor_apps: pendingCursorApps,
+      },
+    },
+  });
+
+  // 1. Settled queued send (applyNewest): panel_history omits accepted_into_queue, yet "(queued)" survives
+  //    on cached history across subsequent refreshes AND state.outbox evicts cleanly so keepChat drops offline chat.
+  {
+    const clA = { app: 'claude', session_id: 'a', title: 'Claude A', cwd: 'C:/work/cl', live: true, last_contact_at: 2000, last_activity_at: 2000 };
+    const ocQ = { app: 'opencode', session_id: 'ses_q1', title: 'OpenCode Queue', cwd: 'C:/work/oc', status: 'idle', live: true, last_contact_at: null, last_activity_at: 3000 };
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: makeCatalog([clA, ocQ]) });
+    await flush();
+    await h.bootstrap;
+
+    h.node('tab-all').dispatch('click');
+    await flush();
+    const findRow = (app, id) => h.node('chat-list').children.find(n => n.dataset.app === app && n.dataset.sessionId === id);
+    findRow('opencode', 'ses_q1').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), { app: 'opencode', session_id: 'ses_q1', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+
+    type(h, 'Queued message 1');
+    h.node('composer').dispatch('submit');
+    await flush();
+    const sendReq = h.requests('panel_send').at(-1);
+    const sendId = sendReq.message.params.arguments.message_id;
+    h.reply(sendReq, {
+      delivery: {
+        message_id: sendId,
+        message: 'Queued message 1',
+        from: { app: 'codex', id: 'codex-owner' },
+        to: { app: 'opencode', id: 'ses_q1' },
+        created_at: 3100,
+        status: 'submitted',
+        manual: true,
+        accepted_into_queue: true,
+      },
+      manual: true,
+      notice_status: 'submitted',
+      outcome: { delivered: true, retry: 'no', reason: 'submitted' },
+      notice_outcome: { delivered: true, retry: 'no', reason: 'submitted' },
+    });
+    await flush();
+    assert.match(h.node('timeline').textContent, /Handed to OpenCode \(queued\)/);
+
+    // Confirming panel_history omits accepted_into_queue (matching uiMessage schema).
+    const historyRow = { id: sendId, direction: 'to_opencode', message: 'Queued message 1', created_at: 3100, status: 'submitted', manual: true, notice_status: 'submitted' };
+    h.reply(h.requests('panel_history').at(-1), {
+      app: 'opencode',
+      session_id: 'ses_q1',
+      messages: [historyRow],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+    assert.match(h.node('timeline').textContent, /Handed to OpenCode \(queued\)/, 'accepted_into_queue must propagate onto cached history row');
+
+    // Second history poll (also without accepted_into_queue) must keep "(queued)" via setRows merge from cache.index.
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makeCatalog([clA, ocQ]));
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      app: 'opencode',
+      session_id: 'ses_q1',
+      messages: [historyRow],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+    assert.match(h.node('timeline').textContent, /Handed to OpenCode \(queued\)/, 'cached accepted_into_queue must survive subsequent history refreshes');
+
+    // Deselect ses_q1 and complete-refresh without ses_q1: because state.outbox evicted the settled queued send,
+    // keepChat must NOT pin ses_q1 indefinitely in the sidebar!
+    findRow('claude', 'a').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), { app: 'claude', session_id: 'a', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+
+    h.node('refresh').dispatch('click');
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makeCatalog([clA]));
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), { app: 'claude', session_id: 'a', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+    assert.equal(findRow('opencode', 'ses_q1'), undefined, 'settled queued send must evict cleanly from state.outbox rather than pinning offline chat');
+  }
+
+  // 2. Settled queued send confirmed via loadOlder() also propagates accepted_into_queue onto cache.index and evicts from state.outbox.
+  {
+    const clA = { app: 'claude', session_id: 'a', title: 'Claude A', cwd: 'C:/work/cl', live: true, last_contact_at: 2000, last_activity_at: 2000 };
+    const ocOld = { app: 'opencode', session_id: 'ses_q2', title: 'OpenCode Older Queue', cwd: 'C:/work/oc2', status: 'idle', live: true, last_contact_at: null, last_activity_at: 3000 };
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: makeCatalog([clA, ocOld]) });
+    await flush();
+    await h.bootstrap;
+
+    h.node('tab-all').dispatch('click');
+    await flush();
+    const findRow = (app, id) => h.node('chat-list').children.find(n => n.dataset.app === app && n.dataset.sessionId === id);
+    findRow('opencode', 'ses_q2').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      app: 'opencode',
+      session_id: 'ses_q2',
+      messages: [{ id: 'recent-1', direction: 'to_codex', message: 'Recent 1', created_at: 5000, status: 'submitted' }],
+      has_more: true,
+      next_cursor: 'older-q',
+      warnings: [],
+    });
+    await flush();
+
+    type(h, 'Older queued send');
+    h.node('composer').dispatch('submit');
+    await flush();
+    const sendReq = h.requests('panel_send').at(-1);
+    const sendId = sendReq.message.params.arguments.message_id;
+    h.reply(sendReq, {
+      delivery: {
+        message_id: sendId,
+        message: 'Older queued send',
+        from: { app: 'codex', id: 'codex-owner' },
+        to: { app: 'opencode', id: 'ses_q2' },
+        created_at: 1500,
+        status: 'submitted',
+        manual: true,
+        accepted_into_queue: true,
+      },
+      manual: true,
+      notice_status: 'submitted',
+      outcome: { delivered: true, retry: 'no', reason: 'submitted' },
+      notice_outcome: { delivered: true, retry: 'no', reason: 'submitted' },
+    });
+    await flush();
+    // Newest page has only newer messages -> queued row ages off page 1 while still in state.outbox.
+    h.reply(h.requests('panel_history').at(-1), {
+      app: 'opencode',
+      session_id: 'ses_q2',
+      messages: [{ id: 'recent-1', direction: 'to_codex', message: 'Recent 1', created_at: 5000, status: 'submitted' }],
+      has_more: true,
+      next_cursor: 'older-q',
+      warnings: [],
+    });
+    await flush();
+
+    // Load earlier messages returns the queued row without accepted_into_queue -> confirmReceipts propagates it and evicts from state.outbox.
+    timelineButton(h, 'Load earlier messages').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      app: 'opencode',
+      session_id: 'ses_q2',
+      messages: [{ id: sendId, direction: 'to_opencode', message: 'Older queued send', created_at: 1500, status: 'submitted', manual: true, notice_status: 'submitted' }],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+    assert.match(h.node('timeline').textContent, /Handed to OpenCode \(queued\)/, 'loadOlder confirmReceipts must propagate accepted_into_queue onto cached row');
+
+    // Deselect and complete refresh without ses_q2 -> evicted cleanly.
+    findRow('claude', 'a').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), { app: 'claude', session_id: 'a', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+    h.node('refresh').dispatch('click');
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makeCatalog([clA]));
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), { app: 'claude', session_id: 'a', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+    assert.equal(findRow('opencode', 'ses_q2'), undefined, 'settled queued send confirmed via loadOlder must evict cleanly from state.outbox');
+  }
+
+  // 3. Unsettled queued send (notice_status: 'failed') stays in state.outbox until notice settles, then evicts cleanly while preserving "(queued)".
+  {
+    const clA = { app: 'claude', session_id: 'a', title: 'Claude A', cwd: 'C:/work/cl', live: true, last_contact_at: 2000, last_activity_at: 2000 };
+    const ocPending = { app: 'opencode', session_id: 'ses_q3', title: 'OpenCode Pending Notice', cwd: 'C:/work/oc3', status: 'idle', live: true, last_contact_at: null, last_activity_at: 3000 };
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: makeCatalog([clA, ocPending]) });
+    await flush();
+    await h.bootstrap;
+
+    h.node('tab-all').dispatch('click');
+    await flush();
+    const findRow = (app, id) => h.node('chat-list').children.find(n => n.dataset.app === app && n.dataset.sessionId === id);
+    findRow('opencode', 'ses_q3').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), { app: 'opencode', session_id: 'ses_q3', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+
+    type(h, 'Queued with failed notice');
+    h.node('composer').dispatch('submit');
+    await flush();
+    const sendReq = h.requests('panel_send').at(-1);
+    const sendId = sendReq.message.params.arguments.message_id;
+    h.reply(sendReq, {
+      delivery: {
+        message_id: sendId,
+        message: 'Queued with failed notice',
+        from: { app: 'codex', id: 'codex-owner' },
+        to: { app: 'opencode', id: 'ses_q3' },
+        created_at: 3200,
+        status: 'submitted',
+        manual: true,
+        accepted_into_queue: true,
+      },
+      manual: true,
+      notice_status: 'failed',
+      notice_retryable: true,
+      outcome: { delivered: true, retry: 'no', reason: 'submitted' },
+      notice_outcome: { delivered: false, retry: 'same_id', reason: 'target_busy' },
+    });
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      app: 'opencode',
+      session_id: 'ses_q3',
+      messages: [{ id: sendId, direction: 'to_opencode', message: 'Queued with failed notice', created_at: 3200, status: 'submitted', manual: true, notice_status: 'failed', notice_retryable: true }],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+    assert.ok(timelineButton(h, 'Post the copy again'));
+    assert.match(h.node('timeline').textContent, /Handed to OpenCode \(queued\)/);
+
+    // Deselect while notice is still unsettled -> keepChat retains ses_q3.
+    findRow('claude', 'a').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), { app: 'claude', session_id: 'a', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+    h.node('refresh').dispatch('click');
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makeCatalog([clA]));
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), { app: 'claude', session_id: 'a', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+    assert.ok(findRow('opencode', 'ses_q3'), 'unsettled queued send must still retain offline chat until notice settles');
+  }
+});
+
+test('R12 C9 P2-3: applyCatalog clears stale catalogCursor, pendingCursorApps, catalogMoreWarnings, and catalogAppendError when a full page-1 poll completes', async () => {
+  const { panelProviderDescriptors } = await import('../lib/providers/index.mjs');
+  const descriptors = panelProviderDescriptors();
+  const publicDescriptors = panelProviderDescriptors({ publicOnly: true });
+  const makePage = (sessions, { cursor = null, pendingCursorApps = [], warnings = [] } = {}) => ({
+    structuredContent: {
+      owner_thread_id: 'codex-owner',
+      application: 'codex',
+      default_app: 'claude',
+      providers: publicDescriptors,
+      sessions: sessions.filter(s => s.live),
+      warnings: [],
+    },
+    _meta: {
+      [CATALOG]: {
+        history_order: 'commit',
+        default_app: 'claude',
+        providers: descriptors,
+        sessions,
+        warnings,
+        next_cursor: cursor,
+        pending_cursor_apps: pendingCursorApps,
+      },
+    },
+  });
+
+  const clLive = { app: 'claude', session_id: 'cl-1', title: 'Claude 1', cwd: 'C:/work/cl', live: true, last_contact_at: 3000, last_activity_at: 3000 };
+  const ocLive = { app: 'opencode', session_id: 'oc-1', title: 'OpenCode 1', cwd: 'C:/work/oc', status: 'idle', live: true, last_contact_at: 2000, last_activity_at: 2500 };
+
+  for (const deliveryMode of ['interval-poll', 'tool-result-notification']) {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+
+    // Multi-page startup: page 1 + 5 auto pages leave catalogCursor: 'c6', pendingCursorApps: ['opencode'], and a page-2 warning.
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: makePage([clLive, ocLive], { cursor: 'c1', pendingCursorApps: ['opencode'] }) });
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([], { cursor: 'c2', pendingCursorApps: ['opencode'], warnings: ['Page 2 continuation warning.'] }));
+    await flush();
+    for (let i = 2; i <= 5; i++) {
+      h.result(h.requests('bridge_panel').at(-1), makePage([], { cursor: `c${i + 1}`, pendingCursorApps: ['opencode'] }));
+      await flush();
+    }
+    await h.bootstrap;
+
+    assert.equal(h.node('catalog-more').hidden, false);
+    assert.equal(h.node('catalog-more').textContent, 'Load more conversations');
+    assert.match(h.node('list-note').textContent, /Page 2 continuation warning\./);
+
+    // Click #catalog-more and fail it so state.catalogAppendError is populated.
+    h.node('catalog-more').dispatch('click');
+    await flush();
+    const appendReq = h.requests('bridge_panel').at(-1);
+    assert.equal(appendReq.message.params.arguments.cursor, 'c6');
+    h.emit({ jsonrpc: '2.0', id: appendReq.message.id, error: { message: 'Temporary append failure.' } });
+    await flush();
+    assert.match(h.node('list-note').textContent, /Temporary append failure\./);
+
+    // 1. Partial full page-1 poll (cursor: 'c1') preserves catalogCursor, pendingCursorApps, catalogMoreWarnings, and catalogAppendError.
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([clLive, ocLive], { cursor: 'c1', pendingCursorApps: ['opencode'] }));
+    await flush();
+    assert.equal(h.node('catalog-more').hidden, false, 'partial poll must preserve catalogCursor');
+    assert.match(h.node('list-note').textContent, /Page 2 continuation warning\./);
+    assert.match(h.node('list-note').textContent, /Temporary append failure\./);
+
+    // 2. _meta-stripped poll (full: false) does NOT clear catalogCursor, catalogMoreWarnings, or catalogAppendError.
+    h.intervals[0]();
+    await flush();
+    h.reply(h.requests('bridge_panel').at(-1), {
+      owner_thread_id: 'codex-owner',
+      application: 'codex',
+      default_app: 'claude',
+      providers: publicDescriptors,
+      sessions: [clLive, ocLive],
+      warnings: [],
+    });
+    await flush();
+    assert.equal(h.node('catalog-more').hidden, false, '_meta-stripped poll must not clear catalogCursor');
+    assert.match(h.node('list-note').textContent, /Page 2 continuation warning\./);
+    assert.match(h.node('list-note').textContent, /Temporary append failure\./);
+
+    // 3. Complete full page-1 poll (full: true, cursor: null, pending_cursor_apps: []) clears catalogCursor,
+    //    updates pendingCursorApps, and clears both catalogMoreWarnings and catalogAppendError!
+    const completePage = makePage([clLive, ocLive], { cursor: null, pendingCursorApps: [], warnings: [] });
+    if (deliveryMode === 'interval-poll') {
+      h.intervals[0]();
+      await flush();
+      h.result(h.requests('bridge_panel').at(-1), completePage);
+      await flush();
+    } else {
+      h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: completePage });
+      await flush();
+    }
+
+    assert.equal(h.node('catalog-more').hidden, true, `${deliveryMode}: complete full page-1 poll must clear stale catalogCursor`);
+    assert.equal(h.node('list-foot').hidden, true, `${deliveryMode}: list footer must hide once cursor, warnings, and appendError clear`);
+    assert.equal(h.node('list-note').textContent, '', `${deliveryMode}: stale catalogMoreWarnings and catalogAppendError must clear`);
+
+    // Search empty-state copy proves neither catalogCursor nor pendingCursorApps remains stale.
+    h.node('search').value = 'no-such-chat-xyz';
+    h.node('search').dispatch('input');
+    assert.match(h.node('chat-list').textContent, /Try another title, project or ID\./);
+    assert.doesNotMatch(h.node('chat-list').textContent, /load more conversations|archived conversations/i);
+  }
+});

@@ -135,7 +135,7 @@ function isPrivateRealDir(directory) {
 
 function readEnvLast(env, name, platform = process.platform) {
   if (!env || typeof env !== 'object') return undefined;
-  if (platform !== 'win32') return env[name];
+  if (platform !== 'win32') return Object.hasOwn(env, name) ? env[name] : undefined;
   const upper = name.toUpperCase();
   const match = Object.keys(env).findLast(key => key.toUpperCase() === upper);
   return match !== undefined ? env[match] : undefined;
@@ -334,7 +334,7 @@ function claimAutoStartCooldown({ stateDir, lsKey, now }) {
   return true;
 }
 
-function buildAutoStartEnv({ env, stateDir, lsAddress, csrfToken }) {
+function buildAutoStartEnv({ env, stateDir, lsAddress, csrfToken, platform = process.platform }) {
   const childEnv = scrubChildEnv(env);
   for (const key of Object.keys(childEnv)) {
     const upper = key.toUpperCase();
@@ -351,15 +351,15 @@ function buildAutoStartEnv({ env, stateDir, lsAddress, csrfToken }) {
   childEnv.ANTIGRAVITY_CSRF_TOKEN = csrfToken;
 
   for (const pathKey of ['ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_AGENTAPI_EXE', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN']) {
-    const raw = readEnvLast(env, pathKey);
+    const raw = readEnvLast(env, pathKey, platform);
     if (typeof raw === 'string' && !/[\r\n\0]/.test(raw)) {
       const trimmed = raw.trim();
-      if (trimmed && isLocalAbsolutePath(trimmed)) {
+      if (trimmed && isLocalAbsolutePath(trimmed, platform)) {
         childEnv[pathKey] = trimmed;
       }
     }
   }
-  const rawLog = readEnvLast(env, 'MULTI_AGENT_BRIDGE_LOG');
+  const rawLog = readEnvLast(env, 'MULTI_AGENT_BRIDGE_LOG', platform);
   if (typeof rawLog === 'string' && !/[\r\n\0]/.test(rawLog)) {
     const trimmed = rawLog.trim();
     if (trimmed) childEnv.MULTI_AGENT_BRIDGE_LOG = trimmed;
@@ -367,9 +367,9 @@ function buildAutoStartEnv({ env, stateDir, lsAddress, csrfToken }) {
   return childEnv;
 }
 
-function maybeAutoStartHost({ stateDir, env, spawnImpl, now = Date.now() }) {
-  const rawLsAddress = readEnvLast(env, 'ANTIGRAVITY_LS_ADDRESS');
-  const rawCsrfToken = readEnvLast(env, 'ANTIGRAVITY_CSRF_TOKEN');
+function maybeAutoStartHost({ stateDir, env, spawnImpl, now = Date.now(), platform = process.platform }) {
+  const rawLsAddress = readEnvLast(env, 'ANTIGRAVITY_LS_ADDRESS', platform);
+  const rawCsrfToken = readEnvLast(env, 'ANTIGRAVITY_CSRF_TOKEN', platform);
   if (typeof rawLsAddress !== 'string' || typeof rawCsrfToken !== 'string') return false;
   if (/[\r\n\0]/.test(rawLsAddress) || /[\r\n\0]/.test(rawCsrfToken)) return false;
   const trimmedLsAddress = rawLsAddress.trim();
@@ -401,6 +401,7 @@ function maybeAutoStartHost({ stateDir, env, spawnImpl, now = Date.now() }) {
     stateDir,
     lsAddress: validLsAddress,
     csrfToken,
+    platform,
   });
   const child = spawnImpl(process.execPath, [hostScript], {
     cwd: spawnCwd,
@@ -481,7 +482,7 @@ export async function runAntigravityCallerHook({
   let stage = 'stdin_read';
   let outputText = '{}\n';
   try {
-    if (!hasUnsafeNodeDebug(env)) {
+    if (!hasUnsafeNodeDebug(env, { platform })) {
       const raw = await readBoundedStream(stdin, MAX_STDIN_BYTES);
       if (raw.trim()) {
         stage = 'json_parse';
@@ -592,7 +593,7 @@ export async function runAntigravityCallerHook({
         if (hasLsEnv && !isSubagentPayload && readEnvLast(env, 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST', platform) !== 'off' &&
             getPinned().MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST !== 'off') {
           const hostStateDir = hookStateDir ?? resolveHookStateDir(env, getPinned, platform);
-          maybeAutoStartHost({ stateDir: hostStateDir, env, spawnImpl, now });
+          maybeAutoStartHost({ stateDir: hostStateDir, env, spawnImpl, now, platform });
         } else if (!hasLsEnv && !isSubagentPayload && !isPreToolUse && (observedEvent === 'SessionStart' || observedEvent === 'PreInvocation')) {
           const hostStateDir = hookStateDir ?? resolveHookStateDir(env, getPinned, platform);
           if (claimDeadHostNoticeOnce({ stateDir: hostStateDir, now })) {
@@ -608,7 +609,7 @@ export async function runAntigravityCallerHook({
   } catch (error) {
     // Fail open: emit one redacted diagnostic event only if stateDir already exists and NODE_DEBUG is safe.
     try {
-      if (!hasUnsafeNodeDebug(env)) {
+      if (!hasUnsafeNodeDebug(env, { platform })) {
         const diagStateDir = hookStateDir ?? resolveHookStateDir(env, getPinned, platform);
         if (diagStateDir) {
           const stat = fs.lstatSync(diagStateDir);

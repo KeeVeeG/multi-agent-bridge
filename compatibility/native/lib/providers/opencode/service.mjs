@@ -948,6 +948,16 @@ export function parseLoopbackRequestUrl(url) {
   };
 }
 
+function resolveStoppedError(signal) {
+  if (signal?.aborted) return stopError(signal);
+  try {
+    throwIfStopped(signal);
+  } catch (error) {
+    return error;
+  }
+  return stopError(signal);
+}
+
 export function preDispatchStopError(error) {
   const reason = error?.reason === 'deadline' || error?.reason === 'cancelled' || error?.reason === 'server_busy'
     ? error.reason
@@ -998,27 +1008,48 @@ export async function requestBounded(url, {
   if (pinnedAddress !== undefined && (host !== 'localhost' || !isStrictLoopbackIp(pinnedAddress))) {
     throw failure('Invalid OpenCode service address.', 'route_unverified', { deliveryUnknown: false });
   }
-  const budget = Math.min(timeoutMs, remainingMs(signal));
+  const rem = remainingMs(signal);
+  const budget = Math.min(timeoutMs, rem);
   if (!(budget >= 1)) {
-    throw preDispatchStopError(signal?.aborted ? stopError(signal) : new CallDeadlineError(signal));
+    throw preDispatchStopError(
+      signal?.aborted || rem <= 0
+        ? resolveStoppedError(signal)
+        : new CallDeadlineError(signal),
+    );
   }
-  const waitMs = Math.max(1, Math.trunc(budget));
+  const deadlineBinds = Number.isFinite(rem) && rem <= timeoutMs;
+  const localTimeoutMs = !deadlineBinds && Number.isFinite(timeoutMs) ? Math.max(1, Math.ceil(timeoutMs)) : null;
+  const waitMs = Number.isFinite(budget) ? Math.max(1, Math.ceil(budget)) : undefined;
   const isMutating = method.toUpperCase() !== 'GET' && method.toUpperCase() !== 'HEAD';
 
   return diagSpan({
     comp: 'opencode',
     phase: 'http_req',
     transport: 'http',
-    budget_ms: waitMs,
+    ...(waitMs !== undefined ? { budget_ms: waitMs } : {}),
   }, async span => {
     // Test seam path: injected fetchImpl still shares one unified timeout/abort across headers + body read.
     if (typeof fetchImpl === 'function') {
+      if (signal?.aborted || remainingMs(signal) <= 0) {
+        const stopped = preDispatchStopError(resolveStoppedError(signal));
+        span.annotate({
+          wrote: false,
+          ...(stopped?.code === 'BRIDGE_DEADLINE' ? { detail: 'opencode_http_timeout' } : {}),
+        });
+        throw stopped;
+      }
       const controller = new AbortController();
-      const onParentAbort = () => controller.abort(signal.reason);
+      const onParentAbort = () => controller.abort(signal?.aborted ? signal.reason : resolveStoppedError(signal));
       signal?.addEventListener('abort', onParentAbort, { once: true });
       if (signal?.aborted) onParentAbort();
-      const timer = setTimeout(() => controller.abort(PROBE_TIMEOUT_SENTINEL), budget);
-      timer.unref?.();
+      const timer = localTimeoutMs === null ? null : setTimeout(() => {
+        if (signal?.aborted || remainingMs(signal) <= 0) {
+          controller.abort(resolveStoppedError(signal));
+          return;
+        }
+        controller.abort(PROBE_TIMEOUT_SENTINEL);
+      }, localTimeoutMs);
+      timer?.unref?.();
       try {
         const response = await fetchImpl(url, {
           method,
@@ -1052,12 +1083,13 @@ export async function requestBounded(url, {
         });
         return { status, text };
       } catch (error) {
-        if (signal?.aborted) {
+        if (signal?.aborted || remainingMs(signal) <= 0) {
+          const stopped = resolveStoppedError(signal);
           span.annotate({
             wrote: isMutating,
-            ...(signal.reason?.code === 'BRIDGE_DEADLINE' ? { detail: 'opencode_http_timeout' } : {}),
+            ...(stopped?.code === 'BRIDGE_DEADLINE' ? { detail: 'opencode_http_timeout' } : {}),
           });
-          throw stopError(signal);
+          throw stopped;
         }
         if (controller.signal.aborted && controller.signal.reason === PROBE_TIMEOUT_SENTINEL) {
           span.annotate({ wrote: isMutating, err_code: 'OPENCODE_TIMEOUT', detail: 'opencode_http_timeout' });
@@ -1085,7 +1117,7 @@ export async function requestBounded(url, {
         }
         throw error;
       } finally {
-        clearTimeout(timer);
+        if (timer !== null) clearTimeout(timer);
         signal?.removeEventListener('abort', onParentAbort);
       }
     }
@@ -1107,9 +1139,13 @@ export async function requestBounded(url, {
       let connectedAddress;
       let activeRes = null;
       let req = null;
+      let timer = null;
 
       const cleanup = () => {
-        clearTimeout(timer);
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
         signal?.removeEventListener('abort', onAbort);
       };
 
@@ -1133,26 +1169,33 @@ export async function requestBounded(url, {
         }
       };
 
-      const stop = () => (connected ? stopError(signal) : preDispatchStopError(stopError(signal)));
+      const stop = () => {
+        const err = resolveStoppedError(signal);
+        return connected ? err : preDispatchStopError(err);
+      };
 
       const onAbort = () => {
+        const stopped = stop();
         span.annotate({
           wrote: isMutating && connected,
-          ...(signal?.reason?.code === 'BRIDGE_DEADLINE' ? { detail: 'opencode_http_timeout' } : {}),
+          ...(stopped?.code === 'BRIDGE_DEADLINE' ? { detail: 'opencode_http_timeout' } : {}),
         });
-        finish(stop());
+        finish(stopped);
       };
-      const timer = setTimeout(() => {
-        if (signal?.aborted) return finish(stop());
-        span.annotate({ wrote: isMutating && connected, err_code: 'OPENCODE_TIMEOUT', detail: 'opencode_http_timeout' });
-        const timeoutError = new Error('OpenCode request timed out.');
-        timeoutError.code = 'OPENCODE_TIMEOUT';
-        finish(timeoutError);
-      }, budget);
-      timer.unref?.();
 
       signal?.addEventListener('abort', onAbort, { once: true });
-      if (signal?.aborted) return onAbort();
+      if (signal?.aborted || remainingMs(signal) <= 0) return onAbort();
+
+      if (localTimeoutMs !== null) {
+        timer = setTimeout(() => {
+          if (signal?.aborted || remainingMs(signal) <= 0) return onAbort();
+          span.annotate({ wrote: isMutating && connected, err_code: 'OPENCODE_TIMEOUT', detail: 'opencode_http_timeout' });
+          const timeoutError = new Error('OpenCode request timed out.');
+          timeoutError.code = 'OPENCODE_TIMEOUT';
+          finish(timeoutError);
+        }, localTimeoutMs);
+        timer.unref?.();
+      }
 
       try {
         req = http.request({
@@ -1177,7 +1220,7 @@ export async function requestBounded(url, {
           span.annotate({ http_status: status });
           res.on('error', err => {
             if (settled) return;
-            if (signal?.aborted) return finish(stopError(signal));
+            if (signal?.aborted || remainingMs(signal) <= 0) return onAbort();
             span.annotate({
               wrote: isMutating,
               ...(typeof err?.code === 'string' ? { err_code: err.code } : {}),
@@ -1224,7 +1267,7 @@ export async function requestBounded(url, {
           });
           res.on('close', () => {
             if (settled || res.complete) return;
-            if (signal?.aborted) return finish(stopError(signal));
+            if (signal?.aborted || remainingMs(signal) <= 0) return onAbort();
             span.annotate({ wrote: isMutating, err_code: 'OPENCODE_STREAM_CLOSED', detail: 'opencode_connect_error' });
             const err = new Error('OpenCode response stream closed unexpectedly.');
             err.code = 'OPENCODE_STREAM_CLOSED';
@@ -1233,7 +1276,7 @@ export async function requestBounded(url, {
           res.on('end', () => {
             if (settled) return;
             if (!res.complete) {
-              if (signal?.aborted) return finish(stopError(signal));
+              if (signal?.aborted || remainingMs(signal) <= 0) return onAbort();
               span.annotate({ wrote: isMutating, err_code: 'OPENCODE_STREAM_CLOSED', detail: 'opencode_connect_error' });
               const err = new Error('OpenCode response stream closed unexpectedly.');
               err.code = 'OPENCODE_STREAM_CLOSED';
@@ -1257,6 +1300,7 @@ export async function requestBounded(url, {
           });
         });
       } catch (error) {
+        if (signal?.aborted || remainingMs(signal) <= 0) return onAbort();
         span.annotate({
           wrote: false,
           ...(typeof error?.code === 'string' ? { err_code: error.code } : {}),
@@ -1289,7 +1333,7 @@ export async function requestBounded(url, {
 
       req.on('error', error => {
         if (settled) return;
-        if (signal?.aborted) return finish(stop());
+        if (signal?.aborted || remainingMs(signal) <= 0) return onAbort();
         const errCode = typeof error?.code === 'string' ? error.code : undefined;
         const rawTe = activeRes?.headers?.['transfer-encoding'];
         const teValue = Array.isArray(rawTe) ? rawTe.join(',') : (typeof rawTe === 'string' ? rawTe : '');
@@ -1317,6 +1361,7 @@ export async function requestBounded(url, {
         if (bodyBuf !== undefined) req.end(bodyBuf);
         else req.end();
       } catch (error) {
+        if (signal?.aborted || remainingMs(signal) <= 0) return onAbort();
         span.annotate({
           wrote: isMutating && connected,
           ...(typeof error?.code === 'string' ? { err_code: error.code } : {}),
@@ -1683,7 +1728,8 @@ export async function resolveLiveOpenCodeService({
       if (expectedService && (reg.origin !== expectedService.origin ||
         (expectedService.source && reg.source !== expectedService.source) ||
         (expectedService.channel && reg.channel !== expectedService.channel) ||
-        (expectedService.sortKey !== undefined && reg.sortKey !== expectedService.sortKey))) continue;
+        (expectedService.sortKey !== undefined && reg.sortKey !== expectedService.sortKey) ||
+        (expectedService.pid !== undefined && reg.pid !== undefined && reg.pid !== expectedService.pid))) continue;
       const result = await probeOneRegistration(reg, {
         pinnedAddress: expectedService?.address,
         signal,

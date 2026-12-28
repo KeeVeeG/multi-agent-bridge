@@ -765,6 +765,9 @@
     if (mode !== 'poll') {
       state.catalogCursor = cursor;
       state.pendingCursorApps = pagePendingApps;
+    } else if (complete && pages[0]?.full) {
+      state.catalogCursor = null;
+      state.pendingCursorApps = pagePendingApps;
     }
     if (mode === 'append') {
       state.catalogMoreWarnings = [...new Set([...state.catalogMoreWarnings, ...moreWarnings])];
@@ -775,7 +778,10 @@
       state.catalogAppendError = '';
     } else {
       state.catalogWarnings = [...page1Warnings];
-      if (complete && !state.catalogCursor) state.catalogMoreWarnings = [];
+      if (complete && !state.catalogCursor) {
+        state.catalogMoreWarnings = [];
+        state.catalogAppendError = '';
+      }
     }
     state.ready = nextReady; showConnectionError('');
     $('connection-label').textContent = demo ? 'Demo' : 'Desktop connected';
@@ -1055,7 +1061,7 @@
   }
   // Receipt facts survive confirming pages; permission to post a copy is a separate,
   // current claim check. Never use a read started before the latest write to grant it.
-  function confirmReceipts(key, page, readVersion, { hasMore = false } = {}) {
+  function confirmReceipts(key, cache, page, readVersion, { hasMore = false } = {}) {
     let changed = false;
     const chatOutbox = state.outbox.get(key);
     if (!chatOutbox) return false;
@@ -1069,6 +1075,13 @@
       row.agedOut = false;
       const before = signatureOf(row);
       if (saved.accepted_into_queue) row.accepted_into_queue = true;
+      if (row.accepted_into_queue) {
+        const cached = cache?.index.get(rowKey);
+        if (cached && cached.message === row.message && !cached.accepted_into_queue) {
+          cached.accepted_into_queue = true;
+          changed = true;
+        }
+      }
       if (saved.notice_status === 'submitted') {
         Object.assign(row, { notice_delivered: true, notice_status: 'submitted', notice_retryable: false });
         if (row.notice_note !== 'settlement_failed') row.notice_note = undefined;
@@ -1086,8 +1099,7 @@
       }
       changed ||= before !== signatureOf(row);
       if (saved.status === 'submitted' && saved.notice_status === 'submitted'
-          && row.notice_note !== 'settlement_failed' && row.primary_note !== 'settlement_failed'
-          && (!row.accepted_into_queue || saved.accepted_into_queue)) {
+          && row.notice_note !== 'settlement_failed' && row.primary_note !== 'settlement_failed') {
         chatOutbox.delete(rowKey);
       }
     }
@@ -1149,7 +1161,7 @@
         if (cache.olderError || cache.olderWarnings.length) { cache.olderError = ''; cache.olderWarnings = []; changed = true; }
       }
       if (cache.restart) { cache.restart = false; changed = true; }
-      changed = confirmReceipts(chat.key, page, readVersion, { hasMore: more }) || changed;
+      changed = confirmReceipts(chat.key, cache, page, readVersion, { hasMore: more }) || changed;
       // Only a row in this response is evidence; retained pages may predate the send.
       changed = settleFromHistory(chat, inspecting, page) || changed;
       if (replaced) pruneCacheNodes(chat.key, cache);
@@ -1207,7 +1219,7 @@
         cache.olderPrefix = [];
         const page = rowsOf(data, p); const older = page.filter(row => !cache.index.has(keyOf(row)));
         setRows(cache, older.concat(cache.rows)); added = older.length > 0;
-        confirmReceipts(key, page, readVersion);
+        confirmReceipts(key, cache, page, readVersion);
         if (settleFromHistory(chat, inspecting, page) && state.selected === key) renderComposer();
         cache.cursor = typeof data.next_cursor === 'string' ? data.next_cursor : null; cache.hasMore = data.has_more === true && Boolean(cache.cursor);
       }

@@ -67,11 +67,11 @@ class SshRpc {
       { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: sshChildEnv(process.env) });
       if (!this.child.stdin || !this.child.stdout || !this.child.stderr) {
         this.openDetail = 'ssh_spawn_error';
-        throw new Error('SSH proxy streams are unavailable.');
+        throw failure('SSH proxy streams are unavailable.', 'route_unavailable');
       }
       this.child.on('error', () => {
         if (!this.upgraded) this.openDetail = 'ssh_spawn_error';
-        this.fail(new Error('Could not start the configured SSH proxy.'));
+        this.fail(failure('Could not start the configured SSH proxy.', 'route_unavailable'));
       });
       let diagnostic = '';
       this.child.stderr.setEncoding('utf8');
@@ -92,16 +92,21 @@ class SshRpc {
         this.fail(problem ? failure(`${problem[0]} ${problem[1]}`, problem[2], { nextAction: problem[1] })
           : failure('The configured SSH proxy closed before replying. Check connectivity to the configured host.', 'route_unavailable'));
       });
-      this.child.stdin.on('error', () => this.fail(new Error('Could not write to the configured SSH proxy.')));
-      this.child.stdout.on('error', () => this.fail(new Error('Could not read from the configured SSH proxy.')));
-      this.child.stderr.on('error', () => this.fail(new Error('Could not read from the configured SSH proxy.')));
+      this.child.stdin.on('error', () => {});
+      this.child.stdout.on('error', () => this.fail(failure('Could not read from the configured SSH proxy.', 'route_unavailable')));
+      this.child.stderr.on('error', () => this.fail(failure('Could not read from the configured SSH proxy.', 'route_unavailable')));
       this.child.stdout.on('end', () => { if (this.upgraded) this.fail(failure('The configured SSH proxy closed before replying.', 'route_unavailable')); });
       this.child.stdout.on('data', chunk => { try { this.receive(chunk); } catch (error) { this.fail(error); } });
       // Drain stderr without exposing login banners, diagnostics, or credentials.
       this.child.stderr.resume();
       this.checkDeadline();
       this.child.stdin.write(upgrade);
-    } catch (error) { this.fail(error); }
+    } catch (error) {
+      if (!this.upgraded && !this.openDetail && !error?.reason) this.openDetail = 'ssh_spawn_error';
+      this.fail(error?.reason || error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || error?.code === 'BRIDGE_DEADLINE'
+        ? error
+        : failure(error?.message || 'Could not start the configured SSH proxy.', 'route_unavailable'));
+    }
   }
 
   timeoutError() {
@@ -116,13 +121,13 @@ class SshRpc {
 
   receive(chunk) {
     if (this.closed) return;
-    if (this.pending.length + chunk.length > MAX_MESSAGE + MAX_HEADER) throw new Error('Codex SSH response exceeds the transport limit.');
+    if (this.pending.length + chunk.length > MAX_MESSAGE + MAX_HEADER) throw failure('Codex SSH response exceeds the transport limit.', 'protocol_incompatible');
     const previous = this.pending.length;
     this.pending = this.frames.append(this.pending, chunk);
     if (!this.upgraded) {
       const end = this.pending.indexOf('\r\n\r\n', Math.max(0, previous - 3));
-      if (end < 0) { if (this.pending.length > MAX_HEADER) throw new Error('Codex SSH handshake exceeds the transport limit.'); return; }
-      if (end > MAX_HEADER) throw new Error('Codex SSH handshake exceeds the transport limit.');
+      if (end < 0) { if (this.pending.length > MAX_HEADER) throw failure('Codex SSH handshake exceeds the transport limit.', 'protocol_incompatible'); return; }
+      if (end > MAX_HEADER) throw failure('Codex SSH handshake exceeds the transport limit.', 'protocol_incompatible');
       const head = this.pending.subarray(0, end).toString('ascii');
       // A login-shell banner ends its lines with LF or CRLF before the proxy's status line (W08).
       if (!head.startsWith('HTTP/') && /\nHTTP\/1\.1 /.test(head)) {
@@ -133,9 +138,9 @@ class SshRpc {
       const headers = new Map();
       for (const line of lines.slice(1)) {
         const colon = line.indexOf(':');
-        if (colon < 1) { this.openDetail = 'ssh_handshake_error'; throw new Error('Invalid Codex SSH WebSocket handshake.'); }
+        if (colon < 1) { this.openDetail = 'ssh_handshake_error'; throw failure('Invalid Codex SSH WebSocket handshake.', 'protocol_incompatible'); }
         const key = line.slice(0, colon).toLowerCase();
-        if (headers.has(key)) { this.openDetail = 'ssh_handshake_error'; throw new Error('Duplicate Codex SSH handshake header.'); }
+        if (headers.has(key)) { this.openDetail = 'ssh_handshake_error'; throw failure('Duplicate Codex SSH handshake header.', 'protocol_incompatible'); }
         headers.set(key, line.slice(colon + 1).trim());
       }
       if (!/^HTTP\/1\.1 101(?: |$)/.test(lines[0]) || headers.get('sec-websocket-accept') !== this.accept ||
@@ -143,18 +148,23 @@ class SshRpc {
           !headers.get('connection')?.toLowerCase().split(/\s*,\s*/).includes('upgrade') ||
           headers.has('sec-websocket-extensions') || headers.has('sec-websocket-protocol')) {
         this.openDetail = 'ssh_handshake_error';
-        throw new Error('Invalid Codex SSH WebSocket handshake.');
+        throw failure('Invalid Codex SSH WebSocket handshake.', 'protocol_incompatible');
       }
       this.pending = this.pending.subarray(end + 4); this.upgraded = true; this.resolveReady();
     }
     while (this.pending.length >= 2 && !this.closed) {
       const first = this.pending[0], second = this.pending[1], opcode = first & 15, fin = !!(first & 128);
-      if ((first & 112) || (second & 128)) throw new Error('Invalid Codex SSH WebSocket frame.');
-      const length = readFrameLength(this.pending, 'Codex SSH response exceeds the transport limit.');
+      if ((first & 112) || (second & 128)) throw failure('Invalid Codex SSH WebSocket frame.', 'protocol_incompatible');
+      let length;
+      try {
+        length = readFrameLength(this.pending, 'Codex SSH response exceeds the transport limit.');
+      } catch (error) {
+        throw failure(error.message, 'protocol_incompatible');
+      }
       if (!length) return;
       const { length: size, offset: header } = length;
       // SSH rejects a bad control header immediately, without waiting for its payload.
-      if (opcode >= 8 && (!fin || size > 125)) throw new Error('Invalid Codex SSH WebSocket frame length.');
+      if (opcode >= 8 && (!fin || size > 125)) throw failure('Invalid Codex SSH WebSocket frame length.', 'protocol_incompatible');
       if (this.pending.length < header + size) return;
       const payload = this.pending.subarray(header, header + size);
       this.pending = this.pending.subarray(header + size);
@@ -162,11 +172,11 @@ class SshRpc {
       if (opcode === 9) { this.child.stdin.write(clientFrame(payload, 10)); continue; }
       if (opcode === 10) continue;
       if (opcode === 1) {
-        if (this.fragmenting) throw new Error('Invalid Codex SSH fragmented message.');
+        if (this.fragmenting) throw failure('Invalid Codex SSH fragmented message.', 'protocol_incompatible');
         this.fragments = []; this.fragmentBytes = 0; this.fragmenting = true;
-      } else if (opcode !== 0 || !this.fragmenting) throw new Error('Unsupported Codex SSH WebSocket frame.');
+      } else if (opcode !== 0 || !this.fragmenting) throw failure('Unsupported Codex SSH WebSocket frame.', 'protocol_incompatible');
       this.fragmentBytes += size;
-      if (this.fragmentBytes > MAX_MESSAGE) throw new Error('Codex SSH fragmented response exceeds the transport limit.');
+      if (this.fragmentBytes > MAX_MESSAGE) throw failure('Codex SSH fragmented response exceeds the transport limit.', 'protocol_incompatible');
       if (!fin) this.fragments.push(Buffer.from(payload));
       if (fin) {
         let value;

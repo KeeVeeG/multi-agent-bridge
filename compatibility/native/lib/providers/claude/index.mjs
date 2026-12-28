@@ -53,9 +53,19 @@ export function validateHistoryId(sessionId) {
   return sessionId;
 }
 
-function doctorFact(detail) {
-  const end = detail?.indexOf('. ');
-  return end >= 0 ? detail.slice(0, end + 1) : detail;
+const DOCTOR_REPAIR_VERBS = /\b(?:retry|check|run|restart|reload|reopen|select|update|ask|open|start|upgrade|unset|disable|set)\b/i;
+
+function doctorFact(detail, { keepInconclusive = false } = {}) {
+  if (typeof detail !== 'string') return detail;
+  const end = detail.indexOf('. ');
+  if (end < 0) return detail;
+  if (keepInconclusive) {
+    const rest = detail.slice(end + 2).trim();
+    if (/inconclusive\.$/i.test(rest) && !DOCTOR_REPAIR_VERBS.test(rest)) {
+      return detail;
+    }
+  }
+  return detail.slice(0, end + 1);
 }
 
 // Operations
@@ -150,9 +160,10 @@ export async function doctor(context, config, state = {}) {
   const slow = ['target_unverified', 'target_busy'].find(reason => result.details[reason]);
   const failed = result.issues.find(item => item.reason !== 'state_unavailable')?.reason;
   const reason = callerProbeError || slow ? 'target_unverified' : failed ?? 'target_unavailable';
-  // An inconclusive detail is already a plain fact ("…in time. Its availability is inconclusive."),
-  // so it stays whole; a definite failure keeps only its observation, the repair goes to diagnosis.
-  const observation = (slow ? result.details[slow] : doctorFact(result.details[failed]))?.replace(/\b(?:chosen|selected) Claude\b/g, 'registered Claude');
+  // Keep purely observational inconclusive notes ("…in time. Its availability is inconclusive."),
+  // while stripping imperative repair sentences on both slow/busy warnings and definite failures.
+  const observation = (slow ? doctorFact(result.details[slow], { keepInconclusive: true }) : doctorFact(result.details[failed]))
+    ?.replace(/\b(?:chosen|selected) Claude\b/g, 'registered Claude');
   add('claude_inbox', inboxAvailable ? 'pass' : reason === 'target_unverified' ? 'warning' : 'fail',
     inboxAvailable ? 'A verified Claude inbox accepts local connections. No message was sent; inbound policy was not tested.'
       : observation ?? (reason === 'target_unverified' ? 'Claude inbox availability could not be verified.'

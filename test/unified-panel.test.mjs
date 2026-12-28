@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { getBridgeConversation, listAllBridgeContacts } from '../lib/bridge-history.mjs';
 import { decodePanelCursor, encodePanelCursor, executeBridgeTool, MAX_PANEL_CURSOR_LENGTH, PANEL_CATALOG } from '../lib/bridge-service.mjs';
+import { startCall } from '../lib/call-time.mjs';
 import { diagSpan, readDiagnosticEvents, resetDiagnosticsCache } from '../lib/diagnostics.mjs';
 import { readManualRecords } from '../lib/manual-service.mjs';
 import { failure } from '../lib/outcome.mjs';
@@ -1003,4 +1004,37 @@ test('runCoalescedPanelScan isolates differing env/adapters and isolates Caller 
     false,
     `Caller 2 healthy shared scan spans must never leak under Caller 1 aborted trace: ${JSON.stringify(flushed)}`,
   );
+});
+
+test('R5-P1-1: joined bridge_panel waiter retries cleanly when Waiter 1 deadline expires during Claude verifiedClaudeSessions', async t => {
+  const f = await setupUnifiedPanelFixture(t, { withClaude: true });
+  let probeCalls = 0;
+  let firstStartedResolve;
+  const firstStarted = new Promise(resolve => { firstStartedResolve = resolve; });
+  const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:05 2026';
+  const sharedCtx = {
+    ...f.context,
+    processProbe: (_pid, { signal } = {}) => {
+      probeCalls++;
+      if (probeCalls === 1) {
+        firstStartedResolve();
+        return new Promise((_resolve, reject) => {
+          const onAbort = () => reject(signal.reason ?? new Error('aborted'));
+          if (signal?.aborted) onAbort();
+          else signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+      return Promise.resolve({ start: procStart });
+    },
+  };
+  const shortCall = startCall({ deadlineMs: 250 });
+  t.after(() => shortCall.dispose());
+  const p1 = executeBridgeTool('bridge_panel', {}, { ...sharedCtx, signal: shortCall.signal });
+  await firstStarted;
+  const p2 = executeBridgeTool('bridge_panel', {}, sharedCtx);
+
+  await assert.rejects(p1, err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline');
+  const r2 = await p2;
+  assert.equal(r2.sessions.some(s => s.app === 'claude' && s.session_id === f.claudeSessionId && s.live), true);
+  assert.equal(probeCalls, 2);
 });

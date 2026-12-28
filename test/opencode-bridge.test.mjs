@@ -10,7 +10,7 @@ import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
 import { publishCodexHost } from '../lib/providers/codex/host.mjs';
 import { OPENCODE_META_KEY, STANDALONE_REPLY_HINT } from '../lib/providers/opencode/caller.mjs';
-import { deterministicPromptId } from '../lib/providers/opencode/client.mjs';
+import { deterministicPromptId, listOpenCodeSessions } from '../lib/providers/opencode/client.mjs';
 import { opencodeProvider } from '../lib/providers/opencode/index.mjs';
 import { basicAuthHeader } from '../lib/providers/opencode/service.mjs';
 import { runMcpServer } from '../scripts/mcp.mjs';
@@ -807,4 +807,165 @@ test('R2-C5#6: opencodeProvider.listPanelCatalog preserves consecutive spaces in
   assert.equal(res.sessions.length, 1);
   assert.equal(res.sessions[0].cwd, spacedCwd);
   assert.equal(res.sessions[0].title, 'Panel Spaced Title');
+});
+
+test('R5-P1-2: list_conversations({ app: "opencode" }) aggregates multi-channel registrations, deduplicates, warns on damaged/failing siblings or remaining items, and leaks zero catalogPages cursors', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await setupClaudeFixture(t, fixture.root, fixture.cwd);
+
+  const primarySessions = new Map([
+    ['ses_ch1_a', { id: 'ses_ch1_a', title: 'Primary A', location: { directory: 'C:/work/primary' }, projectID: 'proj-1', time: { updated: 1765274400000 } }],
+    ['ses_shared_dup', { id: 'ses_shared_dup', title: 'Shared From Primary', location: { directory: 'C:/work/shared' }, projectID: 'proj-s', time: { updated: 1765274300000 } }],
+  ]);
+  const devSessions = new Map([
+    ['ses_shared_dup', { id: 'ses_shared_dup', title: 'Shared From Dev Duplicate', location: { directory: 'C:/work/shared' }, projectID: 'proj-s', time: { updated: 1765274200000 } }],
+    ['ses_ch2_b', { id: 'ses_ch2_b', title: 'Dev B', location: { directory: 'C:/work/dev' }, projectID: 'proj-2', time: { updated: 1765274100000 } }],
+    ['ses_ch2_c', { id: 'ses_ch2_c', title: 'Dev C', location: { directory: 'C:/work/dev2' }, projectID: 'proj-2', time: { updated: 1765274000000 } }],
+  ]);
+
+  const primaryServer = await startOpenCodeServer(t, {
+    password: 'PRIMARY_SECRET_PW',
+    sessions: primarySessions,
+    active: { ses_ch1_a: { type: 'running' } },
+  });
+  const devServer = await startOpenCodeServer(t, {
+    password: 'DEV_SECRET_PW',
+    sessions: devSessions,
+    active: { ses_ch2_b: { type: 'running' } },
+  });
+
+  const xdgState = path.join(fixture.root, 'xdg-multi');
+  const ocDir = path.join(xdgState, 'opencode');
+  fs.mkdirSync(ocDir, { recursive: true });
+  fs.writeFileSync(path.join(ocDir, 'service.json'), JSON.stringify({
+    url: primaryServer.url, pid: primaryServer.pid, version: primaryServer.version, password: primaryServer.password,
+  }));
+  fs.writeFileSync(path.join(ocDir, 'service-dev.json'), JSON.stringify({
+    url: devServer.url, pid: devServer.pid, version: devServer.version, password: devServer.password,
+  }));
+  // Stale dead-PID sibling must NOT emit a false warning when live channels succeed.
+  fs.writeFileSync(path.join(ocDir, 'service-stale.json'), JSON.stringify({
+    url: 'http://127.0.0.1:1', pid: 2_147_483_644, version: '2.5.0', password: 'STALE_SECRET_PW',
+  }));
+
+  const claudeContext = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    parentPid: process.pid,
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: claude.pipe.pipePath, XDG_STATE_HOME: xdgState, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+
+  // 1. Multi-channel aggregation + deduplication (keeps primary channel's copy of ses_shared_dup) + zero warnings.
+  const full = await executeBridgeTool('list_conversations', { app: 'opencode', limit: 10 }, claudeContext);
+  assert.equal(full.app, 'opencode');
+  assert.deepEqual(
+    full.conversations.map(c => [c.id, c.title, c.status]),
+    [
+      ['ses_ch1_a', 'Primary A', 'running'],
+      ['ses_shared_dup', 'Shared From Primary', 'idle'],
+      ['ses_ch2_b', 'Dev B', 'running'],
+      ['ses_ch2_c', 'Dev C', 'idle'],
+    ],
+  );
+  assert.deepEqual(full.warnings, []);
+
+  // 2. Limit stopping mid-channel (limit=3) warns cleanly that additional sessions may remain beyond limit.
+  const cappedMid = await executeBridgeTool('list_conversations', { app: 'opencode', limit: 3 }, claudeContext);
+  assert.deepEqual(cappedMid.conversations.map(c => c.id), ['ses_ch1_a', 'ses_shared_dup', 'ses_ch2_b']);
+  assert.equal(cappedMid.warnings.length, 1);
+  assert.match(cappedMid.warnings[0], /additional OpenCode sessions/i);
+
+  // 3. Limit filled exactly by channel 1 (limit=2) while live channel 2 remains unqueried also warns cleanly.
+  const cappedCh1 = await executeBridgeTool('list_conversations', { app: 'opencode', limit: 2 }, claudeContext);
+  assert.deepEqual(cappedCh1.conversations.map(c => c.id), ['ses_ch1_a', 'ses_shared_dup']);
+  assert.equal(cappedCh1.warnings.length, 1);
+  assert.match(cappedCh1.warnings[0], /additional OpenCode sessions/i);
+
+  // 4. Damaged sibling file (service-broken.json) + failing live sibling (service-error.json) warn cleanly without leaking secrets or paths!
+  const failingServer = await new Promise((resolve, reject) => {
+    const s = http.createServer((req, res) => {
+      if (req.url === '/api/info') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version: '2.5.0', pid: process.pid }));
+        return;
+      }
+      res.writeHead(500);
+      res.end('internal failure');
+    });
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => { s.off('error', reject); resolve(s); });
+  });
+  t.after(() => new Promise(resolve => failingServer.close(resolve)));
+
+  fs.writeFileSync(path.join(ocDir, 'service-broken.json'), '{not-valid-json');
+  fs.writeFileSync(path.join(ocDir, 'service-error.json'), JSON.stringify({
+    url: `http://127.0.0.1:${failingServer.address().port}`,
+    pid: process.pid,
+    version: '2.5.0',
+    password: 'FAILING_SECRET_PW',
+  }));
+  const degraded = await executeBridgeTool('list_conversations', { app: 'opencode', limit: 10 }, claudeContext);
+  assert.deepEqual(degraded.conversations.map(c => c.id), ['ses_ch1_a', 'ses_shared_dup', 'ses_ch2_b', 'ses_ch2_c']);
+  assert.ok(degraded.warnings.some(w => /registration files could not be verified/i.test(w)));
+  assert.ok(degraded.warnings.some(w => /service channels could not be queried/i.test(w)));
+  assert.doesNotMatch(JSON.stringify(degraded), /PRIMARY_SECRET_PW|DEV_SECRET_PW|FAILING_SECRET_PW|service-broken|127\.0\.0\.1/);
+
+  // 5. Zero catalogPages cursor leakage: acquire a real bridge_panel cursor, run opencodeProvider.list 300 times (> MAX_CATALOG_PAGES = 256),
+  //    then verify the panel cursor is STILL intact and paginates channel 1 -> channel 2 cleanly!
+  fs.unlinkSync(path.join(ocDir, 'service-broken.json'));
+  fs.unlinkSync(path.join(ocDir, 'service-error.json'));
+  const memDir = path.join(fixture.root, 'mem-oc-state');
+  fs.mkdirSync(memDir, { recursive: true });
+  fs.writeFileSync(path.join(memDir, 'service.json'), JSON.stringify({ url: 'http://127.0.0.1:4201', pid: process.pid, version: '2.5.0' }));
+  fs.writeFileSync(path.join(memDir, 'service-dev.json'), JSON.stringify({ url: 'http://127.0.0.1:4202', pid: process.pid, version: '2.5.0' }));
+  const memOpencode = {
+    stateDir: memDir,
+    fetch: async url => {
+      const { port, pathname, searchParams } = new URL(url);
+      if (pathname === '/api/info') return Response.json({ pid: process.pid, version: '2.5.0' });
+      if (pathname === '/api/session/active') return Response.json({});
+      const cur = searchParams.get('cursor');
+      if (port === '4201') {
+        return Response.json(cur === 'c1_p2'
+          ? { data: [{ id: 'ses_4201_p2', title: 'P2' }], cursor: { next: null } }
+          : { data: [{ id: 'ses_4201_p1', title: 'P1' }], cursor: { next: 'c1_p2' } });
+      }
+      return Response.json({ data: [{ id: 'ses_4202_p1', title: 'Dev1' }], cursor: { next: null } });
+    },
+  };
+
+  const panelPage1 = await opencodeProvider.listPanelCatalog({
+    config: { env: {}, platform: process.platform, opencode: memOpencode },
+    exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+  });
+  assert.ok(panelPage1.next_cursor, 'bridge_panel must retain single-channel pagination cursor');
+  assert.deepEqual(panelPage1.sessions.map(s => s.session_id), ['ses_4201_p1']);
+
+  for (let i = 0; i < 300; i++) {
+    const listed = await opencodeProvider.list({ limit: 20 }, {}, { env: {}, platform: process.platform, opencode: memOpencode });
+    assert.deepEqual(listed.conversations.map(c => c.id), ['ses_4201_p1', 'ses_4202_p1']);
+    assert.equal(listed.warnings.length, 1);
+  }
+
+  // If opencodeProvider.list had leaked catalogPages entries, panelPage1.next_cursor would have been evicted after 256 calls!
+  const panelPage2 = await opencodeProvider.listPanelCatalog({
+    config: { env: {}, platform: process.platform, opencode: memOpencode },
+    exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+    cursor: panelPage1.next_cursor,
+  });
+  assert.deepEqual(panelPage2.sessions.map(s => s.session_id), ['ses_4201_p2']);
+  assert.ok(panelPage2.next_cursor, 'panel must advance to sibling channel after exhausting channel 1');
+
+  const panelPage3 = await opencodeProvider.listPanelCatalog({
+    config: { env: {}, platform: process.platform, opencode: memOpencode },
+    exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+    cursor: panelPage2.next_cursor,
+  });
+  assert.deepEqual(panelPage3.sessions.map(s => s.session_id), ['ses_4202_p1']);
+  assert.equal(panelPage3.next_cursor, null);
+
+  // Direct listOpenCodeSessions with paginate: false never returns or leaks a cursor.
+  const unpaginated = await listOpenCodeSessions({ env: {}, opencode: memOpencode, paginate: false });
+  assert.equal(unpaginated.nextCursor, null);
 });

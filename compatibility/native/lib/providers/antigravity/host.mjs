@@ -25,6 +25,7 @@ import {
   listAntigravityConversationsDirect,
   probeAntigravityLsHealth,
   sendAntigravityMessageDirect,
+  validateCsrfToken,
   validateLoopbackAddress,
 } from './client.mjs';
 
@@ -34,6 +35,8 @@ const validVersion = value => (typeof value === 'string' && VERSION_TOKEN_RE.tes
 const hostRuntimeVersion = validVersion(runtimeVersion.split('+')[0]) ?? runtimeVersion;
 const MAX_BG_BATCHES_PER_CYCLE = 40;
 const HOST_FILE = 'antigravity-host.json';
+const LS_EXITED_FILE = 'ls-exited.json';
+const MAX_LS_EXITED_BYTES = 512;
 const MAX_HOST_BYTES = 16_384;
 const MAX_CONFIG_BYTES = 65_536;
 const STAGED_MCP_CONFIG_URL = new URL('../../../config/mcp-source.json', import.meta.url);
@@ -208,6 +211,74 @@ function registryPaths(stateDir) {
   return { directory, file: path.join(directory, HOST_FILE) };
 }
 
+function lsExitedMarkerPaths(stateDir) {
+  const root = path.resolve(stateDir || defaultStateDir());
+  const dir = path.join(root, 'antigravity-callers');
+  return { root, dir, file: path.join(dir, LS_EXITED_FILE) };
+}
+
+function writeLsExitedMarker(stateDir, now = Date.now()) {
+  const { root, dir, file } = lsExitedMarkerPaths(stateDir);
+  checkDirectory(root);
+  try {
+    fs.mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  checkDirectory(dir);
+  const exitedAt = Number.isSafeInteger(now) && now > 0 ? now : Date.now();
+  replaceTextSync(file, `${JSON.stringify({ schemaVersion: 1, exitedAt, reason: 'ls_unreachable' })}\n`);
+}
+
+export function clearAntigravityHostLsExited(stateDir) {
+  try {
+    const { root, dir, file } = lsExitedMarkerPaths(stateDir);
+    checkDirectory(root);
+    checkDirectory(dir);
+    fs.unlinkSync(file);
+  } catch {
+    // Best-effort cleanup; ENOENT or absent callers dir is normal.
+  }
+}
+
+export function claimAntigravityHostLsExitedOnce({ stateDir } = {}) {
+  const { root, dir, file } = lsExitedMarkerPaths(stateDir);
+  try {
+    checkDirectory(root);
+    checkDirectory(dir);
+  } catch {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = readBoundedJson(file, MAX_LS_EXITED_BYTES, {
+      invalid: () => new Error('Invalid ls-exited marker.'),
+      validate(value) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid');
+        if (value.schemaVersion !== 1 || value.reason !== 'ls_unreachable') throw new Error('Invalid');
+        if (!Number.isSafeInteger(value.exitedAt) || value.exitedAt <= 0) throw new Error('Invalid');
+        return value;
+      },
+    });
+  } catch {
+    return false;
+  }
+  if (!parsed) return false;
+  const claimedPath = path.join(dir, `.used-ls-exited-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+  const until = performance.now() + 250;
+  for (;;) {
+    try {
+      fs.renameSync(file, claimedPath);
+      try { fs.unlinkSync(claimedPath); } catch { /* best effort */ }
+      return true;
+    } catch (error) {
+      if (error.code === 'ENOENT') return false;
+      if (waitForSharingRetry(error, until)) continue;
+      return false;
+    }
+  }
+}
+
 function checkDirectory(directory) {
   const stat = fs.lstatSync(directory);
   if (!stat.isDirectory() || stat.isSymbolicLink() ||
@@ -294,6 +365,10 @@ function readRawHosts({ stateDir, signal } = {}) {
           return delay(10, undefined, { signal }).then(read, e => { throwIfStopped(signal); throw e; });
         }
         if (!signal && (changed ? retryChanged(until) : waitForSharingRetry(error, until))) return read();
+        if (error.code === 'ENOENT') return [];
+        throw failure('Antigravity host registry is temporarily busy; retry.', 'state_busy', {
+          ...(typeof error.code === 'string' ? { code: error.code } : {}),
+        });
       }
       if (error.code === 'ENOENT') return [];
       throw error;
@@ -331,10 +406,8 @@ export async function getAntigravityHosts({ stateDir, signal } = {}) {
 export async function findLiveAntigravityHostForLs({ stateDir, lsAddress, csrfToken, signal, timeoutMs = 10_000 } = {}) {
   throwIfStopped(signal);
   const { address } = validateLoopbackAddress(lsAddress);
-  if (typeof csrfToken !== 'string' || !csrfToken.trim() || /[\r\n\0]/.test(csrfToken)) {
-    throw failure('Antigravity CSRF token is missing or invalid.', 'invalid_argument');
-  }
-  const lsKey = computeLsKey(address, csrfToken);
+  const validToken = validateCsrfToken(csrfToken);
+  const lsKey = computeLsKey(address, validToken);
   const hosts = await getAntigravityHosts({ stateDir, signal });
   for (const host of hosts) {
     if (host.lsKey !== lsKey) continue;
@@ -478,15 +551,14 @@ export async function startAntigravityHostServer({
   execFileImpl,
   unref = true,
   backgroundIndex = false,
+  dedupLsKey = false,
 } = {}) {
   throwIfStopped(signal);
   if (hasUnsafeNodeDebug()) {
     throw failure(`Node debug tracing can expose Antigravity credentials and message text. ${UNSAFE_NODE_DEBUG_ADVICE}`, 'access_denied');
   }
   const parsedAddr = validateLoopbackAddress(lsAddress);
-  if (typeof csrfToken !== 'string' || !csrfToken.trim() || /[\r\n\0]/.test(csrfToken)) {
-    throw failure('Antigravity CSRF token is missing or invalid.', 'invalid_argument');
-  }
+  validateCsrfToken(csrfToken);
 
   const generation = crypto.randomUUID();
   const token = crypto.randomBytes(16).toString('hex');
@@ -961,7 +1033,8 @@ export async function startAntigravityHostServer({
         }
       }
     } catch (error) {
-      const reason = hasReason(error?.reason) ? error.reason : 'internal_error';
+      const taggedError = hasReason(error?.reason);
+      const reason = taggedError ? error.reason : 'internal_error';
       const status = statusForReason(reason);
       annotateDiag({
         ok: false,
@@ -972,7 +1045,9 @@ export async function startAntigravityHostServer({
       return sendJson(res, status, {
         ok: false,
         reason,
-        message: error instanceof Error ? error.message : 'Antigravity host operation failed.',
+        message: taggedError && error instanceof Error && error.message
+          ? error.message
+          : 'Antigravity host operation failed.',
         deliveryUnknown: Boolean(error?.deliveryUnknown),
         ...(error?.archived === true ? { archived: true } : {}),
         ...(error?.isSubagent === true || (url === '/get' && body.forCaller === true && error?.archived)
@@ -1026,12 +1101,22 @@ export async function startAntigravityHostServer({
       }
       const prior = await readRawHosts({ stateDir: directory, signal });
       const live = prior.filter(host => host.generation !== generation && processAlive(host.pid));
+      if (dedupLsKey) {
+        const duplicate = live.find(host => host.lsKey === record.lsKey && host.callerRoles === true && host.pid !== process.pid);
+        if (duplicate) {
+          throw failure('An Antigravity bridge host is already registered for this Language Server.', 'state_busy', {
+            duplicateLsKey: true,
+            existingHost: duplicate,
+          });
+        }
+      }
       const serialized = serializeHosts([record, ...live]);
       replaceTextSync(file, serialized);
+      clearAntigravityHostLsExited(directory);
     }, { signal, stateDir: directory });
 
     let closing;
-    const close = () => {
+    const close = ({ reason: closeReason } = {}) => {
       if (closing) return closing;
       closing = (async () => {
         closed = true;
@@ -1057,13 +1142,17 @@ export async function startAntigravityHostServer({
           if (!fs.existsSync(directory)) return;
           checkDirectory(directory);
           await withStateLockAsync(directory, async () => {
-            if (!fs.existsSync(file)) return;
-            const prior = await readRawHosts({ stateDir: directory });
-            const remaining = prior.filter(host => host.generation !== generation && processAlive(host.pid));
-            if (remaining.length === 0) {
-              try { fs.unlinkSync(file); } catch (e) { if (e.code !== 'ENOENT') throw e; }
-            } else {
-              replaceTextSync(file, serializeHosts(remaining));
+            if (fs.existsSync(file)) {
+              const prior = await readRawHosts({ stateDir: directory });
+              const remaining = prior.filter(host => host.generation !== generation && processAlive(host.pid));
+              if (remaining.length === 0) {
+                try { fs.unlinkSync(file); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+                if (closeReason === 'ls_unreachable') writeLsExitedMarker(directory);
+              } else {
+                replaceTextSync(file, serializeHosts(remaining));
+              }
+            } else if (closeReason === 'ls_unreachable') {
+              writeLsExitedMarker(directory);
             }
           }, { stateDir: directory });
         } catch {
@@ -1077,7 +1166,14 @@ export async function startAntigravityHostServer({
     return { port, pid: process.pid, generation, close, checkLsHealth, warmList, isBusy };
   } catch (error) {
     for (const socket of sockets) socket.destroy();
-    try { server.close(); } catch { /* ignore */ }
+    await new Promise(resolve => {
+      try {
+        if (server.listening) server.close(() => resolve());
+        else resolve();
+      } catch {
+        resolve();
+      }
+    });
     throw error;
   }
 }

@@ -17,6 +17,7 @@ export const TOOL_ARGS_TTL_MS = 30_000;
 const MAX_EVENT_BYTES = 8_192;
 const MAX_PTU_PER_CONVERSATION = 16;
 const MAX_PTU_TOTAL = 64;
+const MAX_DENIED_TOTAL = 64;
 const MAX_SES_TOTAL = 128;
 const STALE_TEMP_MS = 5_000;
 const MAX_CONVERSATION_ID_BYTES = 500; // Leaves room for `'antigravity:'` prefix within ownerId's 512-byte cap.
@@ -327,10 +328,34 @@ function validateEventRecord(value, kind) {
     throw failure('Invalid Antigravity caller event timestamp.', 'state_unavailable');
   }
   if (kind === 'denied') {
-    if (typeof value.toolCallId !== 'string' || !value.toolCallId) {
+    const toolCallId = typeof value.toolCallId === 'string' && value.toolCallId.trim() ? value.toolCallId.trim() : undefined;
+    if (value.toolCallId !== undefined && !toolCallId) {
       throw failure('Invalid denied Antigravity call ID.', 'state_unavailable');
     }
-    return { toolCallId: value.toolCallId, recordedAt: value.recordedAt };
+    let toolName;
+    if (value.toolName !== undefined) {
+      toolName = normalizeBridgeToolName(value.toolName);
+      if (!toolName) {
+        throw failure('Invalid denied Antigravity tool name.', 'state_unavailable');
+      }
+    }
+    let argsHash;
+    if (value.argsHash !== undefined) {
+      if (typeof value.argsHash !== 'string' || !/^[a-f0-9]{64}$/.test(value.argsHash)) {
+        throw failure('Invalid denied Antigravity arguments hash.', 'state_unavailable');
+      }
+      argsHash = value.argsHash;
+    }
+    if (!toolCallId && !(toolName && argsHash)) {
+      throw failure('Invalid denied Antigravity call record.', 'state_unavailable');
+    }
+    return {
+      schemaVersion: 1,
+      ...(toolCallId ? { toolCallId } : {}),
+      ...(toolName ? { toolName } : {}),
+      ...(argsHash ? { argsHash } : {}),
+      recordedAt: value.recordedAt,
+    };
   }
   const validId = validateConversationOwner(value.conversationId);
   const rawEvent = typeof value.event === 'string' && value.event.trim() ? value.event.trim() : (kind === 'ptu' ? 'PreToolUse' : 'PreInvocation');
@@ -490,6 +515,7 @@ function pruneCallersDir(dir, now) {
     return;
   }
   const ptuFiles = [];
+  const deniedFiles = [];
   const sesFiles = [];
   for (const name of names) {
     const filePath = path.join(dir, name);
@@ -500,9 +526,25 @@ function pruneCallersDir(dir, now) {
       } catch { /* ignore concurrent unlink */ }
       continue;
     }
-    const denied = DENIED_FILE_RE.exec(name);
-    if (denied) {
-      if (now - Number(denied[1]) > CALLER_TTL_MS) safeUnlink(filePath);
+    if (DENIED_FILE_RE.test(name)) {
+      try {
+        const parsed = readEventFile(filePath, 'denied');
+        if (!parsed) continue;
+        if (!isFresh(parsed, now, CALLER_TTL_MS)) {
+          safeUnlink(filePath);
+        } else {
+          deniedFiles.push({ filePath, name, recordedAt: parsed.recordedAt });
+        }
+      } catch (error) {
+        if (error?.reason === 'state_unavailable' || error?.reason === 'caller_invalid') {
+          try {
+            const stat = fs.lstatSync(filePath);
+            if (stat.isFile() && !stat.isSymbolicLink() && now - stat.mtimeMs > CALLER_TTL_MS) {
+              safeUnlink(filePath);
+            }
+          } catch { /* ignore concurrent unlink */ }
+        }
+      }
       continue;
     }
     if (PTU_FILE_RE.test(name)) {
@@ -583,6 +625,13 @@ function pruneCallersDir(dir, now) {
     }
   }
 
+  if (deniedFiles.length > MAX_DENIED_TOTAL) {
+    deniedFiles.sort((left, right) => right.recordedAt - left.recordedAt || right.name.localeCompare(left.name));
+    for (const item of deniedFiles.slice(MAX_DENIED_TOTAL)) {
+      safeUnlink(item.filePath);
+    }
+  }
+
   if (sesFiles.length > MAX_SES_TOTAL) {
     sesFiles.sort((left, right) => right.recordedAt - left.recordedAt || right.name.localeCompare(left.name));
     for (const item of sesFiles.slice(MAX_SES_TOTAL)) {
@@ -611,13 +660,24 @@ function claimPtuFile(filePath) {
 
 // Denials must never participate in argument/session fallback, including on old
 // readers. Keep them outside the positive PreToolUse namespace through retries.
-export function recordDeniedAntigravityCall({ stateDir, toolCallId, now = Date.now() }) {
-  const payload = JSON.stringify({ schemaVersion: 1, toolCallId: toolCallId.trim(), recordedAt: now });
-  if (Buffer.byteLength(payload) > MAX_EVENT_BYTES) return;
+export function recordDeniedAntigravityCall({ stateDir, toolCallId, toolName, argsHash, now = Date.now() } = {}) {
+  const normalizedToolCallId = typeof toolCallId === 'string' && toolCallId.trim() ? toolCallId.trim().slice(0, 256) : undefined;
+  const normalizedTool = normalizeBridgeToolName(toolName) || undefined;
+  const normalizedArgsHash = typeof argsHash === 'string' && /^[a-f0-9]{64}$/.test(argsHash) ? argsHash : undefined;
+  if (!normalizedToolCallId && !(normalizedTool && normalizedArgsHash)) return;
+  const recordedAt = Number.isSafeInteger(now) && now > 0 ? now : Date.now();
+  const payload = `${JSON.stringify({
+    schemaVersion: 1,
+    ...(normalizedToolCallId ? { toolCallId: normalizedToolCallId } : {}),
+    ...(normalizedTool ? { toolName: normalizedTool } : {}),
+    ...(normalizedArgsHash ? { argsHash: normalizedArgsHash } : {}),
+    recordedAt,
+  })}\n`;
+  if (Buffer.byteLength(payload, 'utf8') > MAX_EVENT_BYTES) return;
   const { dir } = ensureCallersDir(stateDir);
-  const name = ['denied', String(now).padStart(13, '0'), crypto.randomBytes(6).toString('hex')].join('-');
+  const name = ['denied', String(recordedAt).padStart(13, '0'), crypto.randomBytes(6).toString('hex')].join('-');
   writeEventFileAtomic(dir, name + '.json', payload);
-  pruneCallersDir(dir, now);
+  pruneCallersDir(dir, recordedAt);
 }
 
 export function recordAntigravityCaller({
@@ -785,7 +845,7 @@ function metaToolCallId(metadata, { stateDir, signal, now, receivedAt } = {}) {
     if (typeof value === 'string' && value.trim()) ids.add(value.trim());
   }
   if (ids.size === 0) return undefined;
-  if (callerEntriesAtReceipt(stateDir, signal, now, receivedAt, true).some(entry => ids.has(entry.toolCallId))) {
+  if (callerEntriesAtReceipt(stateDir, signal, now, receivedAt, true).some(entry => entry.toolCallId && ids.has(entry.toolCallId))) {
     throw subagentDenied();
   }
   if (ids.size > 1) {
@@ -866,6 +926,28 @@ function reconcileMetaHookEntry({
   }
 }
 
+function consumeMatchingDeniedCall({ stateDir, toolCallId, toolName, argsHash, now, receivedAt, signal }) {
+  if (typeof toolName !== 'string' || !toolName.trim() || typeof argsHash !== 'string' || !argsHash) return false;
+  const normalizedTool = normalizeBridgeToolName(toolName);
+  if (!normalizedTool) return false;
+  const requestedToolCallId = typeof toolCallId === 'string' && toolCallId.trim() ? toolCallId.trim() : '';
+  const toolArgsNow = Number.isFinite(receivedAt) && receivedAt > 0 ? Math.min(receivedAt, now) : now;
+  const denials = callerEntriesAtReceipt(stateDir, signal, now, receivedAt, true);
+  if (denials.length === 0) return false;
+  const matches = denials
+    .filter(entry =>
+      isFresh(entry, toolArgsNow, TOOL_ARGS_TTL_MS) &&
+      matchesToolName(entry.toolName, normalizedTool) &&
+      entry.argsHash === argsHash &&
+      (!requestedToolCallId || !entry.toolCallId || entry.toolCallId === requestedToolCallId),
+    )
+    .sort((left, right) => left.recordedAt - right.recordedAt || left.filename.localeCompare(right.filename));
+  for (const candidate of matches) {
+    if (claimPtuFile(candidate.filePath)) return true;
+  }
+  return false;
+}
+
 export async function resolveAntigravityCaller({
   metadata = {},
   env = process.env,
@@ -892,12 +974,25 @@ export async function resolveAntigravityCaller({
     source = 'meta';
   }
 
+  const argsHash = toolName && args && typeof args === 'object' && !Array.isArray(args) ? hashAntigravityArgs(args) : undefined;
+  const denialArgsHash = argsHash ?? (toolName && args === undefined ? hashAntigravityArgs({}) : undefined);
+  if (!conversationId && consumeMatchingDeniedCall({
+    stateDir,
+    toolCallId,
+    toolName,
+    argsHash: denialArgsHash,
+    now,
+    receivedAt,
+    signal,
+  })) {
+    throw subagentDenied();
+  }
+
   const effectiveSessionFallback = allowSessionFallback ?? !SESSION_FALLBACK_DISALLOWED_TOOLS.has(toolName);
 
   // Priority 2: Hook correlation store (only when explicitly configured as Antigravity client or LS env present)
   const allowHookStore = Boolean(antigravityClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity' || env.ANTIGRAVITY_LS_ADDRESS);
   if (source === 'meta' && allowHookStore) {
-    const argsHash = toolName && args && typeof args === 'object' ? hashAntigravityArgs(args) : undefined;
     reconcileMetaHookEntry({
       stateDir,
       conversationId,
@@ -909,7 +1004,6 @@ export async function resolveAntigravityCaller({
       signal,
     });
   } else if (!conversationId && allowHookStore) {
-    const argsHash = toolName && args && typeof args === 'object' ? hashAntigravityArgs(args) : undefined;
     const matched = lookupAntigravityCaller({
       stateDir,
       toolCallId,
@@ -996,7 +1090,10 @@ export async function resolveAntigravityCaller({
   const hasDirectAuthoritative = Boolean(antigravity?.get) ||
     Boolean(env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN);
   const hasEndpoint = hasDirectAuthoritative ||
-    (await getAntigravityHosts({ stateDir, signal }).catch(() => [])).length > 0;
+    (await getAntigravityHosts({ stateDir, signal }).catch(() => {
+      throwIfStopped(signal);
+      return [];
+    })).length > 0;
   if (hasEndpoint) {
     try {
       const conv = await getAntigravityConversation({ stateDir, env, conversationId, signal, antigravity, forCaller: true });

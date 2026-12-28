@@ -101,6 +101,8 @@ export async function list(args, context, config) {
   const res = await listOpenCodeSessions({
     env: config.env,
     limit,
+    collectChannels: true,
+    paginate: false,
     signal: context.signal,
     opencode: config.opencode,
     platform,

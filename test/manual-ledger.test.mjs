@@ -549,3 +549,206 @@ test('R4-P2#4: per-conversation manual history rejects corrupted non-object or m
     assert.ok(conv.warnings.some(w => /Manual delivery notice metadata could not be read/.test(w)), `getBridgeConversation must warn on ${label}`);
   }
 });
+
+test('R5-P2#2: visitManualPage retries STATE_CHANGED on state, overflow index/metadata, and detached body files asynchronously, and caches verified post-retry stats', async t => {
+  // 1. Concurrent atomic swaps during visitManualPage (state.json, overflow index + metadata, and detached body) retry asynchronously without Atomics.wait.
+  {
+    const f = await setup(t);
+    const stateRow = f.row('state-swap', 'State swap text');
+    stateRow.notice_status = 'pending';
+    const detachedRow = f.row('detached-swap', 'Detached body text');
+    const { message: _detachedMsg, ...detachedCompact } = detachedRow;
+    const ovRow = f.row('ov-swap', 'Overflow embedded text');
+    ovRow.notice_status = 'pending';
+
+    f.records[keyFor(stateRow)] = stateRow;
+    f.records[keyFor(detachedRow)] = detachedCompact;
+    fs.writeFileSync(f.paths.file, asJson(f.ledger));
+
+    const bodyPath = f.body(keyFor(detachedRow));
+    const bodyEnvelope = { schemaVersion: 1, owner_thread_id: f.paths.threadId, fingerprint: detachedRow.fingerprint, message: detachedRow.message };
+    fs.writeFileSync(bodyPath, asJson(bodyEnvelope));
+
+    const ovPath = f.overflow(keyFor(ovRow));
+    fs.writeFileSync(ovPath, asJson({ schemaVersion: 1, owner_thread_id: f.paths.threadId, record: ovRow }));
+
+    // Prepare v2 atomic replacement files on disk.
+    const nextLedger = structuredClone(f.ledger);
+    nextLedger.records[keyFor(stateRow)].notice_status = 'submitted';
+    const tempState = `${f.paths.file}.v2`;
+    fs.writeFileSync(tempState, asJson(nextLedger));
+
+    const nextOv = { schemaVersion: 1, owner_thread_id: f.paths.threadId, record: { ...ovRow, notice_status: 'submitted' } };
+    const tempOv = `${ovPath}.v2`;
+    fs.writeFileSync(tempOv, asJson(nextOv));
+
+    const tempBody = `${bodyPath}.v2`;
+    fs.writeFileSync(tempBody, JSON.stringify(bodyEnvelope) + '\n');
+
+    const origWait = Atomics.wait;
+    let blocking = 0;
+    t.mock.method(Atomics, 'wait', (...args) => { blocking++; return origWait(...args); });
+
+    const origOpen = fs.openSync;
+    const origRead = fs.readSync;
+    const origClose = fs.closeSync;
+    const origLstat = fs.lstatSync;
+    const origAsyncOpen = fs.promises.open;
+
+    let indexMismatchInjected = false;
+    t.mock.method(fs.promises, 'open', async (target, ...args) => {
+      const handle = await origAsyncOpen(target, ...args);
+      if (target === ovPath && !indexMismatchInjected) {
+        indexMismatchInjected = true;
+        const origHandleStat = handle.stat.bind(handle);
+        handle.stat = async opts => {
+          handle.stat = origHandleStat;
+          return origLstat(tempOv, opts);
+        };
+      }
+      return handle;
+    });
+
+    // Track open fds -> file paths so each target simulates one read-phase atomic swap cleanly on both Windows and POSIX.
+    const fdToFile = new Map();
+    const swaps = new Map([
+      [f.paths.file, { temp: tempState, sawRead: false, injected: false, renamed: false }],
+      [ovPath, { temp: tempOv, sawRead: false, injected: false, renamed: false }],
+      [bodyPath, { temp: tempBody, sawRead: false, injected: false, renamed: false }],
+    ]);
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      const fd = origOpen(target, ...args);
+      if (swaps.has(target)) fdToFile.set(fd, target);
+      return fd;
+    });
+    t.mock.method(fs, 'readSync', (fd, ...args) => {
+      const target = fdToFile.get(fd);
+      if (target) swaps.get(target).sawRead = true;
+      return origRead(fd, ...args);
+    });
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      const entry = swaps.get(target);
+      if (entry && entry.sawRead && !entry.injected) {
+        entry.injected = true;
+        return origLstat(entry.temp, opts);
+      }
+      return origLstat(target, opts);
+    });
+    t.mock.method(fs, 'closeSync', fd => {
+      const target = fdToFile.get(fd);
+      fdToFile.delete(fd);
+      origClose(fd);
+      const entry = target && swaps.get(target);
+      if (entry && entry.injected && !entry.renamed) {
+        entry.renamed = true;
+        fs.renameSync(entry.temp, target);
+      }
+    });
+
+    const records = await readManualPage({ stateDir: f.paths.state, threadId: f.paths.threadId, sessionId: f.sessionId });
+    assert.equal(blocking, 0, 'visitManualPage retries must stay asynchronous without Atomics.wait');
+    assert.equal(indexMismatchInjected, true);
+    for (const [target, entry] of swaps) {
+      assert.equal(entry.renamed, true, `expected concurrent swap retry for ${path.basename(target)}`);
+    }
+    const byId = new Map(records.map(r => [r.message_id, r]));
+    assert.equal(byId.get('state-swap')?.notice_status, 'submitted');
+    assert.equal(byId.get('state-swap')?.message, 'State swap text');
+    assert.equal(byId.get('ov-swap')?.notice_status, 'submitted');
+    assert.equal(byId.get('ov-swap')?.message, 'Overflow embedded text');
+    assert.equal(byId.get('detached-swap')?.message, 'Detached body text', 'detached body must be retried, not dropped');
+
+    // Warm follow-up read reuses the verified cached stats with zero opens.
+    fs.promises.open.mock.restore();
+    fs.openSync.mock.restore();
+    fs.readSync.mock.restore();
+    fs.lstatSync.mock.restore();
+    fs.closeSync.mock.restore();
+    const warmOpens = [];
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      if (typeof target === 'string' && path.dirname(target) === f.paths.directory && target.endsWith('.json')) warmOpens.push(target);
+      return origOpen(target, ...args);
+    });
+    const warm = await readManualPage({ stateDir: f.paths.state, threadId: f.paths.threadId, sessionId: f.sessionId });
+    assert.equal(warm.length, 3);
+    assert.deepEqual(warmOpens, [], 'verified post-retry stats must yield warm cache hits');
+
+    // Exhausting the page retry window on persistent STATE_CHANGED for a detached body degrades gracefully (returns undefined -> incomplete conversation).
+    fs.openSync.mock.restore();
+    let fakeNow = 0;
+    t.mock.method(performance, 'now', () => fakeNow);
+    const staleBody = `${bodyPath}.stale`;
+    fs.writeFileSync(staleBody, asJson({ ...bodyEnvelope, message: 'Stale different size text' }));
+    let bodyStatHits = 0;
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      if (target === bodyPath) {
+        bodyStatHits++;
+        if (bodyStatHits > 1) fakeNow = 1005;
+        return origLstat(staleBody, opts);
+      }
+      return origLstat(target, opts);
+    });
+    const degraded = await f.conversation();
+    assert.equal(degraded.incomplete, true, 'exhausted STATE_CHANGED on detached body must degrade to incomplete instead of throwing');
+    assert.ok(bodyStatHits >= 2);
+  }
+
+  // 2. Synchronous readManualRecords caches verified post-retry stats in SnapshotCache and readersForSnapshot (no stale pre-retry stat mismatch).
+  {
+    const f = await setup(t);
+    const leg = f.row('sync-leg', 'Sync ledger text');
+    const det = f.row('sync-det', 'Sync detached text');
+    const { message: _detMsg, ...detCompact } = det;
+    const ov = f.row('sync-ov', 'Sync overflow embedded text');
+
+    f.records[keyFor(leg)] = leg;
+    f.records[keyFor(det)] = detCompact;
+    fs.writeFileSync(f.paths.file, asJson(f.ledger));
+
+    const bodyPath = f.body(keyFor(det));
+    const bodyEnvelope = { schemaVersion: 1, owner_thread_id: f.paths.threadId, fingerprint: det.fingerprint, message: det.message };
+    fs.writeFileSync(bodyPath, asJson(bodyEnvelope));
+
+    const ovPath = f.overflow(keyFor(ov));
+    fs.writeFileSync(ovPath, asJson({ schemaVersion: 1, owner_thread_id: f.paths.threadId, record: ov }));
+
+    // Stale v1 files whose distinct stats are returned ONLY on the pre-retry fileStat probe,
+    // simulating an atomic rename to the current v2 files before readJson opens them.
+    const staleFiles = new Map([
+      [f.paths.file, `${f.paths.file}.stale`],
+      [bodyPath, `${bodyPath}.stale`],
+      [ovPath, `${ovPath}.stale`],
+    ]);
+    for (const [real, stale] of staleFiles) fs.writeFileSync(stale, fs.readFileSync(real, 'utf8') + '   \n');
+
+    const origLstat = fs.lstatSync;
+    const origOpen = fs.openSync;
+    const seen = new Set();
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      const stale = staleFiles.get(target);
+      if (stale && !seen.has(target)) {
+        seen.add(target);
+        return origLstat(stale, opts);
+      }
+      return origLstat(target, opts);
+    });
+
+    const first = f.read({ sessionId: f.sessionId });
+    assert.equal(seen.size, 3, 'all three files must experience a pre-retry stat mismatch');
+    const byId = new Map(first.map(r => [r.message_id, r]));
+    assert.equal(byId.get('sync-leg')?.message, 'Sync ledger text');
+    assert.equal(byId.get('sync-det')?.message, 'Sync detached text');
+    assert.equal(byId.get('sync-ov')?.message, 'Sync overflow embedded text');
+
+    // Second read MUST hit SnapshotCache for all three files (proving verified post-retry stat was stored, not stale pre-retry stat).
+    fs.lstatSync.mock.restore();
+    const secondOpens = [];
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      if (typeof target === 'string' && path.dirname(target) === f.paths.directory && target.endsWith('.json')) secondOpens.push(target);
+      return origOpen(target, ...args);
+    });
+    const second = f.read({ sessionId: f.sessionId });
+    assert.equal(second.length, 3);
+    assert.deepEqual(secondOpens, [], 'SnapshotCache must store verified post-retry stats');
+  }
+});

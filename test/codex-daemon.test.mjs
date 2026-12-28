@@ -716,3 +716,79 @@ test('R1-11: daemon openDaemon, request(), and queueToTerminalThread preserve BR
     err => err.code === 'BRIDGE_OUTPUT_BUSY' && err.reason === 'server_busy',
   );
 });
+
+test('R5-P2-3: DAEMON_NOT_RUNNING_RE classifies Windows ERROR_PATH_NOT_FOUND (os error 3 / cannot find the path) as daemon_not_running', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  const cases = [
+    ['english + os error 3', 'Error: failed to connect to socket at C:\\Users\\test\\.codex\\app-server-control\\app-server-control.sock\n\nCaused by:\n    The system cannot find the path specified. (os error 3)\n'],
+    ['english without os error code', 'failed to connect: The system cannot find the path specified.\n'],
+    ['localized + os error 3', 'Error: failed to connect to socket\n\nCaused by:\n    Системе не удается найти указанный путь. (os error 3)\n'],
+  ];
+  for (const [label, unreachableStderr] of cases) {
+    const down = await fakeDaemon(t, { unreachable: true, unreachableStderr });
+    await assert.rejects(
+      () => openDaemon({ ...down.daemon }),
+      error => error instanceof DaemonUnavailableError && error.message === NOT_RUNNING_MESSAGE,
+      `${label}: direct openDaemon must report NOT_RUNNING_MESSAGE`,
+    );
+    let caught = null;
+    await runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'list_conversations', app: 'codex' }, async () => {
+      try {
+        await openDaemon({ ...down.daemon, optional: true });
+      } catch (error) {
+        caught = error;
+      }
+    });
+    assert.ok(caught instanceof DaemonUnavailableError && caught.message === NOT_RUNNING_MESSAGE,
+      `${label}: optional openDaemon must report NOT_RUNNING_MESSAGE`);
+  }
+  const warnEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, limit: 50 }).filter(e => e.comp === 'codex');
+  assert.equal(warnEvents.length, 0, `optional daemon_not_running for os error 3 must emit 0 warn/error events; saw ${JSON.stringify(warnEvents)}`);
+});
+
+test('R5-P2-4: listTerminalThreads deduplicates thread IDs across paginated thread/list responses and UUID casing', async () => {
+  const uuidUpper = '01A13000-ABCD-7000-8000-0000000000AA';
+  const uuidLower = uuidUpper.toLowerCase();
+  const pages = new Map([
+    [undefined, {
+      data: [
+        { id: uuidUpper, name: 'First UUID title', status: { type: 'idle' } },
+        { id: 'opaque-1', name: 'Opaque 1 first', status: { type: 'active' } },
+        { id: uuidLower, name: 'Duplicate UUID same page', status: { type: 'idle' } },
+      ],
+      nextCursor: 'page-2',
+    }],
+    ['page-2', {
+      data: [
+        { id: 'opaque-1', name: 'Opaque 1 duplicate', status: { type: 'active' } },
+        { id: uuidLower, name: 'Duplicate UUID page 2', status: { type: 'idle' } },
+        { id: 'opaque-2', name: 'Opaque 2', status: { type: 'idle' } },
+        { id: 'opaque-3', name: 'Opaque 3', status: { type: 'notLoaded' } },
+      ],
+      nextCursor: 'page-3',
+    }],
+    ['page-3', {
+      data: [
+        { id: 'opaque-2', name: 'Opaque 2 duplicate', status: { type: 'idle' } },
+        { id: 'opaque-4', name: 'Opaque 4', status: { type: 'idle' } },
+      ],
+      nextCursor: null,
+    }],
+  ]);
+  const connection = {
+    async request(method, params) {
+      assert.equal(method, 'thread/list');
+      return pages.get(params.cursor);
+    },
+  };
+
+  const all = await listTerminalThreads(connection, { limit: 30 });
+  assert.deepEqual(all.map(chat => chat.thread_id), [uuidLower, 'opaque-1', 'opaque-2', 'opaque-3', 'opaque-4']);
+  assert.equal(all[0].title, 'First UUID title', 'first occurrence metadata must be preserved');
+  assert.equal(all[1].title, 'Opaque 1 first', 'first occurrence metadata must be preserved across pages');
+
+  // Duplicates must not consume limit slots before unique entries on later pages.
+  const limited = await listTerminalThreads(connection, { limit: 3 });
+  assert.deepEqual(limited.map(chat => chat.thread_id), [uuidLower, 'opaque-1', 'opaque-2']);
+});

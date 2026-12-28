@@ -2908,3 +2908,95 @@ test('R4-3: global presence-pruning sweep evicts compatibleCatalogs for closed p
   assert.equal(reboundToolsListCalls, 1, 'global presence-pruning sweep must evict closed pipeA from compatibleCatalogs');
   assert.equal(reboundListCalls, 1, 'global presence-pruning sweep must also evict closed pipeA from acceptedContexts');
 });
+
+test('R5-P2-2: retry_failed on a legacy to_codex failed record without requestedTransport fails closed with a non-contradictory message', windowsOnly, async t => {
+  const fixture = await claudeFixture(t);
+  let sendAttempts = 0;
+  const codex = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+      if (message.params?.tool === 'list_threads') {
+        return answer(socket, message.id, {
+          success: true,
+          contentItems: [{ type: 'inputText', text: '{"threads":[{"id":"legacy-target","kind":"codex"}]}' }],
+        });
+      }
+      sendAttempts++;
+      socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'Invalid app tool request' } }));
+    },
+  });
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'legacy-ctx' });
+  const ctx = claudeCaller(fixture);
+  const args = {
+    app: 'codex',
+    target_id: 'legacy-target',
+    message: 'Legacy retryable failure',
+    message_id: 'r5-legacy-no-transport',
+  };
+  await assert.rejects(
+    executeBridgeTool('send', args, ctx),
+    err => err.outcome?.delivered === false && err.outcome?.record?.status === 'failed',
+  );
+  assert.equal(sendAttempts, 1);
+
+  // Strip requestedTransport from the stored ledger record to simulate a legacy pre-binding failure.
+  const ledger = getSession({ stateDir: fixture.stateDir, threadId: `claude:${fixture.record.sessionId}` });
+  const state = JSON.parse(fs.readFileSync(ledger.stateFile, 'utf8'));
+  const keys = Object.keys(state.messages);
+  assert.equal(keys.length, 1);
+  delete state.messages[keys[0]].requestedTransport;
+  fs.writeFileSync(ledger.stateFile, JSON.stringify(state, null, 2));
+
+  // Retrying with default transport ('auto') or explicit transport ('desktop') fails closed without claiming 'bound to transport "auto"'.
+  for (const transport of [undefined, 'desktop']) {
+    await assert.rejects(
+      executeBridgeTool('send', {
+        ...args,
+        ...(transport ? { transport } : {}),
+        retry_failed: true,
+      }, ctx),
+      err => {
+        assert.equal(err.reason, 'invalid_argument');
+        assert.match(err.message, /No new send was made\. This message_id was recorded without a bound transport\. Retrying requires a fresh message_id without retry_failed\./);
+        assert.doesNotMatch(err.message, /bound to transport "auto"/i);
+        return true;
+      },
+    );
+  }
+  assert.equal(sendAttempts, 1, 'legacy unbound retry refusal must not dispatch another send');
+});
+
+test('R5-P2-5: bridge_doctor sets diagnosis.next_action for Desktop-only outbound callers on RPC -32000 handler stall while keeping check.detail facts-only', windowsOnly, async t => {
+  for (const [label, stallOn] of [['list_threads', 'list_threads'], ['tools/list', 'tools/list']]) {
+    await t.test(`handler stall on ${label}`, async sub => {
+      const fixture = await claudeFixture(sub);
+      const codex = await mockPipe(sub, {
+        framed: true,
+        onMessage(message, socket) {
+          if (message.method === 'tools/list' && stallOn !== 'tools/list') {
+            return answer(socket, message.id, { tools: [messageTool, listTool] });
+          }
+          socket.write(encodeFrame({
+            jsonrpc: '2.0',
+            id: message.id,
+            error: { code: -32000, message: 'Handler stalled' },
+          }));
+        },
+      });
+      publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: `ctx-r5-p2-5-${label}` });
+      const doctor = await executeBridgeTool('bridge_doctor', {}, claudeCaller(fixture));
+      assert.equal(doctor.ready, false);
+      const contextCheck = doctor.checks.find(c => c.name === 'codex_context');
+      assert.equal(contextCheck.status, 'fail');
+      assert.match(contextCheck.detail, /RPC error -32000/);
+      assert.match(contextCheck.detail, /Codex Desktop app-tools handler stalled/);
+      assert.doesNotMatch(contextCheck.detail, /\b(?:retry|restart|relaunch|open|run|install|start|stop|enable|check)\b/i,
+        `codex_context.detail must remain strictly facts-only: ${contextCheck.detail}`);
+      assert.deepEqual(doctor.diagnosis, {
+        reason: 'internal_error',
+        next_action: 'Restart Codex Desktop, then retry the same call.',
+      });
+    });
+  }
+});

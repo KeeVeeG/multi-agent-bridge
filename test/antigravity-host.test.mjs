@@ -14,6 +14,7 @@ import {
   findLiveAntigravityHostForLs,
   getAntigravityConversation,
   getAntigravityHosts,
+  inspectAntigravityHostRegistrySync,
   listAntigravityConversations,
   probeAntigravityHost,
   resolveAntigravityTarget,
@@ -21,7 +22,14 @@ import {
   startAntigravityHostServer,
 } from '../lib/providers/antigravity/host.mjs';
 import { resolveAntigravityCaller } from '../lib/providers/antigravity/caller.mjs';
-import { createAntigravityListState, probeAntigravityLsHealth, sendAntigravityMessageDirect } from '../lib/providers/antigravity/client.mjs';
+import {
+  backfillAntigravityDiskIndex,
+  createAntigravityListState,
+  listAntigravityConversationsDirect,
+  probeAntigravityLsHealth,
+  sendAntigravityMessageDirect,
+  validateCsrfToken,
+} from '../lib/providers/antigravity/client.mjs';
 import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
 import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
 import { currentTraceId, hashRef, readDiagnosticEvents, resetDiagnosticsCache, runWithDiagContext } from '../lib/diagnostics.mjs';
@@ -3690,4 +3698,407 @@ test('R4-4: coalescedList aborts in-flight warmupController before starting a fo
   const secondWarm = await host.warmList();
   assert.equal(secondWarm?.conversations?.length, 1);
   assert.equal(listCount, 3);
+});
+
+test('R5 P1-1: boundConversationsDir scans only the bound surface, and async backfill skips known IDs before lstat while honoring waitForIdle and abort', async t => {
+  const fixture = await nativeFixture(t);
+  const fakeHome = path.join(fixture.root, 'home-p1-1');
+  const appConvDir = path.join(fakeHome, '.gemini', 'antigravity', 'conversations');
+  const ideConvDir = path.join(fakeHome, '.gemini', 'antigravity-ide', 'conversations');
+  const cliConvDir = path.join(fakeHome, '.gemini', 'antigravity-cli', 'conversations');
+  for (const dir of [appConvDir, ideConvDir, cliConvDir]) fs.mkdirSync(dir, { recursive: true });
+
+  const baseSec = Math.floor(Date.now() / 1000) - 500;
+  const writeDb = (dir, id, sec) => {
+    const file = path.join(dir, `${id}.db`);
+    fs.writeFileSync(file, '');
+    fs.utimesSync(file, sec, sec);
+    return file;
+  };
+
+  const ideRoot = '10000000-0000-4000-8000-000000000001';
+  const appExtra = '10000000-0000-4000-8000-000000000002';
+  const cliExtra = '10000000-0000-4000-8000-000000000003';
+  writeDb(appConvDir, appExtra, baseSec + 10);
+  writeDb(cliConvDir, cliExtra, baseSec + 10);
+  writeDb(ideConvDir, ideRoot, baseSec + 500);
+  for (let i = 1; i <= 35; i++) {
+    writeDb(ideConvDir, `20000000-0000-4000-8000-${String(i).padStart(12, '0')}`, baseSec + 100 + i);
+  }
+
+  const csrfToken = 'csrf-p1-1-test';
+  const ls = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        if (body.conversationId === ideRoot) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            conversation: { id: ideRoot, annotations: { title: 'IDE Bound Root' }, state: { runState: 'RUN_STATE_IDLE' } },
+          }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversation: {
+            id: body.conversationId,
+            metadata: { parentConversationId: ideRoot },
+            annotations: { title: 'Sub' },
+            state: { runState: 'RUN_STATE_IDLE' },
+          },
+        }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations: [] }));
+    });
+  });
+  await new Promise(resolve => ls.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => ls.close(resolve)));
+  const lsAddress = `127.0.0.1:${ls.address().port}`;
+
+  // 1. With state.boundConversationsDir set to ideConvDir, listAntigravityConversationsDirect must NEVER scan appConvDir or cliConvDir!
+  const listState = createAntigravityListState();
+  listState.boundConversationsDir = ideConvDir;
+  const touchedDirs = [];
+  const origReaddirSync = fs.readdirSync;
+  const origLstatSync = fs.lstatSync;
+  t.mock.method(fs, 'readdirSync', (target, opts) => {
+    touchedDirs.push(String(target));
+    return origReaddirSync(target, opts);
+  });
+  t.mock.method(fs, 'lstatSync', (target, opts) => {
+    touchedDirs.push(String(target));
+    return origLstatSync(target, opts);
+  });
+
+  const listed = await listAntigravityConversationsDirect({
+    lsAddress,
+    csrfToken,
+    limit: 10,
+    env: { USERPROFILE: fakeHome, HOME: fakeHome },
+    listState,
+  });
+  t.mock.restoreAll();
+  assert.deepEqual(listed.conversations.map(c => c.conversation_id), [ideRoot]);
+  assert.equal(touchedDirs.some(p => p.startsWith(appConvDir)), false, 'boundConversationsDir must not scan antigravity surface');
+  assert.equal(touchedDirs.some(p => p.startsWith(cliConvDir)), false, 'boundConversationsDir must not scan antigravity-cli surface');
+  assert.equal(touchedDirs.some(p => p.startsWith(ideConvDir)), true, 'boundConversationsDir must scan only the bound surface');
+
+  // 2. backfillAntigravityDiskIndex uses async fs.promises (0 lstatSync), skips already-known IDs BEFORE lstat,
+  //    honors waitForIdle before & between scan chunks, and aborts mid-scan cleanly.
+  const bfDir = path.join(fixture.root, 'bf-conv');
+  fs.mkdirSync(bfDir, { recursive: true });
+  const knownSub = '30000000-0000-4000-8000-000000000001';
+  const knownAttempted = '30000000-0000-4000-8000-000000000002';
+  const knownRoot = '30000000-0000-4000-8000-000000000003';
+  const knownArchived = '30000000-0000-4000-8000-000000000004';
+  const knownNotFound = '30000000-0000-4000-8000-000000000005';
+  const skippedFiles = new Set([
+    writeDb(bfDir, knownSub, baseSec + 1),
+    writeDb(bfDir, knownAttempted, baseSec + 2),
+    writeDb(bfDir, knownRoot, baseSec + 3),
+    writeDb(bfDir, knownArchived, baseSec + 4),
+    writeDb(bfDir, knownNotFound, baseSec + 5),
+  ]);
+  const freshIds = [];
+  for (let i = 1; i <= 18; i++) {
+    const id = `40000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+    freshIds.push(id);
+    writeDb(bfDir, id, baseSec + 100 + i);
+  }
+
+  const bfState = createAntigravityListState();
+  bfState.boundConversationsDir = bfDir;
+  bfState.subagentIds.add(knownSub);
+  bfState.recordKnownRoot(knownRoot);
+  const nowPerf = performance.now();
+  bfState.archivedCache.set(knownArchived, { mtimeMs: 1, checkedAt: nowPerf });
+  bfState.notFoundCache.set(knownNotFound, { mtimeMs: 1, checkedAt: nowPerf });
+  const attemptedIds = new Set([knownAttempted]);
+
+  let syncLstatCalls = 0;
+  const asyncStattedPaths = [];
+  const origAsyncLstat = fs.promises.lstat;
+  t.mock.method(fs, 'lstatSync', (target, opts) => {
+    if (String(target).startsWith(bfDir)) syncLstatCalls++;
+    return origLstatSync(target, opts);
+  });
+  t.mock.method(fs.promises, 'lstat', (target, opts) => {
+    asyncStattedPaths.push(String(target));
+    return origAsyncLstat(target, opts);
+  });
+
+  let idleWaits = 0;
+  const outcome = await backfillAntigravityDiskIndex({
+    lsAddress,
+    csrfToken,
+    listState: bfState,
+    attemptedIds,
+    maxProbes: 5,
+    yieldMs: 0,
+    scanChunkSize: 6,
+    waitForIdle: async () => { idleWaits++; },
+  });
+  t.mock.restoreAll();
+
+  assert.equal(syncLstatCalls, 0, 'backfillAntigravityDiskIndex must use async fs.promises.lstat with 0 lstatSync calls');
+  for (const skippedPath of skippedFiles) {
+    assert.equal(asyncStattedPaths.includes(skippedPath), false, `already-known file must be skipped BEFORE lstat: ${skippedPath}`);
+  }
+  assert.equal(outcome.scanned, 5);
+  assert.equal(outcome.remaining, 13);
+  // 18 unskipped files / chunkSize 6 = 3 chunks -> 1 pre-scan waitForIdle + 2 inter-chunk waitForIdle + 5 RPC waitForIdle = 8!
+  assert.equal(idleWaits, 8, 'waitForIdle must run before scanning, between scan chunks, and before each RPC');
+
+  // Aborting signal during mid-scan waitForIdle rejects promptly with AbortError before probing any RPC.
+  const ac = new AbortController();
+  let scanIdleCalls = 0;
+  const bfState2 = createAntigravityListState();
+  bfState2.boundConversationsDir = bfDir;
+  await assert.rejects(
+    backfillAntigravityDiskIndex({
+      lsAddress,
+      csrfToken,
+      listState: bfState2,
+      maxProbes: 5,
+      yieldMs: 0,
+      scanChunkSize: 6,
+      signal: ac.signal,
+      waitForIdle: async sig => {
+        scanIdleCalls++;
+        if (scanIdleCalls === 2) ac.abort(new DOMException('paused by foreground', 'AbortError'));
+        if (sig?.aborted) throw sig.reason;
+      },
+    }),
+    err => err.name === 'AbortError',
+  );
+  assert.equal(scanIdleCalls, 2);
+});
+
+test('R5 P1-3: concurrent antigravity-host.mjs startup deduplicates same lsKey under lock and retries once when stale', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `csrf-p1-3-${crypto.randomUUID()}`;
+  const ls = await mockLsServer(t, {
+    csrfToken,
+    conversations: new Map([
+      ['conv-p1-3', { id: 'conv-p1-3', annotations: { title: 'Concurrent Test' }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ]),
+  });
+  const sidecarScriptPath = fileURLToPath(new URL('../scripts/antigravity-host.mjs', import.meta.url));
+
+  // 1. Spawn 2 real sidecar child processes concurrently for the SAME LS and stateDir.
+  const spawnSidecar = () => {
+    const child = spawn(process.execPath, [sidecarScriptPath, '--exit-on-stdin-close'], {
+      env: {
+        ...process.env,
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        ANTIGRAVITY_LS_ADDRESS: ls.lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.stdout.resume();
+    const exited = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
+    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+    return { child, exited, getStderr: () => stderr };
+  };
+
+  const c1 = spawnSidecar();
+  const c2 = spawnSidecar();
+
+  // Wait until one child exits via dedup_existing (code 0, /already running/i) while the other publishes the sole live record.
+  const winnerRace = await Promise.race([
+    c1.exited.then(res => ({ idx: 1, ...res })),
+    c2.exited.then(res => ({ idx: 2, ...res })),
+    delay(15_000).then(() => ({ idx: 0 })),
+  ]);
+  assert.notEqual(winnerRace.idx, 0, `expected one concurrent sidecar to deduplicate and exit 0; c1=${c1.getStderr()} c2=${c2.getStderr()}`);
+  assert.equal(winnerRace.code, 0);
+  const loser = winnerRace.idx === 1 ? c1 : c2;
+  const survivor = winnerRace.idx === 1 ? c2 : c1;
+  assert.match(loser.getStderr(), /already running/i);
+
+  const liveHosts = await getAntigravityHosts({ stateDir: fixture.stateDir });
+  assert.equal(liveHosts.length, 1, 'concurrent startup must leave strictly 1 live host record for the same LS');
+  assert.equal(liveHosts[0].pid, survivor.child.pid);
+
+  survivor.child.stdin.end();
+  const survivorExit = await survivor.exited;
+  assert.equal(survivorExit.code, 0);
+
+  // 2. Direct startAntigravityHostServer({ dedupLsKey: true }) rejects with duplicateLsKey when another live PID owns lsKey,
+  //    and runAntigravityHostSidecar retries once without dedup if that other live-PID record is unhealthy/stale!
+  const staleDir = path.join(fixture.root, 'p1-3-stale-dedup');
+  fs.mkdirSync(staleDir, { recursive: true, mode: 0o700 });
+  const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30_000)'], { stdio: 'ignore', windowsHide: true });
+  t.after(() => { if (sleeper.exitCode === null && sleeper.signalCode === null) sleeper.kill(); });
+  const staleRecord = {
+    schemaVersion: 1,
+    pid: sleeper.pid,
+    port: 1,
+    generation: crypto.randomUUID(),
+    token: 'b'.repeat(32),
+    publishedAt: Date.now(),
+    lsKey: computeLsKey(ls.lsAddress, csrfToken),
+    callerRoles: true,
+    hosts: [],
+  };
+  const staleHostFile = path.join(staleDir, 'antigravity-host.json');
+  fs.writeFileSync(staleHostFile, JSON.stringify(staleRecord));
+
+  await assert.rejects(
+    startAntigravityHostServer({
+      stateDir: staleDir,
+      lsAddress: ls.lsAddress,
+      csrfToken,
+      env: {},
+      dedupLsKey: true,
+    }),
+    err => err.reason === 'state_busy' && err.duplicateLsKey === true,
+  );
+  // Registry file was untouched by the aborted duplicate publication.
+  assert.equal(JSON.parse(fs.readFileSync(staleHostFile, 'utf8')).generation, staleRecord.generation);
+
+  // Now runAntigravityHostSidecar hits duplicateLsKey, sees staleRecord fail /health, retries once, and publishes a healthy host!
+  const staleStdin = new PassThrough();
+  const staleSidecarDone = runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: staleDir,
+      ANTIGRAVITY_LS_ADDRESS: ls.lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    },
+    argv: ['--exit-on-stdin-close'],
+    stdin: staleStdin,
+    stderr: new PassThrough(),
+    livenessIntervalMs: 0,
+  });
+  const waitHealthy = Date.now() + 5_000;
+  let healthyHost = null;
+  while (Date.now() < waitHealthy) {
+    healthyHost = await findLiveAntigravityHostForLs({ stateDir: staleDir, lsAddress: ls.lsAddress, csrfToken });
+    if (healthyHost) break;
+    await delay(25);
+  }
+  assert.ok(healthyHost, 'sidecar must supersede stale/unhealthy same-lsKey record on single retry');
+  assert.equal(healthyHost.pid, process.pid);
+  staleStdin.end();
+  assert.equal(await staleSidecarDone, 0);
+});
+
+test('R5 P2-1 + P2-2: host hides untagged internal_error messages, validateCsrfToken rejects non-printable/non-ASCII chars, and readRawHosts retry exhaustion throws state_busy', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `csrf-p2-1-${crypto.randomUUID()}`;
+  const ls = await mockLsServer(t, { csrfToken, conversations: new Map() });
+
+  // 1. P2-1a: Untagged error thrown inside host request returns generic message without leaking raw error.message.
+  const secretLeak = 'RAW_INTERNAL_SECRET_STACK_DETAIL_999';
+  const throwingEnv = {};
+  Object.defineProperty(throwingEnv, 'ANTIGRAVITY_LS_ADDRESS', {
+    enumerable: true,
+    get() {
+      throw new Error(secretLeak);
+    },
+  });
+  const leakyHost = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls.lsAddress,
+    csrfToken,
+    env: throwingEnv,
+  });
+  t.after(() => leakyHost.close());
+
+  const published = JSON.parse(fs.readFileSync(path.join(fixture.stateDir, 'antigravity-host.json'), 'utf8'));
+  const rawInternal = await rawPskRequest({
+    port: leakyHost.port,
+    identity: published.generation,
+    tokenHex: published.token,
+    generationHeader: published.generation,
+    url: '/list',
+    body: JSON.stringify({ limit: 5 }),
+  });
+  assert.equal(rawInternal.statusCode, 500);
+  assert.equal(rawInternal.json?.reason, 'internal_error');
+  assert.equal(rawInternal.json?.message, 'Antigravity host operation failed.');
+  assert.equal(rawInternal.text.includes(secretLeak), false, 'untagged internal_error must never echo raw error.message');
+
+  // Tagged errors (e.g. target_unavailable on missing conversation) still forward their tagged message.
+  const rawNotFound = await rawPskRequest({
+    port: leakyHost.port,
+    identity: published.generation,
+    tokenHex: published.token,
+    generationHeader: published.generation,
+    url: '/get',
+    body: JSON.stringify({ conversationId: 'does-not-exist' }),
+  });
+  assert.equal(rawNotFound.statusCode, 404);
+  assert.equal(rawNotFound.json?.reason, 'target_unavailable');
+  assert.match(rawNotFound.json?.message ?? '', /not found/i);
+  await leakyHost.close();
+
+  // 2. P2-1b: validateCsrfToken rejects whitespace, control chars, DEL, and non-ASCII in client.mjs and host.mjs!
+  assert.equal(validateCsrfToken('Abc-123_!~'), 'Abc-123_!~');
+  for (const badToken of ['', '   ', 'tok with space', 'tok\ttab', 'tok\x00nul', 'tok\x07bell', 'tok\x1fctrl', 'tok\x7fdel', 'tok-é', 'tok\u0080hi', 'tok🦊']) {
+    assert.throws(
+      () => validateCsrfToken(badToken),
+      err => err.reason === 'invalid_argument',
+      `validateCsrfToken must reject ${JSON.stringify(badToken)}`,
+    );
+    await assert.rejects(
+      listAntigravityConversationsDirect({ lsAddress: ls.lsAddress, csrfToken: badToken }),
+      err => err.reason === 'invalid_argument',
+    );
+    await assert.rejects(
+      findLiveAntigravityHostForLs({ stateDir: fixture.stateDir, lsAddress: ls.lsAddress, csrfToken: badToken }),
+      err => err.reason === 'invalid_argument',
+    );
+    await assert.rejects(
+      startAntigravityHostServer({ stateDir: fixture.stateDir, lsAddress: ls.lsAddress, csrfToken: badToken, env: {} }),
+      err => err.reason === 'invalid_argument',
+    );
+  }
+
+  // 3. P2-2: readRawHosts retry exhaustion throws state_busy (not untagged HOST_CHANGED / EBUSY internal_error)!
+  const busyDir = path.join(fixture.root, 'p2-2-busy');
+  fs.mkdirSync(busyDir, { recursive: true, mode: 0o700 });
+  const busyHostFile = path.join(busyDir, 'antigravity-host.json');
+  fs.writeFileSync(busyHostFile, JSON.stringify({
+    schemaVersion: 1,
+    pid: process.pid,
+    port: 49996,
+    generation: crypto.randomUUID(),
+    token: 'c'.repeat(32),
+    publishedAt: Date.now(),
+    hosts: [],
+  }));
+
+  // Simulate persistent HOST_CHANGED (fstatSync size mismatch with lstatSync) on both async (with signal) and sync paths!
+  const origFstatSync = fs.fstatSync;
+  t.mock.method(fs, 'fstatSync', (fd, opts) => {
+    const stat = origFstatSync(fd, opts);
+    return {
+      ...stat,
+      isFile: () => true,
+      isSymbolicLink: () => false,
+      size: typeof stat.size === 'bigint' ? stat.size + 1n : stat.size + 1,
+    };
+  });
+
+  const ac = new AbortController();
+  await assert.rejects(
+    getAntigravityHosts({ stateDir: busyDir, signal: ac.signal }),
+    err => err.reason === 'state_busy' && err.code === 'HOST_CHANGED',
+    'async readRawHosts retry exhaustion must throw state_busy',
+  );
+  assert.throws(
+    () => inspectAntigravityHostRegistrySync({ stateDir: busyDir }),
+    err => err.reason === 'state_busy' && err.code === 'HOST_CHANGED',
+    'sync readRawHosts retry exhaustion must throw state_busy',
+  );
+  t.mock.restoreAll();
 });

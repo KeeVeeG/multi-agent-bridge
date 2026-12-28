@@ -341,7 +341,7 @@ test('doctor reports a started but unverified process read just before the inbox
     throw Object.assign(new Error('fixture read not verified'), { transient: true });
   };
   const report = await executeBridgeTool('bridge_doctor', {}, setup.context);
-  assertInboxUnverified(report, 'Could not verify the registered Claude Code conversation in time. Retry the same call.', setup);
+  assertInboxUnverified(report, 'Could not verify the registered Claude Code conversation in time.', setup);
   assert.equal(setup.probe.calls, 1);
 });
 

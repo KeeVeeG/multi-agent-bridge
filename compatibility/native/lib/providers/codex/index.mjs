@@ -1023,6 +1023,8 @@ export async function doctor(context, config, state = {}) {
       diagnosis = { reason: desktopIssue, next_action: 'Check that Codex Desktop exposes the bridge’s supported app tools.' };
     } else if (registry.reason !== 'route_unverified' && desktopIssue === 'route_unavailable') {
       diagnosis = { reason: desktopIssue, next_action: 'Run bridge_doctor from an open Codex Desktop task with the bridge enabled to register its endpoint.' };
+    } else if (handlerStalled(report)) {
+      diagnosis = { reason: desktopIssue, next_action: 'Restart Codex Desktop, then retry the same call.' };
     }
   }
   const reachable = found.acceptedContext || (found.daemonReachable && found.terminalSessions > 0);

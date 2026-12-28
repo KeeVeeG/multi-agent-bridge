@@ -2786,3 +2786,368 @@ test('R4: releaseOwnCwd does not chdir work/unrelated-subdir under pluginRoot wh
     process.chdir(saved);
   }
 });
+
+test('R5 P1-1: Antigravity inPlacePublisher before-sync failure and vacant-dir TOCTOU leave zero leaks and preserve destination', async t => {
+  // 1a. Transient EBUSY inside readStageTree(backupDirectory) during inPlace.publish() retries and succeeds cleanly.
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    seedPriorAntigravityRelease(agDestination, {
+      version: '1.0.0',
+      extraEdits: { 'scripts/mcp.mjs': '// prior 1.0.0\n' },
+    });
+
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination)) {
+        throw Object.assign(new Error('persistent dir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    let readHits = 0;
+    const unhookRead = hookFs(t, 'readFileSync', original => (target, opts) => {
+      const targetStr = String(target);
+      if (targetStr.includes(`.${PLUGIN_NAME}.backup-`) && targetStr.endsWith(path.join('scripts', 'mcp.mjs')) && readHits < 1) {
+        readHits++;
+        throw Object.assign(new Error('transient backup read lock'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+
+    const upgraded = await main(['--antigravity'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+      liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 500 },
+    });
+    unhookRead();
+    unhookRename();
+
+    assert.equal(readHits, 1, 'readStageTree(backupDirectory) must retry on transient sharing lock');
+    assert.equal(upgraded.antigravityInPlaceReplaced, true);
+    assert.equal(antigravityStageKind(agDestination), 'owned');
+  }
+
+  // 1b. Persistent readStageTree(backupDirectory) failure before syncStageInPlace starts verifies destination without mutating it or leaking .stage-*/.backup-*.
+  {
+    const { homeDir } = installerFixture(t);
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    seedPriorAntigravityRelease(agDestination, {
+      version: '1.0.0',
+      extraEdits: { 'scripts/mcp.mjs': '// prior 1.0.0\n' },
+    });
+
+    const mutatedTargets = [];
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination)) {
+        throw Object.assign(new Error('persistent dir EBUSY'), { code: 'EBUSY' });
+      }
+      if (path.resolve(String(to)).startsWith(path.resolve(agDestination) + path.sep)) {
+        mutatedTargets.push(to);
+      }
+      return original(from, to);
+    });
+    let failBackupReadOnce = true;
+    const unhookRead = hookFs(t, 'readFileSync', original => (target, opts) => {
+      const targetStr = String(target);
+      if (failBackupReadOnce && targetStr.includes(`.${PLUGIN_NAME}.backup-`) && targetStr.endsWith(path.join('scripts', 'mcp.mjs'))) {
+        failBackupReadOnce = false;
+        throw Object.assign(new Error('backup read EBUSY before sync'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      error => /EBUSY/.test(error.message) &&
+        !/stage changed/i.test(error.message) &&
+        !/Rollback could not finish/i.test(error.message) &&
+        !/rollback cleanup could not finish/i.test(error.message),
+    );
+    unhookRead();
+    unhookRename();
+
+    assert.equal(failBackupReadOnce, false);
+    assert.deepEqual(mutatedTargets, [], 'restore() before syncStageInPlace started must not mutate destination');
+    assert.equal(readJson(path.join(agDestination, 'plugin.json')).version, '1.0.0');
+    assert.equal(fs.readFileSync(path.join(agDestination, 'scripts', 'mcp.mjs'), 'utf8'), '// prior 1.0.0\n');
+    assert.deepEqual(
+      fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`) || name.startsWith(`.${PLUGIN_NAME}.backup-`)),
+      [],
+      'zero .stage-* or .backup-* entries may leak when publish fails before syncStageInPlace',
+    );
+
+    // Subsequent install must succeed cleanly (not wedged).
+    const recovered = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    assert.equal(antigravityStageKind(recovered.antigravityDestination), 'owned');
+  }
+
+  // 2. Vacant-dir TOCTOU concurrent file leaves zero .stage-* leaks, does not rmdir user's dir, and emits no misleading "Cleanup could not finish".
+  {
+    const { homeDir } = installerFixture(t);
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    const agDestination = path.join(agConfigDir, 'plugins', PLUGIN_NAME);
+    fs.mkdirSync(agDestination, { recursive: true });
+    const concurrentFile = path.join(agDestination, 'concurrent.txt');
+
+    let sawVacantRmdirBusy = false;
+    let injected = false;
+    let rmdirCallsAfterInject = 0;
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => (target, opts) => {
+      if (path.resolve(String(target)) === path.resolve(agDestination)) {
+        if (injected) rmdirCallsAfterInject++;
+        sawVacantRmdirBusy = true;
+        throw Object.assign(new Error('root vacant dir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+    const unhookReaddir = hookFs(t, 'readdirSync', original => (target, opts) => {
+      const result = original(target, opts);
+      if (sawVacantRmdirBusy && !injected && path.resolve(String(target)) === path.resolve(agDestination)) {
+        injected = true;
+        fs.writeFileSync(concurrentFile, 'created right before publish');
+      }
+      return result;
+    });
+    const writtenTargets = [];
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(to)).startsWith(path.resolve(agDestination) + path.sep)) {
+        writtenTargets.push(to);
+      }
+      return original(from, to);
+    });
+
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      error => /The stage changed during the update/.test(error.message) &&
+        /No files were written/.test(error.message) &&
+        !/Cleanup could not finish/i.test(error.message),
+    );
+    unhookRename();
+    unhookReaddir();
+    unhookRmdir();
+
+    assert.equal(injected, true);
+    assert.equal(rmdirCallsAfterInject, 0, 'remove() before syncStageInPlace started must not call rmdirSync on destination');
+    assert.deepEqual(writtenTargets, []);
+    assert.equal(fs.readFileSync(concurrentFile, 'utf8'), 'created right before publish');
+    assert.deepEqual(
+      fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)),
+      [],
+      'zero .stage-* entries may leak on vacant-dir TOCTOU rejection',
+    );
+  }
+});
+
+test('R5 P1-2: Antigravity undoInPlace runs discardRestoredBackup when removeTemporaryStage fails and reports both basenames when both fail', async t => {
+  // 1. removeTemporaryStage fails during late undoInPlace -> discardRestoredBackup still removes .backup-* so future installs are NOT wedged.
+  {
+    const { homeDir } = installerFixture(t);
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    const sidecarPath = first.antigravitySidecarPath;
+    seedPriorAntigravityRelease(agDestination, {
+      version: '1.0.0',
+      extraEdits: { 'scripts/mcp.mjs': '// prior 1.0.0\n' },
+    });
+    fs.writeFileSync(sidecarPath, '{"stale":true}\n');
+
+    let inSidecarRollback = false;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination)) {
+        throw Object.assign(new Error('persistent dir EBUSY'), { code: 'EBUSY' });
+      }
+      if (path.resolve(String(to)) === path.resolve(sidecarPath)) {
+        inSidecarRollback = true;
+        throw Object.assign(new Error('simulated sidecar publish EACCES'), { code: 'EACCES' });
+      }
+      return original(from, to);
+    });
+    let undoStageRmBlocked = 0;
+    const unhookRm = hookFs(t, 'rmSync', original => (target, opts) => {
+      if (inSidecarRollback && path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        undoStageRmBlocked++;
+        throw Object.assign(new Error('persistent undoInPlace .stage-* lock'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      error => /EACCES/.test(error.message) && !/Rollback could not finish/i.test(error.message),
+    );
+    unhookRm();
+    unhookRename();
+
+    assert.ok(undoStageRmBlocked >= 1, 'undoInPlace removeTemporaryStage failure must have been exercised');
+    assert.equal(readJson(path.join(agDestination, 'plugin.json')).version, '1.0.0');
+    assert.deepEqual(
+      fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.backup-`)),
+      [],
+      'discardRestoredBackup must still remove .backup-* when removeTemporaryStage fails during undoInPlace',
+    );
+    assert.equal(
+      fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)).length,
+      1,
+    );
+
+    // Future install must NOT be wedged by the lone leftover empty .stage-*.
+    const retried = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    assert.equal(antigravityStageKind(retried.antigravityDestination), 'owned');
+  }
+
+  // 2. BOTH removeTemporaryStage AND discardRestoredBackup fail during undoInPlace -> actionable error naming both basenames without homeDir leakage.
+  {
+    const { homeDir } = installerFixture(t);
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    const sidecarPath = first.antigravitySidecarPath;
+    seedPriorAntigravityRelease(agDestination, {
+      version: '1.0.0',
+      extraEdits: { 'scripts/mcp.mjs': '// prior 1.0.0\n' },
+    });
+    fs.writeFileSync(sidecarPath, '{"stale":true}\n');
+
+    let inSidecarRollback = false;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination)) {
+        throw Object.assign(new Error('persistent dir EBUSY'), { code: 'EBUSY' });
+      }
+      if (path.resolve(String(to)) === path.resolve(sidecarPath)) {
+        inSidecarRollback = true;
+        throw Object.assign(new Error('simulated sidecar publish EACCES'), { code: 'EACCES' });
+      }
+      return original(from, to);
+    });
+    const unhookRm = hookFs(t, 'rmSync', original => (target, opts) => {
+      if (inSidecarRollback && path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        throw Object.assign(new Error('persistent undoInPlace .stage-* lock'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+    const unhookUnlink = hookFs(t, 'unlinkSync', original => target => {
+      if (inSidecarRollback && String(target).includes(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('persistent undoInPlace .backup-* lock'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      error => /Rollback could not finish/.test(error.message) &&
+        /rollback cleanup could not finish/i.test(error.message) &&
+        error.message.includes(`.${PLUGIN_NAME}.stage-`) &&
+        error.message.includes(`.${PLUGIN_NAME}.backup-`) &&
+        !error.message.includes(homeDir),
+    );
+    unhookUnlink();
+    unhookRm();
+    unhookRename();
+
+    assert.equal(readJson(path.join(agDestination, 'plugin.json')).version, '1.0.0');
+    assert.equal(fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)).length, 1);
+    assert.equal(fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.backup-`)).length, 1);
+  }
+});
+
+test('R5 P2-1: Antigravity pins valid MULTI_AGENT_BRIDGE_LOG (case-normalized) and fails closed preflight on invalid values', async t => {
+  for (const [input, expected] of [['debug', 'debug'], ['  INFO,STDERR  ', 'info,stderr'], ['Off', 'off']]) {
+    const { homeDir } = installerFixture(t);
+    const prepared = await main(['--antigravity'], {
+      homeDir,
+      env: { MULTI_AGENT_BRIDGE_LOG: input },
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+    });
+    const sourceMcp = readJson(path.join(prepared.antigravityDestination, 'config', 'mcp-source.json'));
+    const agMcp = readJson(path.join(prepared.antigravityDestination, 'mcp_config.json'));
+    assert.equal(sourceMcp.mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_LOG, expected);
+    assert.equal(agMcp.mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_LOG, expected);
+  }
+
+  for (const invalid of ['verbose', 'debug,stdout', 'debug, stderr', '   ', 'debug\n', '${MULTI_AGENT_BRIDGE_LOG}']) {
+    const { homeDir } = installerFixture(t);
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: { MULTI_AGENT_BRIDGE_LOG: invalid },
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+      }),
+      /MULTI_AGENT_BRIDGE_LOG/,
+    );
+    assert.equal(fs.existsSync(path.join(homeDir, '.gemini')), false, `invalid ${JSON.stringify(invalid)} must fail preflight before creating ~/.gemini`);
+  }
+});
+
+test('R5 P2-2: Antigravity backup pruning uses removeVerifiedTree and preserves concurrent edit or added file during sharing retry', async t => {
+  for (const mode of ['edit-during-retry', 'added-file-enotempty']) {
+    const { homeDir } = installerFixture(t);
+    await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const second = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const olderBackup = second.antigravityBackupDirectory;
+    assert.ok(olderBackup && fs.existsSync(olderBackup));
+
+    let preservedPath = null;
+    const unhookUnlink = hookFs(t, 'unlinkSync', original => target => {
+      const resolved = path.resolve(String(target));
+      if (!preservedPath && resolved.startsWith(path.resolve(olderBackup) + path.sep)) {
+        if (mode === 'edit-during-retry' && resolved === path.resolve(olderBackup, 'scripts', 'mcp.mjs')) {
+          preservedPath = resolved;
+          fs.writeFileSync(preservedPath, 'edited during ag backup prune retry');
+          throw Object.assign(new Error('transient lock during ag backup prune'), { code: 'EBUSY' });
+        }
+        if (mode === 'added-file-enotempty') {
+          preservedPath = path.join(olderBackup, 'user-added.txt');
+          fs.writeFileSync(preservedPath, 'added during ag backup prune');
+        }
+      }
+      return original(target);
+    });
+
+    const third = await main(['--antigravity'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+      liveUpgrade: { enabled: true },
+    });
+    unhookUnlink();
+
+    assert.equal(third.cleanupPending, true, `${mode}: pruning conflict must set cleanupPending`);
+    assert.ok(preservedPath && fs.existsSync(preservedPath), `${mode}: concurrent user change in pruned Antigravity backup must be preserved`);
+    assert.equal(
+      fs.readFileSync(preservedPath, 'utf8'),
+      mode === 'edit-during-retry' ? 'edited during ag backup prune retry' : 'added during ag backup prune',
+    );
+  }
+});

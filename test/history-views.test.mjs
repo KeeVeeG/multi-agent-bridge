@@ -5,11 +5,14 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import test from 'node:test';
-import { getBridgeConversation } from '../lib/bridge-history.mjs';
+import { getBridgeConversation, listAllBridgeContacts, listBridgeContacts } from '../lib/bridge-history.mjs';
 import { executeBridgeTool, PANEL_CATALOG } from '../lib/bridge-service.mjs';
-import { CALL_DEADLINE_MS, startCall } from '../lib/call-time.mjs';
+import { CALL_DEADLINE_MS, CallDeadlineError, startCall } from '../lib/call-time.mjs';
+import { reasonOf } from '../lib/outcome.mjs';
 import { listClaudeConversations } from '../lib/providers/claude/history.mjs';
-import { nativeFixture } from './native-helpers.mjs';
+import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
+import os from 'node:os';
+import { mockPipe, nativeFixture } from './native-helpers.mjs';
 
 const hash = text => createHash('sha256').update(text).digest('hex');
 const ownerThreadId = 'history-view-owner';
@@ -700,4 +703,121 @@ test('R4-4: scanNative bounds stopAt without a call deadline and on initial brid
     assert.deepEqual(r2.sessions.map(s => s.session_id), ['ag-r4-4-waiter2']);
     assert.equal(listAttempts, 2);
   });
+});
+
+test('R5-P1-1: expired deadline during verifiedClaudeSessions throws CallDeadlineError instead of swallowing into zero live sessions, and bridge-history preserves BRIDGE_DEADLINE', async t => {
+  const fixture = await nativeFixture(t);
+  const catalog = args(fixture);
+
+  // 1. Expired deadline during verifiedClaudeSessions inside listClaudeConversations must throw CallDeadlineError (not swallow into warning + empty live sessions).
+  const registryDir = path.join(fixture.root, 'live-registry');
+  fs.mkdirSync(registryDir, { recursive: true });
+  const pipe = await mockPipe(t);
+  const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
+  const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({
+    pid: process.pid,
+    sessionId,
+    entrypoint: 'cli',
+    procStart,
+    pidDomain,
+    messagingSocketPath: pipe.pipePath,
+    cwd: fixture.cwd,
+    name: 'Live Session',
+  }));
+  const keyHash = hash(canonicalClaudeSocket(pipe.pipePath));
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.${keyHash}.key`), JSON.stringify({
+    peerToken: 'a'.repeat(32),
+    [process.platform === 'win32' ? 'procStartFt' : 'procStart']: procStart,
+    pidDomain,
+  }));
+
+  const deadlineCall = startCall({ deadlineMs: 40 });
+  t.after(() => deadlineCall.dispose());
+  await assert.rejects(
+    listClaudeConversations({
+      ...catalog,
+      registryDir,
+      signal: deadlineCall.signal,
+      probe: (_pid, { signal } = {}) => new Promise((_resolve, reject) => {
+        const onAbort = () => reject(signal.reason ?? new Error('aborted'));
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener('abort', onAbort, { once: true });
+      }),
+    }),
+    err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && reasonOf(err) === 'deadline',
+  );
+
+  // Explicit client abort during verifiedClaudeSessions also propagates AbortError instead of swallowing into a warning.
+  const clientAc = new AbortController();
+  await assert.rejects(
+    listClaudeConversations({
+      ...catalog,
+      registryDir,
+      signal: clientAc.signal,
+      probe: (_pid, { signal } = {}) => new Promise((_resolve, reject) => {
+        setTimeout(() => clientAc.abort(), 20);
+        signal?.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+      }),
+    }),
+    err => err.name === 'AbortError' && err.code === 'ABORT_ERR' && reasonOf(err) === 'cancelled',
+  );
+
+  // 2. bridge-history.mjs preserves CallDeadlineError (code: 'BRIDGE_DEADLINE', reasonOf === 'deadline') on expired deadline at entry and mid-read.
+  const expiredCall = startCall({ deadlineMs: 0, startedAt: performance.now() - 10 });
+  t.after(() => expiredCall.dispose());
+  await assert.rejects(
+    getBridgeConversation({ ...catalog, signal: expiredCall.signal }),
+    err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && reasonOf(err) === 'deadline',
+  );
+  await assert.rejects(
+    listAllBridgeContacts({ stateDir: fixture.stateDir, ownerThreadId, signal: expiredCall.signal }),
+    err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && reasonOf(err) === 'deadline',
+  );
+  await assert.rejects(
+    listBridgeContacts({ stateDir: fixture.stateDir, ownerThreadId, signal: expiredCall.signal }),
+    err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && reasonOf(err) === 'deadline',
+  );
+
+  // Mid-read deadline expiry in getBridgeConversation preserves BRIDGE_DEADLINE and closes the handle.
+  const { file } = writeLargeLedger(fixture);
+  const midCall = startCall({ deadlineMs: 60_000 });
+  t.after(() => midCall.dispose());
+  const open = fsp.open;
+  let reads = 0;
+  let closes = 0;
+  t.mock.method(fsp, 'open', async (...callArgs) => {
+    const handle = await open(...callArgs);
+    if (callArgs[0] === file) {
+      const read = handle.read.bind(handle);
+      const close = handle.close.bind(handle);
+      t.mock.method(handle, 'read', async (...readArgs) => {
+        const result = await read(...readArgs);
+        if (++reads === 2) midCall.cancel(new CallDeadlineError(midCall.signal));
+        return result;
+      });
+      t.mock.method(handle, 'close', async () => { closes++; await close(); });
+    }
+    return handle;
+  });
+  await assert.rejects(
+    getBridgeConversation({ ...catalog, signal: midCall.signal }),
+    err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && reasonOf(err) === 'deadline',
+  );
+  assert.equal(reads, 2);
+  assert.equal(closes, 1);
+});
+
+test('R5-P2-4: invalid Claude catalog cursor throws failure tagged with reason=invalid_argument', async t => {
+  const fixture = await nativeFixture(t);
+  const catalog = args(fixture);
+  const wrongVersion = Buffer.from(JSON.stringify({ v: 2, scope: '0'.repeat(64), project: '0'.repeat(64), file: '' })).toString('base64url');
+  const wrongScope = Buffer.from(JSON.stringify({ v: 1, scope: 'f'.repeat(64), project: '0'.repeat(64), file: '' })).toString('base64url');
+  for (const badCursor of ['', 'not!valid', 'bm90LWpzb24', wrongVersion, wrongScope]) {
+    await assert.rejects(
+      listClaudeConversations({ ...catalog, cursor: badCursor }),
+      err => err instanceof Error && err.reason === 'invalid_argument' && reasonOf(err) === 'invalid_argument' && /Invalid Claude catalog cursor/.test(err.message),
+      `cursor ${JSON.stringify(badCursor)} must fail with invalid_argument`,
+    );
+  }
 });

@@ -6,7 +6,7 @@ import { Worker } from 'node:worker_threads';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { createSession, ledgerAt, lookupMessage, recordMessage, getMessages, readSession, finishMessage, updateSession, withStateLockAsync } from '../lib/store.mjs';
+import { createSession, ledgerAt, lookupMessage, recordMessage, getMessages, readSession, finishMessage, updateSession, withStateLockAsync, interruptedSend } from '../lib/store.mjs';
 import * as calls from '../lib/call-store.mjs';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { nativeFixture } from './native-helpers.mjs';
@@ -564,4 +564,56 @@ test('R4-P2#3: repairSettlement preserves interruptedSend projection when retiri
     assert.equal(retired.interrupted, true);
     assert.equal(retired.retryable, false);
   }
+});
+
+test('R5-P2#3: interruptedSend transitions unfingerprinted future-dated legacy sending records to uncertain instead of sticking as sending', async t => {
+  const { owner, session, draft } = await setup(t);
+  const futureAt = Date.now() + 3_600_000;
+
+  // Direct check: missing, empty, or malformed fingerprint with a live PID and future createdAt must fall through to age < 0 -> true.
+  for (const fingerprint of [undefined, null, '', 'short', 'Z'.repeat(64)]) {
+    const legacy = {
+      id: `legacy-${String(fingerprint)}`,
+      direction: 'to_claude',
+      message: 'legacy',
+      status: 'sending',
+      senderPid: process.pid,
+      createdAt: futureAt,
+      ...(fingerprint !== undefined ? { fingerprint } : {}),
+    };
+    assert.equal(interruptedSend(legacy), true, `unfingerprinted legacy record (${String(fingerprint)}) must be interrupted`);
+  }
+
+  // End-to-end ledger check: an unfingerprinted future-dated legacy 'sending' record in state.json reads and reconciles as 'uncertain'.
+  recordMessage(session, draft);
+  updateSession(session, state => {
+    const rec = Object.values(state.messages).find(r => r.id === draft.id);
+    delete rec.startedTick;
+    delete rec.fingerprint;
+    rec.senderPid = process.pid;
+    rec.createdAt = futureAt;
+    rec.status = 'sending';
+  });
+  assert.equal(lookupMessage(owner, draft).prior.status, 'uncertain');
+  assert.equal(lookupMessage(owner, draft).prior.interrupted, true);
+  assert.equal(getMessages(session, 10)[0].status, 'uncertain');
+  const reconciled = recordMessage(session, draft);
+  assert.equal(reconciled.created, false);
+  assert.equal(reconciled.message.status, 'uncertain');
+
+  // Contrast: a valid 64-hex fingerprinted future-dated legacy record still receives the 60s monotonic grace (R3D03).
+  let mono = 1000;
+  t.mock.method(performance, 'now', () => mono);
+  const fingerprinted = {
+    id: 'legacy-fp',
+    direction: 'to_claude',
+    message: 'legacy',
+    status: 'sending',
+    senderPid: process.pid,
+    createdAt: futureAt,
+    fingerprint: 'a'.repeat(64),
+  };
+  assert.equal(interruptedSend(fingerprinted), false);
+  mono += 60_001;
+  assert.equal(interruptedSend(fingerprinted), true);
 });

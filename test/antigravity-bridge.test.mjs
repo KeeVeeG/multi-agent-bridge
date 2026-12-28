@@ -10,16 +10,18 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
-import { antigravityConversationId, CALLER_TTL_MS, hasAntigravityCallerMetadata, hasAntigravitySubagentMetadata, hashAntigravityArgs, lookupAntigravityCaller, recordAntigravityCaller, recordDeniedAntigravityCall, resolveAntigravityCaller, TOOL_ARGS_TTL_MS } from '../lib/providers/antigravity/caller.mjs';
+import { antigravityConversationId, CALLER_TTL_MS, hasAntigravityCallerMetadata, hasAntigravitySubagentMetadata, hasFreshAntigravityCaller, hashAntigravityArgs, lookupAntigravityCaller, recordAntigravityCaller, recordDeniedAntigravityCall, resolveAntigravityCaller, TOOL_ARGS_TTL_MS } from '../lib/providers/antigravity/caller.mjs';
 import { ANTIGRAVITY_PARTIAL_LIST_WARNING, ANTIGRAVITY_STALE_LIST_WARNING } from '../lib/providers/antigravity/client.mjs';
 import { computeLsKey, listAntigravityConversations, probeAntigravityHost, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { CallDeadlineError } from '../lib/call-time.mjs';
+import { defaultStateDir } from '../lib/state-directory.mjs';
 import { readProcessStart, stopProcessProbe } from '../lib/providers/claude/process.mjs';
 import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
 import { publishCodexHost } from '../lib/providers/codex/host.mjs';
+import { runAntigravityHostSidecar } from '../scripts/antigravity-host.mjs';
 import { runMcpServer } from '../scripts/mcp.mjs';
 import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
 
@@ -2965,29 +2967,35 @@ test('R2-2/R2-4/R2-5: live verify:true subagent refusal, hook subagent skip, roo
     err => err.reason === 'access_denied',
   );
 
-  // 2. R2-2 (hook): hooks/antigravity-caller.mjs skips recording subagent payloads while preserving exact stdout contract!
+  // 2. R2-2 (hook): hooks/antigravity-caller.mjs writes zero files for subagent SessionStart/PreInvocation,
+  //    writes ONLY denied-*.json (zero ptu-*/ses-* positive caller files) for subagent PreToolUse,
+  //    and preserves the exact stdout contract for every event!
   const hookFixture = await nativeFixture(t);
   const hookEnv = { MULTI_AGENT_BRIDGE_STATE_DIR: hookFixture.stateDir };
   const callersDir = path.join(hookFixture.stateDir, 'antigravity-callers');
 
-  const subHookPayloads = [
-    { hookEventName: 'PreToolUse', conversationId: 'sub-hook-1', parentConversationId: mainId, toolName: 'send', toolInput: { app: 'claude', target_id: 'c1', message: 'hi' } },
-    { hookEventName: 'PreToolUse', conversationId: 'sub-hook-2', parent_conversation_id: mainId, toolName: 'send', toolInput: { app: 'claude', target_id: 'c1', message: 'hi' } },
-    { hookEventName: 'PreToolUse', conversationId: 'sub-hook-3', rootConversationId: mainId, toolName: 'send', toolInput: { app: 'claude', target_id: 'c1', message: 'hi' } },
+  const subSessionPayloads = [
     { hookEventName: 'SessionStart', conversationId: 'sub-hook-4', parentConversationId: mainId },
     { hookEventName: 'PreInvocation', conversationId: 'sub-hook-5', root_conversation_id: mainId },
     { hookEventName: 'SessionStart', conversationId: 'sub-hook-6', metadata: { parentConversationId: mainId } },
   ];
-  for (const payload of subHookPayloads) {
-    const argv = payload.hookEventName === 'PreToolUse' ? ['--event=PreToolUse'] : [];
-    const out = await runHookRaw(payload, hookEnv, argv);
-    assert.equal(
-      out,
-      payload.hookEventName === 'PreToolUse' ? '' : '{}\n',
-      `stdout contract must be preserved for subagent ${payload.hookEventName}`,
-    );
+  for (const payload of subSessionPayloads) {
+    assert.equal(await runHookRaw(payload, hookEnv), '{}\n', `stdout contract must be preserved for subagent ${payload.hookEventName}`);
   }
-  assert.equal(fs.existsSync(callersDir), false, 'subagent hook payloads must write zero caller files');
+  assert.equal(fs.existsSync(callersDir), false, 'subagent SessionStart/PreInvocation payloads must write zero files');
+
+  const subPtuPayloads = [
+    { hookEventName: 'PreToolUse', conversationId: 'sub-hook-1', parentConversationId: mainId, toolName: 'send', toolInput: { app: 'claude', target_id: 'c1', message: 'hi' } },
+    { hookEventName: 'PreToolUse', conversationId: 'sub-hook-2', parent_conversation_id: mainId, toolName: 'send', toolInput: { app: 'claude', target_id: 'c1', message: 'hi' } },
+    { hookEventName: 'PreToolUse', conversationId: 'sub-hook-3', rootConversationId: mainId, toolName: 'send', toolInput: { app: 'claude', target_id: 'c1', message: 'hi' } },
+  ];
+  for (const payload of subPtuPayloads) {
+    assert.equal(await runHookRaw(payload, hookEnv, ['--event=PreToolUse']), '', 'stdout contract must be preserved for subagent PreToolUse');
+  }
+  const subPtuFiles = fs.readdirSync(callersDir);
+  assert.equal(subPtuFiles.filter(name => name.startsWith('denied-')).length, 3, 'subagent PreToolUse payloads must record denied-*.json');
+  assert.equal(subPtuFiles.some(name => name.startsWith('ptu-') || name.startsWith('ses-')), false, 'subagent PreToolUse must write zero positive caller files');
+  assert.equal(lookupAntigravityCaller({ stateDir: hookFixture.stateDir, allowSessionFallback: true }), null);
 
   // Main conversation with matching rootConversationId still records normally!
   assert.equal(
@@ -3789,4 +3797,446 @@ test('R4-3: metaToolCallId skips empty/whitespace proto3 aliases, checks all dis
       `conflicting non-denied toolCallIds must throw caller_unverified without unidentified: ${JSON.stringify(conflictMeta)}`,
     );
   }
+});
+
+test('R5 P0-1: subagent PreToolUse denies all 4 bypass vectors when MCP _meta omits toolCallId, handles empty conversationId+rootConversationId, and caps denied-*.json', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+  const hookEnv = { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir };
+  const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+  const baseAgCtx = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    platform: 'win32',
+    antigravityClient: true,
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+  const isSubagentDenied = err => err.reason === 'access_denied' && err.subagent === true && err.unidentified === undefined;
+
+  // Vector 1: list_conversations without _meta.toolCallId (hook received call_mcp_tool with toolCall.id, MCP call has empty _meta).
+  const listArgs = { app: 'claude' };
+  assert.equal(
+    await runHookRaw({
+      hookEventName: 'PreToolUse',
+      conversationId: 'sub-v1',
+      parentConversationId: 'main-parent',
+      toolCall: {
+        id: 'call_sub_list_1',
+        name: 'call_mcp_tool',
+        args: { ServerName: 'multi-agent-bridge_multi-agent-bridge', ToolName: 'list_conversations', Arguments: listArgs },
+      },
+    }, hookEnv, ['--event=PreToolUse']),
+    '',
+  );
+  await assert.rejects(
+    executeBridgeTool('list_conversations', listArgs, { ...baseAgCtx, metadata: {} }),
+    isSubagentDenied,
+    'Vector 1: subagent list_conversations without _meta.toolCallId must be refused with access_denied',
+  );
+  // Atomic single-use claim: denial file was consumed so a subsequent main-session call succeeds.
+  assert.equal(fs.readdirSync(callersDir).filter(name => name.startsWith('denied-')).length, 0);
+  const afterList = await executeBridgeTool('list_conversations', listArgs, { ...baseAgCtx, metadata: {} });
+  assert.equal(afterList.app, 'claude');
+
+  // Vector 2: bridge_doctor with fresh parent ses-*.json (must NOT fall back to parent session!).
+  await invokeCallerHook({ hookEventName: 'SessionStart', conversationId: 'main-parent', cwd: fixture.cwd }, hookEnv);
+  assert.equal(
+    await runHookRaw({
+      hookEventName: 'PreToolUse',
+      conversationId: 'sub-v2',
+      parentConversationId: 'main-parent',
+      toolCall: {
+        id: 'call_sub_doc_1',
+        name: 'call_mcp_tool',
+        args: { ServerName: 'multi-agent-bridge', ToolName: 'bridge_doctor' },
+      },
+    }, hookEnv, ['--event=PreToolUse']),
+    '',
+  );
+  const subDoc = await executeBridgeTool('bridge_doctor', {}, {
+    ...baseAgCtx,
+    metadata: {},
+    antigravity: { probe: async () => ({ configured: true, reachable: true, mode: 'direct', binaryAvailable: true, detail: 'ok' }) },
+  });
+  assert.equal(subDoc.ready, false, 'Vector 2: subagent bridge_doctor must fail closed even with fresh parent ses-*.json');
+  assert.equal(subDoc.checks.find(c => c.name === 'caller')?.status, 'fail');
+  assert.ok(subDoc.issues.some(issue => issue.check === 'caller' && issue.reason === 'access_denied'));
+  // After atomic consumption, parent's own bridge_doctor succeeds via ses-*.json!
+  const parentDoc = await executeBridgeTool('bridge_doctor', {}, {
+    ...baseAgCtx,
+    metadata: {},
+    antigravity: { probe: async () => ({ configured: true, reachable: true, mode: 'direct', binaryAvailable: true, detail: 'ok' }) },
+  });
+  assert.equal(parentDoc.checks.find(c => c.name === 'caller')?.status, 'pass');
+
+  // Vector 3: send and list_deliveries with ANTIGRAVITY_CONVERSATION_ID in MCP env (and allowHookStore=false!).
+  const envOnlyCtx = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    platform: 'win32',
+    env: { ANTIGRAVITY_CONVERSATION_ID: 'main-parent', MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+  const sendArgs = { app: 'claude', target_id: claude.sessionId, message: 'subagent env bypass attempt', message_id: 'r5-p0-env-send' };
+  const msgsBefore = claude.pipe.messages.length;
+  assert.equal(
+    await runHookRaw({
+      hookEventName: 'PreToolUse',
+      conversationId: 'sub-v3',
+      rootConversationId: 'main-parent',
+      toolCall: {
+        id: 'call_sub_send_1',
+        name: 'call_mcp_tool',
+        args: { ServerName: 'multi-agent-bridge', ToolName: 'send', Arguments: sendArgs },
+      },
+    }, hookEnv, ['--event=PreToolUse']),
+    '',
+  );
+  await assert.rejects(
+    executeBridgeTool('send', sendArgs, { ...envOnlyCtx, metadata: {} }),
+    isSubagentDenied,
+    'Vector 3a: subagent send without _meta.toolCallId must be refused before env.ANTIGRAVITY_CONVERSATION_ID',
+  );
+  assert.equal(claude.pipe.messages.length, msgsBefore, 'refused subagent send must deliver 0 messages');
+
+  assert.equal(
+    await runHookRaw({
+      hookEventName: 'PreToolUse',
+      conversationId: 'sub-v3',
+      parent_conversation_id: 'main-parent',
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: { ServerName: 'multi-agent-bridge', ToolName: 'list_deliveries', Arguments: {} },
+      },
+    }, hookEnv, ['--event=PreToolUse']),
+    '',
+  );
+  await assert.rejects(
+    executeBridgeTool('list_deliveries', {}, { ...envOnlyCtx, metadata: {} }),
+    isSubagentDenied,
+    'Vector 3b: subagent list_deliveries without _meta.toolCallId must be refused before env.ANTIGRAVITY_CONVERSATION_ID',
+  );
+
+  // Vector 4: unconsumed parent ptu-*.json hijacking (parent ptu-* exists for same toolName+argsHash; subagent must be denied AND parent ptu-* preserved!).
+  const sharedSendArgs = { app: 'claude', target_id: claude.sessionId, message: 'shared args body', message_id: 'r5-p0-hijack-1' };
+  await invokeCallerHook({
+    hookEventName: 'PreToolUse',
+    conversationId: 'main-parent',
+    toolCall: {
+      id: 'call_parent_ptu_1',
+      name: 'call_mcp_tool',
+      args: { ServerName: 'multi-agent-bridge', ToolName: 'send', Arguments: sharedSendArgs },
+    },
+  }, hookEnv, ['--event=PreToolUse']);
+  assert.equal(
+    await runHookRaw({
+      hookEventName: 'PreToolUse',
+      conversationId: 'sub-v4',
+      parentConversationId: 'main-parent',
+      toolCall: {
+        id: 'call_sub_hijack_1',
+        name: 'call_mcp_tool',
+        args: { ServerName: 'multi-agent-bridge', ToolName: 'send', Arguments: sharedSendArgs },
+      },
+    }, hookEnv, ['--event=PreToolUse']),
+    '',
+  );
+  await assert.rejects(
+    executeBridgeTool('send', sharedSendArgs, { ...baseAgCtx, metadata: {} }),
+    isSubagentDenied,
+    'Vector 4: subagent must be denied instead of hijacking unconsumed parent ptu-*.json',
+  );
+  assert.equal(claude.pipe.messages.length, msgsBefore);
+  // Parent's unconsumed ptu-*.json is still intact and succeeds on the parent's call!
+  const parentSent = await executeBridgeTool('send', sharedSendArgs, { ...baseAgCtx, metadata: {} });
+  assert.equal(parentSent.delivery.status, 'submitted');
+  assert.deepEqual(parentSent.delivery.from, { app: 'antigravity', id: 'main-parent' });
+
+  // Vector 5: empty / omitted conversationId + rootConversationId (top-level AND nested metadata) records denied-*.json and refuses!
+  for (const emptyIdPayload of [
+    {
+      hookEventName: 'PreToolUse',
+      conversationId: '',
+      rootConversationId: 'main-parent',
+      toolCall: { name: 'call_mcp_tool', args: { ServerName: 'multi-agent-bridge', ToolName: 'list_conversations', Arguments: listArgs } },
+    },
+    {
+      hookEventName: 'PreToolUse',
+      metadata: { root_conversation_id: 'main-parent' },
+      toolCall: { name: 'call_mcp_tool', args: { ServerName: 'multi-agent-bridge', ToolName: 'list_conversations', Arguments: listArgs } },
+    },
+  ]) {
+    assert.equal(await runHookRaw(emptyIdPayload, hookEnv, ['--event=PreToolUse']), '');
+    await assert.rejects(
+      executeBridgeTool('list_conversations', listArgs, { ...baseAgCtx, metadata: {} }),
+      isSubagentDenied,
+      `empty conversationId + rootConversationId must record denial and refuse: ${JSON.stringify(emptyIdPayload)}`,
+    );
+  }
+
+  // Bounded disk cap: pruneCallersDir caps denied-*.json files at <= 64 and rejects malformed records fail-closed.
+  const capFixture = await nativeFixture(t);
+  const capDir = path.join(capFixture.stateDir, 'antigravity-callers');
+  const capNow = Date.now();
+  const sampleHash = hashAntigravityArgs({ app: 'claude' });
+  for (let i = 0; i < 75; i++) {
+    recordDeniedAntigravityCall({
+      stateDir: capFixture.stateDir,
+      toolName: 'list_conversations',
+      argsHash: sampleHash,
+      now: capNow + i,
+    });
+  }
+  const deniedCount = fs.readdirSync(capDir).filter(name => name.startsWith('denied-') && name.endsWith('.json')).length;
+  assert.ok(deniedCount > 0 && deniedCount <= 64, `expected 1..64 denied-*.json files, got ${deniedCount}`);
+
+  // Fresh malformed denied-*.json fails closed with state_unavailable.
+  const badDeniedFile = path.join(capDir, `denied-${String(capNow + 100).padStart(13, '0')}-abcdef012345.json`);
+  fs.writeFileSync(badDeniedFile, JSON.stringify({ schemaVersion: 1, recordedAt: capNow + 100 }));
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: capFixture.stateDir,
+      metadata: {},
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      toolName: 'list_conversations',
+      args: { app: 'claude' },
+      now: capNow + 101,
+    }),
+    err => err.reason === 'state_unavailable',
+  );
+});
+
+test('R5 P1-2: defaultStateDir honors Windows case-insensitive last-key env lookups for current and legacy state dir variables', async t => {
+  const fixture = await nativeFixture(t);
+  const fakeHome = path.join(fixture.root, 'home');
+  const dirA = path.join(fixture.root, 'state-a');
+  const dirB = path.join(fixture.root, 'state-b');
+  const conflictDir = path.join(fixture.root, 'legacy-conflict');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+  fs.mkdirSync(conflictDir, { recursive: true });
+
+  // 1. Lowercase / mixed-case MULTI_AGENT_BRIDGE_STATE_DIR on a cloned env object is honored on win32.
+  assert.equal(
+    defaultStateDir({ homeDir: fakeHome, env: { multi_agent_bridge_state_dir: dirA }, platform: 'win32' }),
+    fs.realpathSync.native(dirA),
+  );
+
+  // 2. Last-key wins when multiple case variants exist on a cloned env object.
+  assert.equal(
+    defaultStateDir({
+      homeDir: fakeHome,
+      env: { MULTI_AGENT_BRIDGE_STATE_DIR: dirA, Multi_Agent_Bridge_State_Dir: dirB },
+      platform: 'win32',
+    }),
+    fs.realpathSync.native(dirB),
+  );
+
+  // 3. Clearing via empty last-key falls back to the default destination.
+  assert.equal(
+    defaultStateDir({
+      homeDir: fakeHome,
+      env: { MULTI_AGENT_BRIDGE_STATE_DIR: dirA, multi_agent_bridge_state_dir: '' },
+      platform: 'win32',
+    }),
+    path.resolve(path.join(fakeHome, '.local', 'share', 'multi-agent-bridge')),
+  );
+
+  // 4. Legacy conflict fence triggers on lowercase / mixed-case old variables in cloned win32 env objects.
+  for (const legacyEnv of [
+    { multi_agent_bridge_state_dir: dirA, claude_codex_bridge_state_dir: conflictDir },
+    { multi_agent_bridge_state_dir: dirA, CoDeX_ClAuDe_BrIdGe_StAtE_dIr: conflictDir },
+    { claude_codex_bridge_state_dir: conflictDir },
+  ]) {
+    assert.throws(
+      () => defaultStateDir({ homeDir: fakeHome, env: legacyEnv, platform: 'win32' }),
+      err => err.reason === 'state_unavailable',
+      `expected state_unavailable legacy conflict fence for ${JSON.stringify(legacyEnv)}`,
+    );
+  }
+
+  // 5. Last-key wins for legacy variable too (earlier conflicting value overridden by matching later case-variant key).
+  assert.equal(
+    defaultStateDir({
+      homeDir: fakeHome,
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: dirA,
+        CLAUDE_CODEX_BRIDGE_STATE_DIR: conflictDir,
+        claude_codex_bridge_state_dir: dirA,
+      },
+      platform: 'win32',
+    }),
+    fs.realpathSync.native(dirA),
+  );
+});
+
+test('R5 P2-3: getAntigravityHosts catch handlers in caller.mjs and index.mjs propagate signal cancellation and deadline', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+  fs.writeFileSync(hostFile, JSON.stringify({
+    schemaVersion: 1,
+    pid: process.pid,
+    port: 49995,
+    generation: crypto.randomUUID(),
+    token: 'a'.repeat(32),
+    publishedAt: Date.now(),
+    hosts: [],
+  }));
+
+  // 1. antigravityProvider.isRelevant propagates AbortError and CallDeadlineError instead of swallowing into true.
+  for (const [label, reason, checkErr] of [
+    ['AbortError', new DOMException('cancelled', 'AbortError'), err => err.name === 'AbortError'],
+    ['CallDeadlineError', new CallDeadlineError(), err => err.code === 'BRIDGE_DEADLINE'],
+  ]) {
+    const ac = new AbortController();
+    ac.abort(reason);
+    await assert.rejects(
+      antigravityProvider.isRelevant({ stateDir: fixture.stateDir, env: {} }, { signal: ac.signal }),
+      checkErr,
+      `isRelevant must rethrow ${label} from getAntigravityHosts`,
+    );
+  }
+
+  // 2. resolveAntigravityCaller propagates AbortError / CallDeadlineError triggered during getAntigravityHosts!
+  for (const [label, abortReason, checkErr] of [
+    ['AbortError', new DOMException('cancelled mid-host-read', 'AbortError'), err => err.name === 'AbortError'],
+    ['CallDeadlineError', new CallDeadlineError(), err => err.code === 'BRIDGE_DEADLINE'],
+  ]) {
+    const ac = new AbortController();
+    const origLstatSync = fs.lstatSync;
+    let tripped = false;
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      if (!tripped && path.basename(String(target)) === 'antigravity-host.json') {
+        tripped = true;
+        ac.abort(abortReason);
+        throw Object.assign(new Error('changed'), { code: 'HOST_CHANGED' });
+      }
+      return origLstatSync(target, opts);
+    });
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: { 'antigravity.google/conversation_id': 'ag-cancel-caller' },
+        env: {},
+        signal: ac.signal,
+        verify: false,
+      }),
+      checkErr,
+      `resolveAntigravityCaller must rethrow ${label} from getAntigravityHosts`,
+    );
+    t.mock.restoreAll();
+  }
+});
+
+test('R5 P2-4: DEAD_HOST_NOTICE fires once after clean ls_unreachable shutdown without leaving PSK on disk, and clears on new host start', async t => {
+  const fixture = await nativeFixture(t);
+  const hookEnv = { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir };
+  const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+  const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+  const lsExitedFile = path.join(callersDir, 'ls-exited.json');
+
+  // 1. Run real sidecar against an LS that switches to HTTP 401 -> triggers clean ls_unreachable shutdown.
+  const csrfToken = `csrf-p2-4-${crypto.randomUUID()}`;
+  let deny = false;
+  const ls = http.createServer((_req, res) => {
+    if (deny) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'unauthenticated' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ conversations: [] }));
+  });
+  await new Promise(resolve => ls.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => ls.close(resolve)));
+  const lsAddress = `127.0.0.1:${ls.address().port}`;
+
+  const sidecarDone = runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    },
+    argv: [],
+    stdin: new PassThrough(),
+    stderr: new PassThrough(),
+    livenessIntervalMs: 30,
+    livenessTimeoutMs: 500,
+    livenessFailureLimit: 2,
+  });
+
+  const waitUp = Date.now() + 5_000;
+  while (!fs.existsSync(hostFile) && Date.now() < waitUp) await delay(20);
+  assert.equal(fs.existsSync(hostFile), true);
+
+  deny = true;
+  assert.equal(await sidecarDone, 0);
+
+  // antigravity-host.json MUST be deleted (zero PSK on disk!), while minimal non-secret ls-exited.json exists.
+  assert.equal(fs.existsSync(hostFile), false, 'ls_unreachable shutdown must still delete antigravity-host.json (no PSK on disk)');
+  assert.equal(fs.existsSync(lsExitedFile), true, 'ls_unreachable shutdown must write ls-exited.json marker');
+  const rawMarker = fs.readFileSync(lsExitedFile, 'utf8');
+  const parsedMarker = JSON.parse(rawMarker);
+  assert.deepEqual(Object.keys(parsedMarker).sort(), ['exitedAt', 'reason', 'schemaVersion']);
+  assert.equal(parsedMarker.schemaVersion, 1);
+  assert.equal(parsedMarker.reason, 'ls_unreachable');
+  assert.equal(Number.isSafeInteger(parsedMarker.exitedAt) && parsedMarker.exitedAt > 0, true);
+  assert.equal(rawMarker.includes(csrfToken), false);
+  assert.equal(rawMarker.includes(lsAddress), false);
+  assert.equal(hasFreshAntigravityCaller({ stateDir: fixture.stateDir }), false, 'ls-exited.json must not count as a fresh caller');
+
+  // PreToolUse MUST emit "" and MUST NOT consume ls-exited.json!
+  assert.equal(
+    await runHookRaw({
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-p2-4',
+      toolCall: { id: 'tc-p2-4', name: 'call_mcp_tool', args: { ServerName: 'multi-agent-bridge', ToolName: 'bridge_doctor', Arguments: {} } },
+    }, hookEnv, ['--event=PreToolUse']),
+    '',
+  );
+  assert.equal(fs.existsSync(lsExitedFile), true, 'PreToolUse must never consume ls-exited.json');
+
+  // First SessionStart consumes ls-exited.json and emits DEAD_HOST_NOTICE once!
+  const firstNotice = JSON.parse(await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-p2-4' }, hookEnv));
+  assert.match(firstNotice.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /Antigravity bridge host exited/i);
+  assert.equal(fs.existsSync(lsExitedFile), false, 'ls-exited.json must be atomically removed once notified');
+
+  // Second invocation emits "{}\n".
+  assert.equal(await runHookRaw({ hookEventName: 'PreInvocation', conversationId: 'ag-p2-4' }, hookEnv), '{}\n');
+
+  // 2. Starting a new host cleans up any unconsumed ls-exited.json, and a clean SIGTERM/close does NOT recreate it!
+  deny = false;
+  const sidecarDone2 = runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    },
+    argv: [],
+    stdin: new PassThrough(),
+    stderr: new PassThrough(),
+    livenessIntervalMs: 30,
+    livenessTimeoutMs: 500,
+    livenessFailureLimit: 2,
+  });
+  const waitUp2 = Date.now() + 5_000;
+  while (!fs.existsSync(hostFile) && Date.now() < waitUp2) await delay(20);
+  deny = true;
+  assert.equal(await sidecarDone2, 0);
+  assert.equal(fs.existsSync(lsExitedFile), true);
+
+  deny = false;
+  const newHost = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress,
+    csrfToken,
+    env: {},
+  });
+  assert.equal(fs.existsSync(lsExitedFile), false, 'registering a new host must clear stale ls-exited.json');
+  await newHost.close();
+  assert.equal(fs.existsSync(lsExitedFile), false, 'normal non-ls_unreachable close must not write ls-exited.json');
+  assert.equal(await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-p2-4' }, hookEnv), '{}\n');
 });

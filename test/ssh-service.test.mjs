@@ -1,8 +1,10 @@
 import { storedDelivery } from './public-helpers.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { publishCodexHost } from '../lib/providers/codex/host.mjs';
 import { prepareInstallation } from '../scripts/install.mjs';
@@ -290,4 +292,31 @@ test('installer rejects malformed SSH aliases before writing plugin state', asyn
   const setup = await nativeFixture(t);
   assert.throws(() => prepareInstallation({ homeDir: setup.root, env: { MULTI_AGENT_BRIDGE_SSH_HOST: 'host;whoami' } }), /SSH host alias/);
   assert.equal(fs.existsSync(path.join(setup.root, 'plugins')), false);
+});
+
+test('R5-P1-1: macOS bridge_doctor preserves ssh_auth_denied diagnosis even when stdin emits EPIPE before close', mac, async t => {
+  const setup = await actor(t);
+  const sshSpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => true;
+    const origWrite = child.stdin.write.bind(child.stdin);
+    child.stdin.write = (...args) => {
+      queueMicrotask(() => {
+        child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+        child.stderr.end('Permission denied (publickey).\n');
+        child.stderr.once('end', () => child.emit('close', 255));
+      });
+      return origWrite(...args);
+    };
+    return child;
+  };
+  const report = await executeBridgeTool('bridge_doctor', {}, { ...setup.context, sshSpawn });
+  assert.equal(report.ready, false);
+  assert.deepEqual(report.diagnosis, {
+    reason: 'ssh_auth_denied',
+    next_action: 'Check authorized noninteractive authentication for the selected alias.',
+  });
 });

@@ -848,3 +848,64 @@ test('R3-6: sanitizeSingleLine never splits UTF-16 surrogate pairs and always em
   assert.equal(loneAtBoundary.isWellFormed(), true);
   assert.equal(loneAtBoundary, `${'x'.repeat(9)}\uFFFD`);
 });
+
+test('R5-P1-2: Codex Desktop tags pre-write DESKTOP_TIMEOUT as route_unverified and ENDPOINT_GONE as route_unavailable while preserving deliveryUnknown precedence', async t => {
+  // 1. Pre-write timeoutMs <= 0 carries reason: 'route_unverified' and errorOutcome -> route_unverified (delivered: false).
+  const pipe = await mockPipe(t, { framed: true });
+  await assert.rejects(
+    sendToCodex({ pipePath: pipe.pipePath, contextThreadId: 'ctx-r5', threadId: 'dst-r5', message: 'hi', catalog: [messageTool], timeoutMs: 0 }),
+    err => {
+      assert.equal(err.code, 'DESKTOP_TIMEOUT');
+      assert.equal(err.reason, 'route_unverified');
+      assert.notEqual(err.deliveryUnknown, true);
+      assert.deepEqual(errorOutcome(err), { delivered: false, retry: 'same_id', reason: 'route_unverified' });
+      return true;
+    },
+  );
+
+  // 2. Pre-write tools/list timeout carries reason: 'route_unverified' (not deliveryUnknown).
+  const hangList = await mockPipe(t, { framed: true, onMessage() {} });
+  await assert.rejects(
+    sendToCodex({ pipePath: hangList.pipePath, contextThreadId: 'ctx-r5', threadId: 'dst-r5', message: 'hi', timeoutMs: 120 }),
+    err => {
+      assert.equal(err.code, 'DESKTOP_TIMEOUT');
+      assert.equal(err.reason, 'route_unverified');
+      assert.notEqual(err.deliveryUnknown, true);
+      assert.deepEqual(errorOutcome(err), { delivered: false, retry: 'same_id', reason: 'route_unverified' });
+      return true;
+    },
+  );
+
+  // 3. Post-write send_message_to_thread timeout preserves deliveryUnknown: true -> delivery_unconfirmed.
+  const hangSend = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') answer(socket, message.id, { tools: [messageTool] });
+    },
+  });
+  await assert.rejects(
+    sendToCodex({ pipePath: hangSend.pipePath, contextThreadId: 'ctx-r5', threadId: 'dst-r5', message: 'hi', timeoutMs: 150 }),
+    err => {
+      assert.equal(err.code, 'DESKTOP_TIMEOUT');
+      assert.equal(err.deliveryUnknown, true);
+      assert.equal(err.reason, undefined);
+      assert.deepEqual(errorOutcome(err), { delivered: 'unknown', retry: 'inspect', reason: 'delivery_unconfirmed' });
+      return true;
+    },
+  );
+
+  // 4. ENDPOINT_GONE carries reason: 'route_unavailable' and errorOutcome -> route_unavailable (delivered: false).
+  const gone = await mockPipe(t, { framed: true });
+  const gonePath = gone.pipePath;
+  await gone.close();
+  await assert.rejects(
+    sendToCodex({ pipePath: gonePath, contextThreadId: 'ctx-r5', threadId: 'dst-r5', message: 'hi', catalog: [messageTool] }),
+    err => {
+      assert.equal(err.code, 'ENDPOINT_GONE');
+      assert.equal(err.reason, 'route_unavailable');
+      assert.notEqual(err.deliveryUnknown, true);
+      assert.deepEqual(errorOutcome(err), { delivered: false, retry: 'after_fix', reason: 'route_unavailable' });
+      return true;
+    },
+  );
+});

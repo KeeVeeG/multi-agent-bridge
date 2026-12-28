@@ -402,12 +402,14 @@
     const pending = rpcPending.get(message.id);
     if (hostOrigin === null) {
       if (message.id !== initializeId || typeof event.origin !== 'string') return;
-      if (!object(message.error) && (!object(message.result) || message.result.protocolVersion !== '2026-01-26')) {
-        clearTimeout(pending.timer); rpcPending.delete(message.id);
-        pending.reject(new Error('Desktop did not negotiate a supported UI version. Update the app and reopen the panel.'));
-        return;
+      if (!message.error) {
+        if (!object(message.result) || message.result.protocolVersion !== '2026-01-26') {
+          clearTimeout(pending.timer); rpcPending.delete(message.id);
+          pending.reject(new Error('Desktop did not negotiate a supported UI version. Update the app and reopen the panel.'));
+          return;
+        }
+        hostOrigin = event.origin;
       }
-      hostOrigin = event.origin;
     }
     clearTimeout(pending.timer); rpcPending.delete(message.id);
     if (message.error) {
@@ -523,6 +525,7 @@
   }
   const ownerChangedMessage = 'The Codex context changed. Copy any drafts you need, then reopen in the original chat.';
   const restoredKeys = new Set();
+  const restoredDrafts = new Map();
   const storedChatKey = id => id.includes('\0') ? id : chatKey(state.defaultApp, id);
   function freezeOwner() {
     if (!state.ownerChanged) saveFrozenDrafts();
@@ -542,7 +545,9 @@
         const key = draftKey(), saved = JSON.parse(window.sessionStorage.getItem(key));
         if (Array.isArray(saved?.drafts)) for (const [id, text] of saved.drafts) {
           if (typeof id === 'string' && typeof text === 'string') {
-            state.drafts.set(storedChatKey(id), text);
+            const k = storedChatKey(id);
+            state.drafts.set(k, text);
+            restoredDrafts.set(k, text);
           }
         }
         if (Array.isArray(saved?.pending)) for (const [id, p] of saved.pending) {
@@ -566,16 +571,22 @@
     if (!restoredKeys.has(key)) return;
     try {
       const storeKey = draftKey(), saved = JSON.parse(window.sessionStorage.getItem(storeKey));
-      if (!saved) { restoredKeys.delete(key); return; }
-      // Only consume the selected entry. A second panel may already have saved newer text.
-      const text = state.drafts.get(key) || pending?.message;
+      if (!saved) { restoredKeys.delete(key); restoredDrafts.delete(key); return; }
+      // Only consume the restored entry. A second panel may already have saved newer text.
+      const restoredDraft = restoredDrafts.get(key);
       const drafts = Array.isArray(saved.drafts) ? saved.drafts : [];
       const pendingList = Array.isArray(saved.pending) ? saved.pending : [];
-      saved.drafts = draft ? drafts.filter(([id, value]) => storedChatKey(id) !== key || value !== text) : drafts;
+      saved.drafts = draft && restoredDraft !== undefined
+        ? drafts.filter(([id, value]) => storedChatKey(id) !== key || value !== restoredDraft)
+        : drafts;
       saved.pending = pendingList.filter(([id, p]) => storedChatKey(id) !== key || p.id !== pending?.id || p.message !== pending?.message);
       if (saved.drafts.length || saved.pending.length) window.sessionStorage.setItem(storeKey, JSON.stringify(saved));
       else window.sessionStorage.removeItem(storeKey);
-      if (draft || !saved.drafts.some(([id]) => storedChatKey(id) === key)) restoredKeys.delete(key);
+      if (draft) restoredDrafts.delete(key);
+      if (!restoredDrafts.has(key) || !saved.drafts.some(([id]) => storedChatKey(id) === key)) {
+        restoredDrafts.delete(key);
+        restoredKeys.delete(key);
+      }
     } catch { /* leave unconsumed entries available on reopen */ }
   }
   function saveFrozenDrafts() {
@@ -1269,11 +1280,11 @@
       if (i < 0) extra.push(row); else rows[i] = row;
     }
     const pending = state.sends.get(key); const pendingKey = pending && `${p.direction}:${pending.id}`;
-    // While a send is unresolved, a failed row with its ID and text is no proof either (an older server's, or one read after
-    // an owner change restored the send from a snapshot taken before its reply): show it unconfirmed, as the alert does.
-    if (pending?.phase === 'unknown') {
+    // While a send is in-flight or unresolved, a previously failed row with its ID and text is superseded:
+    // show Sending… while retrying, or unconfirmed if the handoff outcome is unknown.
+    if (pending && ['sending', 'unknown'].includes(pending.phase)) {
       const i = rows.findIndex(row => keyOf(row) === pendingKey && row.message === pending.message && row.status === 'failed');
-      if (i >= 0) rows[i] = { ...rows[i], status: 'uncertain' };
+      if (i >= 0) rows[i] = { ...rows[i], status: pending.phase === 'sending' ? 'sending' : 'uncertain' };
     }
     if (pending && ['sending', 'unknown'].includes(pending.phase) && !cache.index.has(pendingKey) && !state.outbox.get(key)?.has(pendingKey)) {
       extra.push({ id: pending.id, direction: p.direction, message: pending.message, created_at: pending.createdAt,
@@ -1449,10 +1460,13 @@
     LEGACY_CLAUDE_PROVIDER,
     { id: 'antigravity', display_name: 'Antigravity', short_name: 'Antigravity', direction: 'to_antigravity', accent: '#4F8EF7',
       handoff_tooltip: 'The bridge handed this message to the Antigravity conversation. Antigravity may queue or reject it; this is not a read receipt.' },
+    { id: 'opencode', display_name: 'OpenCode', short_name: 'OpenCode', direction: 'to_opencode', accent: '#10B981', paginates_live: true,
+      handoff_tooltip: 'The bridge queued this message in the OpenCode session inbox. OpenCode will process it on its schedule; this is not a read receipt.' },
   ];
   const demoChats = [
     { app: 'claude', session_id: 'demo-interface', title: 'Multi-Agent Bridge UI', cwd: 'C:/Projects/multi-agent-bridge', live: true, last_contact_at: demoNow - 300000, last_activity_at: demoNow - 180000 },
     { app: 'antigravity', session_id: 'demo-ag-chat', title: 'Antigravity integration', cwd: '', project_id: 'multi-agent-bridge', status: 'idle', live: true, last_contact_at: demoNow - 450000, last_activity_at: demoNow - 240000 },
+    { app: 'opencode', session_id: 'demo-oc-chat', title: 'OpenCode bridge session', cwd: 'C:/Projects/multi-agent-bridge', status: 'idle', live: true, last_contact_at: demoNow - 600000, last_activity_at: demoNow - 360000 },
     { app: 'claude', session_id: 'demo-review', title: 'Change review', cwd: 'C:/Projects/multi-agent-bridge', live: true, last_contact_at: demoNow - 3600000, last_activity_at: demoNow - 3200000 },
     { app: 'claude', session_id: 'demo-archive', title: 'Plugin research', cwd: 'C:/Projects/research', live: false, last_contact_at: demoNow - 86400000, last_activity_at: demoNow - 86400000 },
     { app: 'claude', session_id: 'demo-new', title: 'New Code session', cwd: 'C:/Projects/prototype', live: true, last_contact_at: null, last_activity_at: demoNow - 60000 },
@@ -1467,6 +1481,10 @@
     [chatKey('antigravity', 'demo-ag-chat'), [
       { id: 'demo-ag-a', direction: 'to_antigravity', message: 'Can you verify the loopback TLS-PSK host proxy tests on Windows?', created_at: demoNow - 450000, status: 'submitted', manual: true, notice_status: 'submitted' },
       { id: 'demo-ag-b', direction: 'to_codex', message: 'Verified. All TLS-PSK host tests pass and clean shutdown removes antigravity-host.json.', created_at: demoNow - 240000, status: 'submitted' },
+    ]],
+    [chatKey('opencode', 'demo-oc-chat'), [
+      { id: 'demo-oc-a', direction: 'to_opencode', message: 'Can you confirm the OpenCode v2 local service discovery and queued delivery tests?', created_at: demoNow - 600000, status: 'submitted', manual: true, accepted_into_queue: true, notice_status: 'submitted' },
+      { id: 'demo-oc-b', direction: 'to_codex', message: 'Confirmed. Service discovery, session pagination, and queued delivery all pass.', created_at: demoNow - 360000, status: 'submitted' },
     ]],
     [chatKey('claude', 'demo-review'), [{ id: 'demo-review-a', direction: 'to_codex', message: 'Review complete. You can leave a draft reply in this conversation and return later.', created_at: demoNow - 3200000, status: 'submitted' }]],
     [chatKey('claude', 'demo-archive'), [{ id: 'demo-archive-a', direction: 'to_codex', message: 'Research complete. This session is closed, but the conversation history is saved.', created_at: demoNow - 86400000, status: 'submitted' }]],

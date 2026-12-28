@@ -39,7 +39,7 @@ class SnapshotCache {
   entries = new Map();
   weight = 0;
   constructor(budget, count) { this.budget = budget; this.count = count; }
-  read(key, stat, load) {
+  readEntry(key, stat, load) {
     let entry = this.entries.get(key);
     if (entry) {
       this.weight -= entry.weight;
@@ -54,7 +54,10 @@ class SnapshotCache {
       this.weight -= this.entries.get(oldest).weight;
       this.entries.delete(oldest);
     }
-    return entry.value;
+    return entry;
+  }
+  read(key, stat, load) {
+    return this.readEntry(key, stat, load)?.value;
   }
 }
 
@@ -151,7 +154,7 @@ function readJson(paths, directories, file, maxBytes, before, until = monotonicN
           throw Object.assign(new Error('Manual bridge ledger changed while it was read.'), { code: 'STATE_CHANGED', readPhase: true });
         }
         assertDirectories(paths, directories);
-        return parseLedger(buffer.subarray(0, size));
+        return { value: parseLedger(buffer.subarray(0, size)), stat: after };
       } finally { fs.closeSync(fd); }
     } catch (error) {
       if (error?.readPhase) sawReadChange = true;
@@ -161,7 +164,7 @@ function readJson(paths, directories, file, maxBytes, before, until = monotonicN
         continue;
       }
       if (sawReadChange && error?.code === 'STATE_CHANGED') {
-        throw new Error('Manual bridge ledger changed while it was read.');
+        throw Object.assign(new Error('Manual bridge ledger changed while it was read.'), { code: 'STATE_CHANGED' });
       }
       throw error;
     }
@@ -172,13 +175,13 @@ function readLedger(paths, directories, cached = false, until) {
   const { file, threadId, app } = paths;
   const stat = fileStat(file, MAX_LEDGER_BYTES, until);
   const load = () => {
-    const value = readJson(paths, directories, file, MAX_LEDGER_BYTES, stat, until);
+    const { value, stat: verified } = readJson(paths, directories, file, MAX_LEDGER_BYTES, stat, until);
     if (!object(value) || value.schemaVersion !== 1 || value.owner_thread_id !== threadId ||
         (value.app !== undefined && typeof value.app !== 'string') || (value.app ?? 'claude') !== app ||
         !object(value.records)) {
       throw new Error('Manual bridge records have an invalid owner or format.');
     }
-    return { value, weight: Number(stat.size) };
+    return { value, stat: verified, weight: Number(verified.size) };
   };
   return (cached ? ledgers.read(cacheKey(paths, file), stat, load) : stat && load().value) ??
     { schemaVersion: 1, owner_thread_id: threadId, ...(app !== 'claude' ? { app } : {}), records: {} };
@@ -187,18 +190,22 @@ function readLedger(paths, directories, cached = false, until) {
 const overflowFile = (paths, key) => path.join(paths.directory, `overflow-${key}.json`);
 const bodyFile = (paths, key) => path.join(paths.directory, `body-${key}.json`);
 
-function readOverflow(paths, directories, file, stat, cached = false, until) {
+function readOverflowEntry(paths, directories, file, stat, cached = false, until) {
   const load = () => {
-    const value = readJson(paths, directories, file, MAX_OVERFLOW_BYTES, stat, until);
+    const { value, stat: verified } = readJson(paths, directories, file, MAX_OVERFLOW_BYTES, stat, until);
     if (!object(value) || value.schemaVersion !== 1 || value.owner_thread_id !== paths.threadId ||
         (value.app !== undefined && typeof value.app !== 'string') || (value.app ?? 'claude') !== paths.app ||
         !object(value.record) || (value.record.app !== undefined && typeof value.record.app !== 'string') ||
         (value.record.app ?? 'claude') !== paths.app) {
       throw new Error('Manual bridge overflow has an invalid owner or format.');
     }
-    return { value: { ...value.record, overflow: true }, weight: Number(stat.size) };
+    return { value: { ...value.record, overflow: true }, stat: verified, weight: Number(verified.size) };
   };
-  return cached ? bodies.read(cacheKey(paths, file), stat, load) : stat && load().value;
+  return cached ? bodies.readEntry(cacheKey(paths, file), stat, load) : stat && load();
+}
+
+function readOverflow(paths, directories, file, stat, cached = false, until) {
+  return readOverflowEntry(paths, directories, file, stat, cached, until)?.value;
 }
 
 function matchesMessage(paths, key, record, message) {
@@ -216,13 +223,15 @@ function readBody(paths, directories, key, record, { until, deferSharing } = {})
   try {
     const file = bodyFile(paths, key);
     const stat = fileStat(file, MAX_OVERFLOW_BYTES, until);
-    const body = bodies.read(cacheKey(paths, file), stat, () => ({ value: readJson(paths, directories, file, MAX_OVERFLOW_BYTES, stat, until),
-      weight: Number(stat.size) }));
+    const body = bodies.read(cacheKey(paths, file), stat, () => {
+      const { value, stat: verified } = readJson(paths, directories, file, MAX_OVERFLOW_BYTES, stat, until);
+      return { value, stat: verified, weight: Number(verified.size) };
+    });
     if (body?.schemaVersion === 1 && body.owner_thread_id === paths.threadId &&
         (body.app ?? 'claude') === paths.app && body.fingerprint === record.fingerprint &&
         matchesMessage(paths, key, record, body.message)) return body.message;
   } catch (error) {
-    if (deferSharing && isWindowsSharingError(error)) throw error;
+    if (deferSharing && (isWindowsSharingError(error) || error?.code === 'STATE_CHANGED')) throw error;
     // Supplemental text must not make a claim unreadable or authorize new transport.
   }
   return undefined;
@@ -286,12 +295,12 @@ async function readIndexEntry(file) {
   if (!stat.isFile() || stat.size > BigInt(MAX_OVERFLOW_BYTES)) throw new Error('Invalid overflow file.');
   const handle = await fs.promises.open(file, readFlags);
   try {
-    if (!sameVersion(stat, await handle.stat(statOptions))) throw new Error('Overflow file changed.');
+    if (!sameVersion(stat, await handle.stat(statOptions))) throw Object.assign(new Error('Overflow file changed.'), { code: 'STATE_CHANGED' });
     const buffer = Buffer.alloc(Number(stat.size) + 1); let used = 0;
     while (used < buffer.length) {
       const { bytesRead } = await handle.read(buffer, used, buffer.length - used, used); if (!bytesRead) break; used += bytesRead;
     }
-    if (used !== Number(stat.size) || !sameVersion(stat, await handle.stat(statOptions))) throw new Error('Overflow file changed.');
+    if (used !== Number(stat.size) || !sameVersion(stat, await handle.stat(statOptions))) throw Object.assign(new Error('Overflow file changed.'), { code: 'STATE_CHANGED' });
     return parseLedger(buffer.subarray(0, used));
   } finally { await handle.close(); }
 }
@@ -380,7 +389,7 @@ function pageReader(signal) {
       try { return await load(probe); }
       catch (error) {
         throwIfStopped(signal);
-        if (!probe.deferSharing || !isWindowsSharingError(error)) throw error;
+        if (!probe.deferSharing || !(isWindowsSharingError(error) || error?.code === 'STATE_CHANGED')) throw error;
         const remaining = (until ??= monotonicNow() + READ_RETRY_MS) - monotonicNow();
         if (remaining <= 0) { probe.deferSharing = false; continue; }
         try { await wait(Math.min(25, remaining), undefined, { signal }); }
@@ -426,11 +435,13 @@ function* readersForSnapshot(paths, directories, records, sessionId, names) {
     const file = path.join(paths.directory, name);
     yield (probe = bulk) => {
       const stat = fileStat(file, MAX_OVERFLOW_BYTES, probe.until);
-      const metadata = overflowMetadata.read(cacheKey(paths, file), stat, () => {
-        const { message, ...record } = readOverflow(paths, directories, file, stat, true, probe.until);
-        return { value: { record, embedded: message !== undefined }, weight: Buffer.byteLength(JSON.stringify(record)) };
+      const metaEntry = overflowMetadata.readEntry(cacheKey(paths, file), stat, () => {
+        const entry = readOverflowEntry(paths, directories, file, stat, true, probe.until);
+        const { message, ...record } = entry.value;
+        return { value: { record, embedded: message !== undefined }, stat: entry.stat, weight: Buffer.byteLength(JSON.stringify(record)) };
       });
-      if (!metadata) return;
+      if (!metaEntry) return;
+      const { value: metadata, stat: verifiedStat } = metaEntry;
       overflowKeys.add(key);
       const { record, embedded } = metadata;
       if (sessionId !== undefined && record.session_id !== sessionId) return;
@@ -438,7 +449,7 @@ function* readersForSnapshot(paths, directories, records, sessionId, names) {
       return [key, record, legacy, (bodyProbe = bulk) => {
         if (embedded) {
           const current = fileStat(file, MAX_OVERFLOW_BYTES, bodyProbe.until);
-          if (!current || !sameVersion(current, stat)) throw new Error('Manual bridge overflow changed during access.');
+          if (!current || !sameVersion(current, verifiedStat)) throw new Error('Manual bridge overflow changed during access.');
           return readOverflow(paths, directories, file, current, true, bodyProbe.until).message;
         }
         return readBody(paths, directories, key, record, bodyProbe) ??

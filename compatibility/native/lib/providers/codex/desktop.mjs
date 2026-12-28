@@ -45,6 +45,7 @@ function request(pipePath, method, params, { timeoutMs = 30000, connectTimeoutMs
       new Error('Codex Desktop did not accept the connection before the local request timeout.'),
       {
         code: 'DESKTOP_TIMEOUT',
+        reason: 'route_unverified',
         wrote: false,
         phase: 'connect',
         rpcMethod,
@@ -173,7 +174,7 @@ function request(pipePath, method, params, { timeoutMs = 30000, connectTimeoutMs
       }
       return Object.assign(new Error(submitted
         ? 'Codex Desktop did not answer before the local request timeout.'
-        : 'Codex Desktop did not accept the connection before the local request timeout.'), meta);
+        : 'Codex Desktop did not accept the connection before the local request timeout.'), { reason: 'route_unverified', ...meta });
     };
 
     const onTimeout = () => {
@@ -302,9 +303,9 @@ function request(pipePath, method, params, { timeoutMs = 30000, connectTimeoutMs
         return;
       }
       if (error.code === 'ENOENT') {
-        span.annotate({ wrote: submitted, err_code: 'ENDPOINT_GONE', reason: 'route_unavailable', detail: 'desktop_endpoint_gone' });
+        span.annotate({ wrote: submitted, err_code: 'ENDPOINT_GONE', reason: mutating && submitted ? 'delivery_unconfirmed' : 'route_unavailable', detail: 'desktop_endpoint_gone' });
         fail(Object.assign(new Error('This Codex Desktop endpoint belongs to an earlier Codex Desktop launch and no longer exists.'),
-          { code: 'ENDPOINT_GONE', ...extra }));
+          { code: 'ENDPOINT_GONE', ...(mutating && submitted ? {} : { reason: 'route_unavailable' }), ...extra }));
         return;
       }
       span.annotate({
@@ -441,6 +442,7 @@ async function listNativeCodexChats({ pipePath, contextThreadId, limit = 30, pin
     if (elapsedMs >= timeoutMs) {
       throw Object.assign(new Error('Codex Desktop did not answer before the local request timeout.'), {
         code: 'DESKTOP_TIMEOUT',
+        reason: 'route_unverified',
         wrote: false,
         phase: 'connect',
         rpcMethod: 'list_threads',
@@ -530,6 +532,7 @@ async function sendNativeToCodex({ pipePath, contextThreadId, threadId, message,
     if (elapsedMs >= timeoutMs) {
       throw Object.assign(new Error('Codex Desktop did not accept the connection before the local request timeout.'), {
         code: 'DESKTOP_TIMEOUT',
+        reason: 'route_unverified',
         wrote: false,
         phase: 'connect',
         rpcMethod: 'send_message_to_thread',

@@ -17,7 +17,7 @@ import { resolveCodexExecutable } from '../lib/providers/codex/binary.mjs';
 import { codexHome } from '../lib/providers/codex/settings.mjs';
 import { readEnv, resolveOpenCodeConfigDir } from '../lib/providers/opencode/binary.mjs';
 import { resolveOpenCodeStateDir, validateLoopbackUrl } from '../lib/providers/opencode/service.mjs';
-import { PLUGIN_NAME, COMMON_RUNTIME_FILES, NATIVE_RUNTIME_FILES, checkManifests, compatibilityFiles,
+import { PLUGIN_NAME, COMMON_RUNTIME_FILES, NATIVE_RUNTIME_FILES, LOG_CONFIG_PATTERN, checkManifests, compatibilityFiles,
   antigravityPluginFiles, antigravitySidecarConfig, opencodeMcpServerEntry, runtimePackageJson } from './manifests.mjs';
 
 export { PLUGIN_NAME };
@@ -729,7 +729,7 @@ function copyStageTree(tree) {
 // A remaining stage and backup with the same stamp signal an interrupted upgrade.
 // Finish cleanup inside the rollback boundary, before publishing config or returning to the caller.
 function inPlacePublisher(sourceDir, destination, fileRetryOptions, checkParent) {
-  let staged, previous, current;
+  let staged, previous, current, publishAttempted = false, started = false;
   const retryOptions = { ...fileRetryOptions, checkParent() {
     checkParent();
     refuseLink(sourceDir);
@@ -758,24 +758,30 @@ function inPlacePublisher(sourceDir, destination, fileRetryOptions, checkParent)
       };
     },
     publish(backupDirectory) {
-      current = { files: new Map(), dirs: new Set() };
+      publishAttempted = true;
+      started = false;
       if (backupDirectory) {
-        previous = readStageTree(backupDirectory);
+        previous = retryOnSharingError(() => readStageTree(backupDirectory), retryOptions);
         current = copyStageTree(previous);
       } else {
-        const existing = collectRegularTree(destination);
+        const existing = retryOnSharingError(() => collectRegularTree(destination), retryOptions);
         if (existing.files.size > 0 || [...existing.dirs].some(dir => dir.split('/').some(part => fold(part) === '.git'))) {
           throw stageChanged();
         }
         current = { files: new Map(), dirs: new Set(existing.dirs) };
       }
+      started = true;
       syncStageInPlace({ sourceDir, srcTree: staged, destination, destTree: current, retryOptions });
       cleanup();
     },
     restore(backupDirectory) {
       retryOptions.checkParent();
-      if (previous) verifyStageFiles(backupDirectory, previous);
-      else previous = readStageTree(backupDirectory);
+      if (previous) retryOnSharingError(() => verifyStageFiles(backupDirectory, previous), retryOptions);
+      else previous = retryOnSharingError(() => readStageTree(backupDirectory), retryOptions);
+      if (publishAttempted && !started) {
+        retryOnSharingError(() => verifyStageFiles(destination, previous), retryOptions);
+        return;
+      }
       const scratchDir = path.join(sourceDir, `.restore-${randomUUID()}`);
       fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
       try {
@@ -797,13 +803,17 @@ function inPlacePublisher(sourceDir, destination, fileRetryOptions, checkParent)
       }
     },
     remove() {
+      if (publishAttempted && !started) return;
       removeStageInPlace(destination, current ?? copyStageTree(staged), retryOptions);
     },
     discardRestoredBackup(directory) {
       retryOptions.checkParent();
       refuseLink(directory);
-      const actual = verifyStageFiles(directory, previous);
+      const actual = retryOnSharingError(() => verifyStageFiles(directory, previous), retryOptions);
       removeVerifiedTree(directory, { files: new Map(previous.files), dirs: new Set(actual.dirs) }, retryOptions);
+    },
+    hasStarted() {
+      return started;
     },
     cleanup,
   };
@@ -942,24 +952,34 @@ function buildStageMarker(directory) {
   return `${markerText}${lines.join('\n')}\n`;
 }
 
-function isUnmodifiedStageByMarker(directory) {
-  const markerPath = path.join(directory, stageMarker);
-  try {
-    refuseLink(directory);
-    refuseLink(markerPath);
-    const parsed = parseStageMarker(readRawIfPresent(markerPath));
-    if (!parsed?.files) return false;
-    for (const [rel, expectedHash] of parsed.files) {
-      const full = path.join(directory, rel);
-      const stat = fs.lstatSync(full);
-      if (stat.isSymbolicLink() || !stat.isFile()) return false;
-      const actualHash = createHash('sha256').update(fs.readFileSync(full)).digest('hex');
-      if (actualHash !== expectedHash) return false;
+function hasEmptySubdirs(tree) {
+  const populated = new Set();
+  for (const rel of tree.files.keys()) {
+    for (let dir = path.posix.dirname(rel); dir !== '.' && !populated.has(dir); dir = path.posix.dirname(dir)) {
+      populated.add(dir);
     }
-    return true;
-  } catch {
-    return false;
   }
+  return [...tree.dirs].some(dir => !populated.has(dir));
+}
+
+function readPrunableStageTree(candidate, stageKindFn, matchesRuntimeFiles) {
+  if (stageKindFn(candidate, { allowEmptySubdirs: false }) !== 'owned') return null;
+  let tree;
+  try { tree = readStageTree(candidate); } catch { return null; }
+  if (hasEmptySubdirs(tree)) return null;
+  const parsed = parseStageMarker(tree.files.get(stageMarker)?.toString('utf8'));
+  if (!parsed) return null;
+  if (parsed.files) {
+    if (tree.files.size !== parsed.files.size + 1) return null;
+    for (const [rel, expectedHash] of parsed.files) {
+      const bytes = tree.files.get(rel);
+      if (!bytes || createHash('sha256').update(bytes).digest('hex') !== expectedHash) return null;
+    }
+    return tree;
+  }
+  if (!matchesRuntimeFiles?.(candidate)) return null;
+  try { verifyStageFiles(candidate, tree); } catch { return null; }
+  return tree;
 }
 
 export function antigravityStageKind(directory, { allowEmptySubdirs = true } = {}) {
@@ -984,27 +1004,26 @@ export function antigravityStageKind(directory, { allowEmptySubdirs = true } = {
     return 'owned';
   } catch { return null; }
 }
-function pruneAntigravityBackups(prepared, homeDir) {
+function pruneAntigravityBackups(prepared, homeDir, retryEnabled = process.platform === 'win32') {
   const geminiDir = path.resolve(homeDir, '.gemini');
   const configDir = antigravityConfigDir(homeDir);
   const pluginsDir = path.join(configDir, 'plugins');
-  refuseLink(geminiDir);
-  refuseLink(configDir);
-  refuseLink(pluginsDir);
+  const checkParent = () => {
+    refuseLink(geminiDir);
+    refuseLink(configDir);
+    refuseLink(pluginsDir);
+  };
+  checkParent();
   const backups = fs.readdirSync(configDir, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink() &&
     namedBackup(entry.name)).map(entry => path.join(configDir, entry.name)).sort().reverse();
-  const isPrunable = candidate => {
-    if (antigravityStageKind(candidate, { allowEmptySubdirs: false }) !== 'owned') return false;
-    const parsed = parseStageMarker(readRawIfPresent(path.join(candidate, stageMarker)));
-    if (parsed?.files) return isUnmodifiedStageByMarker(candidate);
-    return Boolean(prepared.antigravityMatchesRuntimeFiles?.(candidate));
-  };
-  const owned = backups.filter(isPrunable);
-  const keep = owned.includes(prepared.antigravityBackupDirectory) ? prepared.antigravityBackupDirectory : owned[0];
+  const owned = backups
+    .map(file => ({ file, expectedTree: readPrunableStageTree(file, antigravityStageKind, prepared.antigravityMatchesRuntimeFiles) }))
+    .filter(entry => entry.expectedTree);
+  const keep = owned.find(entry => entry.file === prepared.antigravityBackupDirectory)?.file ?? owned[0]?.file;
   let lastError = null;
-  for (const file of owned.filter(candidate => candidate !== keep)) {
+  for (const { file, expectedTree } of owned.filter(entry => entry.file !== keep)) {
     try {
-      retryOnSharingError(() => fs.rmSync(file, { recursive: true, force: true }), { timeoutMs: 1500 });
+      removeVerifiedTree(file, expectedTree, { timeoutMs: 1500, enabled: retryEnabled, checkParent });
     } catch (error) {
       lastError = error;
     }
@@ -1099,23 +1118,20 @@ export function opencodeStageKind(directory, { allowEmptySubdirs = true } = {}) 
     return 'owned';
   } catch { return null; }
 }
-function pruneOpenCodeBackups(prepared, homeDir, env) {
+function pruneOpenCodeBackups(prepared, homeDir, env, retryEnabled = process.platform === 'win32') {
   const configDir = prepared.opencodeConfigDir ?? opencodeConfigDir(homeDir, env);
-  refuseOpenCodeConfigLinks(homeDir, configDir, env);
+  const checkParent = () => refuseOpenCodeConfigLinks(homeDir, configDir, env);
+  checkParent();
   const backups = fs.readdirSync(configDir, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink() &&
     namedBackup(entry.name)).map(entry => path.join(configDir, entry.name)).sort().reverse();
-  const isPrunable = candidate => {
-    if (opencodeStageKind(candidate, { allowEmptySubdirs: false }) !== 'owned') return false;
-    const parsed = parseStageMarker(readRawIfPresent(path.join(candidate, stageMarker)));
-    if (parsed?.files) return isUnmodifiedStageByMarker(candidate);
-    return Boolean(prepared.opencodeMatchesRuntimeFiles?.(candidate));
-  };
-  const owned = backups.filter(isPrunable);
-  const keep = owned.includes(prepared.opencodeBackupDirectory) ? prepared.opencodeBackupDirectory : owned[0];
+  const owned = backups
+    .map(file => ({ file, expectedTree: readPrunableStageTree(file, opencodeStageKind, prepared.opencodeMatchesRuntimeFiles) }))
+    .filter(entry => entry.expectedTree);
+  const keep = owned.find(entry => entry.file === prepared.opencodeBackupDirectory)?.file ?? owned[0]?.file;
   let lastError = null;
-  for (const file of owned.filter(candidate => candidate !== keep)) {
+  for (const { file, expectedTree } of owned.filter(entry => entry.file !== keep)) {
     try {
-      retryOnSharingError(() => fs.rmSync(file, { recursive: true, force: true }), { timeoutMs: 1500 });
+      removeVerifiedTree(file, expectedTree, { timeoutMs: 1500, enabled: retryEnabled, checkParent });
     } catch (error) {
       lastError = error;
     }
@@ -1140,26 +1156,37 @@ function stageComparator(directory, version) {
   }, { expectedFiles: new Map(expected) });
 }
 /** Returns false when it kept every backup because it could not compare them with a client cache that may still need one. */
-function pruneInstallationBackups(prepared, homeDir, env) {
+function pruneInstallationBackups(prepared, homeDir, env, retryEnabled = process.platform === 'win32') {
   const directory = path.resolve(homeDir, 'plugins');
-  refuseLink(directory);
+  const checkParent = () => refuseLink(directory);
+  checkParent();
   const backups = fs.readdirSync(directory, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink() &&
     namedBackup(entry.name)).map(entry => path.join(directory, entry.name)).sort().reverse();
-  const owned = backups.filter(prepared.unchangedStage);
-  const keep = owned.includes(prepared.backupDirectory) ? prepared.backupDirectory : owned[0];
-  const removable = owned.filter(file => file !== keep);
+  const owned = [];
+  for (const file of backups) {
+    if (!prepared.unchangedStage(file)) continue;
+    let expectedTree;
+    try {
+      expectedTree = readStageTree(file);
+      if (hasEmptySubdirs(expectedTree) || !prepared.unchangedStage(file)) continue;
+      verifyStageFiles(file, expectedTree);
+    } catch { continue; }
+    owned.push({ file, expectedTree });
+  }
+  const keep = owned.find(entry => entry.file === prepared.backupDirectory)?.file ?? owned[0]?.file;
+  const removable = owned.filter(entry => entry.file !== keep);
   if (!removable.length) return true;
   // Stages of one release differ only in their stamp, but the Codex cache fence needs the exact stage Codex runs, also
   // while the bridge is turned off there or this run did not select Codex (R5G02). Keep each stage its cache holds,
   // and every stage when a cached copy or a backup cannot be read in full.
   const cached = codexCacheTrees(homeDir, env);
-  const candidates = cached && removable.map(file => [file, treeFiles(file)]);
-  if (!candidates || candidates.some(([, files]) => !files)) return false;
+  const candidates = cached && removable.map(entry => [entry.file, entry.expectedTree, treeFiles(entry.file)]);
+  if (!candidates || candidates.some(([, , files]) => !files)) return false;
   let lastError = null;
-  for (const [file, files] of candidates) {
+  for (const [file, expectedTree, files] of candidates) {
     if (cached.some(copy => sameFiles(files, copy))) continue;
     try {
-      retryOnSharingError(() => fs.rmSync(file, { recursive: true, force: true }), { timeoutMs: 1500 });
+      removeVerifiedTree(file, expectedTree, { timeoutMs: 1500, enabled: retryEnabled, checkParent });
     } catch (error) {
       lastError = error;
     }
@@ -1232,7 +1259,7 @@ function restrictDirectory(dir, temporary, original) {
     try { powershell = pinnedPowerShellPath(process.env); }
     catch { throw new InstallerError('Cannot secure the installer backup directory.'); }
     const result = spawnSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', secureWindowsDirectory],
-      { input: Buffer.from([dir, temporary, original].join('\0')).toString('base64') + '\n', windowsHide: true, timeout: 30000, stdio: ['pipe', 'ignore', 'ignore'], env: scrubChildEnv(process.env) });
+      { input: Buffer.from([dir, temporary, original].join('\0')).toString('base64') + '\n', windowsHide: true, timeout: 60000, stdio: ['pipe', 'ignore', 'ignore'], env: scrubChildEnv(process.env) });
     if (result.status !== 0) throw new InstallerError('Cannot set a private Windows ACL on the installer backup directory. No settings were written.');
   } else fs.chmodSync(dir, 0o700);
 }
@@ -2206,7 +2233,10 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
                 preserveTemporary = true;
                 throw new InstallerError(`Could not install ${lockedPath} in place while OpenCode is running (${detail}). Cleanup could not finish (${installerMessage(cleanupError)}). Inspect ${openCodeStageLabel} before retrying.`);
               }
-              throw new InstallerError(`Could not install ${lockedPath} in place while OpenCode is running (${detail}). Partial installation in ${openCodeStageLabel} was removed. Fully quit OpenCode (TUI, Desktop, Web, and ACP), run \`opencode service stop\` (or stop any running bridge MCP server), then retry.`);
+              const cleanupNote = inPlace.hasStarted()
+                ? `Partial installation in ${openCodeStageLabel} was removed.`
+                : `No files were written to ${openCodeStageLabel}.`;
+              throw new InstallerError(`Could not install ${lockedPath} in place while OpenCode is running (${detail}). ${cleanupNote} Fully quit OpenCode (TUI, Desktop, Web, and ACP), run \`opencode service stop\` (or stop any running bridge MCP server), then retry.`);
             }
             inPlaceReplaced = true;
           } else {
@@ -2332,26 +2362,20 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       if (!opencodeStageKind(ocBackupDirectory)) {
         throw new InstallerError(`The preserved OpenCode predecessor ${path.basename(ocBackupDirectory)} is no longer a verified installer stage.`);
       }
-      let preserveUndoTemporary = false;
       fs.mkdirSync(ocTemporary, { mode: 0o700 });
       restrictDirectory(ocTemporary);
-      try {
-        inPlace.restore(ocBackupDirectory);
-      } catch (restoreError) {
-        preserveUndoTemporary = true;
-        throw restoreError;
-      } finally {
-        if (!preserveUndoTemporary && fs.existsSync(ocTemporary)) {
-          removeTemporaryStage(ocTemporary, fileRetryOptions);
-        }
+      inPlace.restore(ocBackupDirectory);
+      let cleanupError = null;
+      if (fs.existsSync(ocTemporary)) {
+        try { removeTemporaryStage(ocTemporary, fileRetryOptions); } catch (error) { cleanupError = error; }
       }
+      let discardError = null;
       if (contained(configDir, ocBackupDirectory) && namedBackup(path.basename(ocBackupDirectory))) {
-        try {
-          inPlace.discardRestoredBackup(ocBackupDirectory);
-        } catch (discardError) {
-          if (fs.existsSync(ocTemporary)) throw discardError;
-          /* best-effort: destination is already cleanly restored and ocTemporary is removed */
-        }
+        try { inPlace.discardRestoredBackup(ocBackupDirectory); } catch (error) { discardError = error; }
+      }
+      if (discardError && fs.existsSync(ocTemporary)) {
+        const cleanupDetail = [cleanupError, discardError].filter(Boolean).map(installerMessage).join(' ');
+        throw new InstallerError(`Previous installation in ${openCodeStageLabel} was restored, but rollback cleanup could not finish (${cleanupDetail}). Remove ${path.basename(ocTemporary)} and ${path.basename(ocBackupDirectory)} before retrying.`);
       }
     };
     if (inPlaceReplaced) {
@@ -2607,7 +2631,10 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
                 preserveTemporary = true;
                 throw new InstallerError(`Could not install ${lockedPath} in place while Antigravity is running (${detail}). Cleanup could not finish (${installerMessage(cleanupError)}). Inspect ${antigravityStageLabel} before retrying.`);
               }
-              throw new InstallerError(`Could not install ${lockedPath} in place while Antigravity is running (${detail}). Partial installation in ${antigravityStageLabel} was removed. Fully quit Antigravity (App, IDE, and any agy CLI sessions) and stop any running antigravity-host.mjs process, then retry.`);
+              const cleanupNote = inPlace.hasStarted()
+                ? `Partial installation in ${antigravityStageLabel} was removed.`
+                : `No files were written to ${antigravityStageLabel}.`;
+              throw new InstallerError(`Could not install ${lockedPath} in place while Antigravity is running (${detail}). ${cleanupNote} Fully quit Antigravity (App, IDE, and any agy CLI sessions) and stop any running antigravity-host.mjs process, then retry.`);
             }
             inPlaceReplaced = true;
           } else if (process.platform === 'win32' && SHARING_ERROR_CODES.has(vacantRemoval.error?.code)) {
@@ -2729,26 +2756,20 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       if (!antigravityStageKind(agBackupDirectory)) {
         throw new InstallerError(`The preserved Antigravity predecessor ${path.basename(agBackupDirectory)} is no longer a verified installer stage.`);
       }
-      let preserveUndoTemporary = false;
       fs.mkdirSync(agTemporary, { mode: 0o700 });
       restrictDirectory(agTemporary);
-      try {
-        inPlace.restore(agBackupDirectory);
-      } catch (restoreError) {
-        preserveUndoTemporary = true;
-        throw restoreError;
-      } finally {
-        if (!preserveUndoTemporary && fs.existsSync(agTemporary)) {
-          removeTemporaryStage(agTemporary, fileRetryOptions);
-        }
+      inPlace.restore(agBackupDirectory);
+      let cleanupError = null;
+      if (fs.existsSync(agTemporary)) {
+        try { removeTemporaryStage(agTemporary, fileRetryOptions); } catch (error) { cleanupError = error; }
       }
+      let discardError = null;
       if (contained(configDir, agBackupDirectory) && namedBackup(path.basename(agBackupDirectory))) {
-        try {
-          inPlace.discardRestoredBackup(agBackupDirectory);
-        } catch (discardError) {
-          if (fs.existsSync(agTemporary)) throw discardError;
-          /* best-effort: destination is already cleanly restored and agTemporary is removed */
-        }
+        try { inPlace.discardRestoredBackup(agBackupDirectory); } catch (error) { discardError = error; }
+      }
+      if (discardError && fs.existsSync(agTemporary)) {
+        const cleanupDetail = [cleanupError, discardError].filter(Boolean).map(installerMessage).join(' ');
+        throw new InstallerError(`Previous installation in ${antigravityStageLabel} was restored, but rollback cleanup could not finish (${cleanupDetail}). Remove ${path.basename(agTemporary)} and ${path.basename(agBackupDirectory)} before retrying.`);
       }
     };
     if (inPlaceReplaced) {
@@ -2917,6 +2938,14 @@ function resolveInstallEnv({ bundle, homeDir, env, log = () => {} }) {
       throw new InstallerError('Invalid MULTI_AGENT_BRIDGE_OPENCODE_USERNAME value.');
     }
     baseEnv.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME = user;
+  }
+  const rawLog = readEnv(env, 'MULTI_AGENT_BRIDGE_LOG', process.platform);
+  if (rawLog !== '') {
+    const trimmed = rawLog.trim();
+    if (/[\r\n\0]/.test(rawLog) || !LOG_CONFIG_PATTERN.test(trimmed)) {
+      throw new InstallerError('MULTI_AGENT_BRIDGE_LOG must be off, error, warn, info, or debug (optionally with ,stderr).');
+    }
+    baseEnv.MULTI_AGENT_BRIDGE_LOG = trimmed.toLowerCase();
   }
   if (stateDir.includes('${') || Object.values(baseEnv).some(value => typeof value !== 'string' || value.includes('${'))) {
     throw new InstallerError('Invalid local MCP environment: only supported nonsecret bridge configuration may be supplied as literals.');
@@ -3573,20 +3602,21 @@ async function install(args, { homeDir = os.homedir(), env = process.env,
   return prepared;
 }
 
-function finishCleanup(prepared, homeDir, env, log) {
+function finishCleanup(prepared, homeDir, env, log, liveUpgrade) {
+  const retryEnabled = resolveLiveUpgradeOptions(liveUpgrade).enabled;
   if (prepared.codex || prepared.claude) {
     try {
-      if (!pruneInstallationBackups(prepared, homeDir, env)) log('Older installer backups were kept: the installer could not compare them with the Codex plugin cache to tell which one Codex still runs.');
+      if (!pruneInstallationBackups(prepared, homeDir, env, retryEnabled)) log('Older installer backups were kept: the installer could not compare them with the Codex plugin cache to tell which one Codex still runs.');
     } catch { prepared.cleanupPending = true; log('Bridge installed; an older installer backup could not be pruned. Leave it until the file is no longer in use.'); }
   }
   if (prepared.antigravity) {
     try {
-      pruneAntigravityBackups(prepared, homeDir);
+      pruneAntigravityBackups(prepared, homeDir, retryEnabled);
     } catch { prepared.cleanupPending = true; log('Bridge installed; an older Antigravity installer backup could not be pruned. Leave it until the file is no longer in use.'); }
   }
   if (prepared.opencode) {
     try {
-      pruneOpenCodeBackups(prepared, homeDir, env);
+      pruneOpenCodeBackups(prepared, homeDir, env, retryEnabled);
     } catch { prepared.cleanupPending = true; log('Bridge installed; an older OpenCode installer backup could not be pruned. Leave it until the file is no longer in use.'); }
   }
 }
@@ -3679,7 +3709,7 @@ function installSelected(args, { homeDir, env, execute, log, selection, liveUpgr
       log(prepared.opencodeManualConfigSnippet);
     }
     if (args.includes('--prepare-only')) {
-      finishCleanup(prepared, homeDir, env, log);
+      finishCleanup(prepared, homeDir, env, log, liveUpgrade);
       log('Preparation complete. No application plugin commands were run.');
       return prepared;
     }
@@ -3762,7 +3792,7 @@ function installSelected(args, { homeDir, env, execute, log, selection, liveUpgr
       }
     }
     log(`Apps were not restarted.${prepared.claude ? ' Only the exact Claude send tool received a user-level allow rule; other client permissions and policies were not changed.' : ' Client tool permissions and policies were not changed.'}`);
-    finishCleanup(prepared, homeDir, env, log);
+    finishCleanup(prepared, homeDir, env, log, liveUpgrade);
     return prepared;
   };
   const runWithOpenCodeLock = next => {

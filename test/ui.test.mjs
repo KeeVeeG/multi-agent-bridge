@@ -1935,3 +1935,209 @@ test('R4-P2#5: clean teardown or caller_changed during in-flight refresh, histor
     assert.equal(timelineButton(h, 'Retry earlier messages'), undefined);
   }
 });
+
+test('R5-P1#1: JSON-RPC error on ui/initialize never latches hostOrigin, keeps Refresh disabled, renders disconnected copy, and rejects subsequent host messages', async () => {
+  const h = harness();
+  const init = h.outgoing[0];
+  assert.equal(init.message.method, 'ui/initialize');
+
+  h.emit({ jsonrpc: '2.0', id: init.message.id, error: { code: -32000, message: 'Host refused initialization.' } });
+  await flush();
+  await h.bootstrap;
+
+  assert.equal(h.node('connection-label').textContent, 'Not connected');
+  assert.equal(h.node('connection-error').hidden, false);
+  assert.equal(h.node('connection-error').textContent, 'Host refused initialization.');
+  assert.equal(h.node('refresh').disabled, true, 'Refresh must stay disabled when ui/initialize returns a JSON-RPC error');
+  assert.equal(h.node('chat-count').textContent, '—');
+  assert.match(h.node('chat-list').textContent, /Conversations unavailable/);
+  assert.match(h.node('chat-list').textContent, /Could not connect to Desktop\. Reopen the panel to try again\./);
+  assert.doesNotMatch(h.node('chat-list').textContent, /Refresh the list/);
+
+  const sentBefore = h.outgoing.length;
+  h.node('refresh').dispatch('click');
+  await flush();
+  assert.equal(h.outgoing.length, sentBefore, 'clicking disabled Refresh must not emit RPCs');
+
+  // Subsequent host notifications and requests must be rejected because hostOrigin remained null.
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: { theme: 'light' } });
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions) });
+  h.emit({ jsonrpc: '2.0', id: 'ping-after-err', method: 'ping', params: {} });
+  h.emit({ jsonrpc: '2.0', id: 'td-after-err', method: 'ui/resource-teardown', params: {} });
+  h.emit({ jsonrpc: '2.0', id: init.message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+  await flush();
+
+  assert.equal(h.outgoing.length, sentBefore, 'no replies or follow-up RPCs may be sent after init error');
+  assert.equal(h.document.documentElement.dataset.theme, undefined);
+  assert.equal(h.node('connection-label').textContent, 'Not connected');
+  assert.equal(h.node('chat-count').textContent, '—');
+  assert.equal(h.node('refresh').disabled, true);
+  assert.match(h.node('chat-list').textContent, /Could not connect to Desktop\. Reopen the panel to try again\./);
+});
+
+test('R5-P2#4: editing a restored draft while a restored pending send is confirming clears the old draft from sessionStorage without losing the edited composer text', async () => {
+  const makeStorage = initial => {
+    const values = new Map(initial ? [['bridge:frozen-drafts:codex-owner', JSON.stringify(initial)]] : []);
+    return {
+      values,
+      storage: { getItem: k => values.get(k) ?? null, setItem: (k, v) => values.set(k, v), removeItem: k => values.delete(k) },
+      read: () => { const raw = values.get('bridge:frozen-drafts:codex-owner'); return raw ? JSON.parse(raw) : null; },
+    };
+  };
+
+  // 1. Restored pending + different restored draft -> user edits textarea -> history confirms pending -> old draft cleared, user edit preserved.
+  {
+    const key = 'claude\0a', id = 'p-edit-1', sentText = 'Sent before freeze', oldDraft = 'Original frozen draft', editedDraft = 'User edited while confirming';
+    const store = makeStorage({ drafts: [[key, oldDraft]], pending: [[key, { id, message: sentText, phase: 'sending' }]] });
+    const h = await live(harness('', { storage: store.storage }));
+
+    await h.choose('a', []);
+    assert.equal(h.node('message').value, oldDraft);
+    assert.equal(h.node('send').disabled, true);
+    assert.deepEqual(store.read()?.drafts, [[key, oldDraft]]);
+
+    type(h, editedDraft);
+    assert.equal(h.node('message').value, editedDraft);
+
+    await checkHistoryOnly(h, [record(id, sentText, { manual: true })]);
+    assert.equal(h.node('message').value, editedDraft, 'user edit must stay in composer after confirmation');
+    assert.equal(h.node('send').disabled, false);
+    assert.equal(store.values.size, 0, 'old restored draft must be removed from sessionStorage and not orphaned');
+
+    // Reopening against the same storage must not resurrect the old draft.
+    const reopened = await live(harness('', { storage: store.storage }));
+    await reopened.choose('a', [record(id, sentText, { manual: true })]);
+    assert.equal(reopened.node('message').value, '');
+  }
+
+  // 2. Restored pending + matching restored draft -> user edits textarea -> history confirms pending -> old draft cleared, user edit preserved.
+  {
+    const key = 'claude\0a', id = 'p-edit-2', sentText = 'Sent text', editedDraft = 'Updated follow-up';
+    const store = makeStorage({ drafts: [[key, sentText]], pending: [[key, { id, message: sentText, phase: 'sending' }]] });
+    const h = await live(harness('', { storage: store.storage }));
+
+    await h.choose('a', []);
+    type(h, editedDraft);
+    await checkHistoryOnly(h, [record(id, sentText, { manual: true })]);
+    assert.equal(h.node('message').value, editedDraft);
+    assert.equal(store.values.size, 0, 'matching old draft must be removed from sessionStorage even after composer edit');
+  }
+
+  // 3. A second panel's newer draft saved to sessionStorage for the same key is preserved when consuming the first panel's restored draft.
+  {
+    const key = 'claude\0a', id = 'p-edit-3', sentText = 'Sent text', oldDraft = 'Panel 1 old draft', panel2Draft = 'Panel 2 newer draft';
+    const store = makeStorage({ drafts: [[key, oldDraft]], pending: [[key, { id, message: sentText, phase: 'sending' }]] });
+    const h = await live(harness('', { storage: store.storage }));
+
+    await h.choose('a', []);
+    type(h, 'Panel 1 edit');
+    store.storage.setItem('bridge:frozen-drafts:codex-owner', JSON.stringify({
+      drafts: [[key, panel2Draft]],
+      pending: [[key, { id, message: sentText, phase: 'sending' }]],
+    }));
+
+    await checkHistoryOnly(h, [record(id, sentText, { manual: true })]);
+    assert.deepEqual(store.read(), { drafts: [[key, panel2Draft]], pending: [] }, 'newer draft saved by another panel must not be deleted');
+  }
+});
+
+test('R5-P2#5: retrying a recorded failed message displays Sending… instead of Not sent while in-flight', async () => {
+  const h = await live();
+  await h.choose('a', []);
+  type(h, 'Retry status check');
+  h.node('composer').dispatch('submit');
+  await flush();
+
+  // Attempt 1: recorded failure in ledger.
+  const first = h.requests('panel_send').at(-1);
+  const id = first.message.params.arguments.message_id;
+  h.reply(first, {
+    delivery: delivery(id, 'Retry status check', { status: 'failed' }),
+    manual: true,
+    notice_status: 'pending',
+    outcome: { delivered: false, reason: 'target_unavailable', retry: 'after_fix' },
+  });
+  await flush();
+
+  // Sync history so cache.rows and cache.index hold the recorded failed row.
+  h.intervals[0]();
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), launcher());
+  await flush();
+  h.reply(h.requests('panel_history').at(-1), {
+    session_id: 'a',
+    messages: [record(id, 'Retry status check', { status: 'failed', manual: true })],
+    has_more: false,
+    next_cursor: null,
+    warnings: [],
+  });
+  await flush();
+  assert.match(h.node('timeline').textContent, /Not sent/);
+
+  // Attempt 2: click Retry this text and check while panel_send is STILL in-flight!
+  timelineButton(h, 'Retry this text').dispatch('click');
+  await flush();
+  const second = h.requests('panel_send').at(-1);
+  assert.equal(second.message.params.arguments.message_id, id);
+  assert.equal(second.message.params.arguments.retry_failed, true);
+
+  const rows = descendants(h.node('timeline')).filter(node => node.className === 'message-row outgoing');
+  assert.equal(rows.length, 1, 'retrying a recorded failure must overlay the existing row without duplicating it');
+  assert.match(rows[0].textContent, /Sending…/, 'in-flight retry must display Sending…');
+  assert.doesNotMatch(rows[0].textContent, /Not sent/, 'in-flight retry must not display Not sent');
+  const meta = descendants(rows[0]).find(node => node.className.startsWith('message-meta'));
+  assert.doesNotMatch(meta.className, /\bfailed\b/);
+
+  // Settling the retry transitions cleanly to Handed to Claude Code.
+  h.reply(second, {
+    delivery: delivery(id, 'Retry status check', { status: 'submitted', manual: true }),
+    manual: true,
+    notice_status: 'submitted',
+    outcome: { delivered: true, reason: 'submitted', retry: 'no' },
+  });
+  await flush();
+  assert.match(h.node('timeline').textContent, /Handed to Claude Code/);
+  assert.doesNotMatch(h.node('timeline').textContent, /Not sent|Sending…/);
+});
+
+test('R5-P2#6: #demo includes OpenCode provider and chat, and bridge SVG icons represent all 4 registered providers', async () => {
+  // 1. #demo mode exposes OpenCode in provider filters and demo chats.
+  const d = harness('#demo');
+  await flush();
+  await d.bootstrap;
+
+  const filters = d.node('provider-filters');
+  assert.equal(filters.hidden, false);
+  assert.deepEqual(filters.children.map(p => p.textContent), ['All', 'Claude', 'Antigravity', 'OpenCode']);
+  const ocPill = filters.children.find(p => p.dataset.filterApp === 'opencode');
+  assert.ok(ocPill);
+  const ocDot = descendants(ocPill).find(n => n.className === 'app-dot');
+  assert.equal(ocDot.style.backgroundColor, '#10B981');
+
+  ocPill.dispatch('click');
+  assert.deepEqual(d.node('chat-list').children.map(n => [n.dataset.app, n.dataset.sessionId]), [['opencode', 'demo-oc-chat']]);
+  d.node('chat-list').children[0].dispatch('click');
+  await flush();
+  assert.equal(d.node('composer-dest').textContent, 'To “OpenCode bridge session” in OpenCode');
+  assert.ok(bubbles(d).length >= 2);
+  type(d, 'OpenCode demo reply');
+  d.node('composer').dispatch('submit');
+  await flush();
+  assert.equal(d.outgoing.length, 0);
+  assert.ok(bubbles(d).some(n => n.textContent === 'OpenCode demo reply'));
+
+  // 2. Both light and dark bridge SVG icons preserve dimensions/viewBox/accents and include OpenCode (#10B981).
+  const lightSvg = fs.readFileSync(new URL('../assets/bridge.svg', import.meta.url), 'utf8');
+  const darkSvg = fs.readFileSync(new URL('../assets/bridge-dark.svg', import.meta.url), 'utf8');
+  for (const [label, svg] of [['bridge.svg', lightSvg], ['bridge-dark.svg', darkSvg]]) {
+    assert.match(svg, /width="64" height="64" viewBox="0 0 64 64"/, `${label} must preserve 64x64 viewBox`);
+    assert.doesNotMatch(svg, /currentColor/, `${label} must not use currentColor`);
+    assert.match(svg, /#DF7F5F/, `${label} must include Claude accent`);
+    assert.match(svg, /#FFF9F1/, `${label} must include Claude glyph fill`);
+    assert.match(svg, /#4E4BFF/, `${label} must include Codex accent`);
+    assert.match(svg, /#2F80FF/, `${label} must include Antigravity accent`);
+    assert.match(svg, /#10B981/, `${label} must include OpenCode accent`);
+  }
+  assert.match(lightSvg, /stroke="#0F172A"/);
+  assert.match(darkSvg, /stroke="#FFFFFF" stroke-opacity="0\.16"/);
+});

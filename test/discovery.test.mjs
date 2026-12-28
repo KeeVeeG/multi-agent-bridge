@@ -472,13 +472,22 @@ test('R2-C5#2: registryStatSnapshot uses bigint lstat and distinguishes 64-bit N
   }
 });
 
-test('R2-C5#3: callerSessionId never blocks on Atomics.wait retries, and nativeRecords shares one bounded retry budget across locked files', async t => {
+test('R2-C5#3 / R5-P2#3: callerSessionId bounds transient retries cleanly (0ms on ENOENT, <=60ms on EPERM/truncated), and nativeRecords shares one bounded retry budget across locked files', async t => {
   const setup = await callerFixture(t, 'cli');
   const recordFile = path.join(setup.registryDir, `${setup.record.pid}.json`);
   const transientCode = process.platform === 'win32' ? 'EPERM' : 'EBUSY';
 
-  // 1. callerSessionId fails fast in 1 attempt (0ms Atomics.wait) on transient sharing violation & truncated JSON!
-  const waits = t.mock.method(Atomics, 'wait', () => assert.fail('callerSessionId blocked on a registry retry'));
+  // 1a. Missing registration returns null immediately with zero Atomics.wait.
+  {
+    const waits = t.mock.method(Atomics, 'wait', () => assert.fail('callerSessionId must not wait on ENOENT'));
+    try {
+      const id = callerSessionId({ registryDir: setup.registryDir, parentPid: 999_999 });
+      assert.equal(id, null);
+      assert.equal(waits.mock.callCount(), 0);
+    } finally { waits.mock.restore(); }
+  }
+
+  // 1b. Transient sharing violation and fresh truncated JSON stay strictly bounded within the short 60ms budget (never blocking for 600ms).
   {
     let opens = 0;
     const origOpen = fs.openSync;
@@ -489,11 +498,12 @@ test('R2-C5#3: callerSessionId never blocks on Atomics.wait retries, and nativeR
       }
       return origOpen.call(fs, file, ...rest);
     });
+    const started = performance.now();
     try {
       const id = callerSessionId({ registryDir: setup.registryDir, parentPid: setup.record.pid });
       assert.equal(id, null);
-      assert.equal(opens, 1, 'callerSessionId must not retry transient errors on MCP stdio');
-      assert.equal(waits.mock.callCount(), 0);
+      assert.ok(opens >= 2, 'callerSessionId should retry brief transient Windows sharing errors');
+      assert.ok(performance.now() - started < 300, 'callerSessionId retry budget must remain strictly bounded well below 600ms');
     } finally { mock.mock.restore(); }
   }
   {
@@ -505,18 +515,17 @@ test('R2-C5#3: callerSessionId never blocks on Atomics.wait retries, and nativeR
       if (file === recordFile) opens++;
       return origOpen.call(fs, file, ...rest);
     });
+    const started = performance.now();
     try {
       const id = callerSessionId({ registryDir: setup.registryDir, parentPid: setup.record.pid });
       assert.equal(id, null);
-      assert.equal(opens, 1, 'callerSessionId must not retry fresh truncated JSON on MCP stdio');
-      assert.equal(waits.mock.callCount(), 0);
+      assert.ok(opens >= 2, 'callerSessionId should briefly retry fresh truncated JSON rewrites');
+      assert.ok(performance.now() - started < 300, 'callerSessionId truncated-JSON retry budget must remain strictly bounded');
     } finally {
       mock.mock.restore();
       fs.writeFileSync(recordFile, fullText);
     }
   }
-
-  waits.mock.restore();
   // 2. nativeRecords scanning 6 permanently locked files shares ONE ~600ms retry budget instead of 6 * 600ms = 3600ms!
   const lockedFiles = new Map();
   for (let i = 1; i <= 6; i++) {

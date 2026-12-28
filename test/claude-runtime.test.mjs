@@ -3,6 +3,8 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -12,9 +14,9 @@ import { performance } from 'node:perf_hooks';
 import { claudeProvider } from '../lib/providers/index.mjs';
 import { readProcessStart, stopProcessProbe, testing, verifyClaudeProcess } from '../lib/providers/claude/process.mjs';
 import { listClaudeConversations } from '../lib/providers/claude/history.mjs';
-import { canonicalClaudeSocket, resolveClaudeCaller, resolveClaudeSession, sendToClaude, verifiedClaudeSessions } from '../lib/providers/claude/sessions.mjs';
+import { callerSessionId, canonicalClaudeSocket, resolveClaudeCaller, resolveClaudeSession, sendToClaude, verifiedClaudeSessions } from '../lib/providers/claude/sessions.mjs';
 import { pinnedPowerShellPath } from '../lib/child-env.mjs';
-import { inquire, startCall } from '../lib/call-time.mjs';
+import { CallDeadlineError, inquire, startCall } from '../lib/call-time.mjs';
 import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { mockPipe, nativeFixture } from './native-helpers.mjs';
 
@@ -709,4 +711,268 @@ test('R3-C5#1: resolveClaudeCaller reports reason=access_denied and emits access
     .find(e => e.comp === 'claude' && e.phase === 'process_probe' && e.ok === false);
   assert.equal(unreadableEvent?.reason, 'caller_invalid');
   assert.equal(unreadableEvent?.detail, 'caller_unreadable');
+});
+
+test('R5-P2-1: claudeProvider.doctor strips imperative repair verbs on target_busy/target_unverified while preserving observational inconclusive notes', {
+  skip: !['win32', 'darwin'].includes(process.platform) && 'Native Claude process identity supports Windows and macOS.',
+}, async t => {
+  const REPAIR_VERBS = /\b(?:retry|check|run|restart|reload|reopen|select|update|ask|open|start|upgrade|unset|disable|set)\b/i;
+  const fixture = await nativeFixture(t);
+  const registryDir = path.join(fixture.root, 'sessions');
+  fs.mkdirSync(registryDir, { recursive: true });
+  const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
+  const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+  const pipePath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\LOCAL\\r5-p2-1-${randomUUID().replaceAll('-', '')}`
+    : `/tmp/r5-p2-1-${randomUUID().slice(0, 12)}.sock`;
+  const sessionId = randomUUID();
+  const recordPath = path.join(registryDir, `${process.pid}.json`);
+  const writeReg = () => {
+    fs.writeFileSync(recordPath, JSON.stringify({
+      pid: process.pid,
+      sessionId,
+      entrypoint: 'cli',
+      procStart,
+      pidDomain,
+      messagingSocketPath: pipePath,
+      cwd: fixture.cwd,
+      name: 'Doctor Fact Session',
+      status: 'idle',
+    }));
+    const keyHash = createHash('sha256').update(canonicalClaudeSocket(pipePath)).digest('hex');
+    fs.writeFileSync(path.join(registryDir, `${process.pid}.${keyHash}.key`), JSON.stringify({
+      peerToken: '7'.repeat(32),
+      [process.platform === 'win32' ? 'procStartFt' : 'procStart']: procStart,
+      pidDomain,
+    }));
+  };
+  writeReg();
+
+  const healthyProbe = async () => ({ start: procStart });
+
+  // 1. target_busy (EBUSY from connect): strips "Retry the same call." from claude_inbox.detail.
+  {
+    const mock = t.mock.method(net, 'connect', () => {
+      const sock = Object.assign(new EventEmitter(), { destroy() {} });
+      queueMicrotask(() => sock.emit('error', Object.assign(new Error('busy'), { code: 'EBUSY' })));
+      return sock;
+    });
+    syncBuiltinESMExports();
+    try {
+      const res = await claudeProvider.doctor({ processProbe: healthyProbe }, { registryDir }, {});
+      const check = res.checks.find(c => c.name === 'claude_inbox');
+      assert.equal(check.status, 'warning');
+      assert.equal(check.reason, 'target_unverified');
+      assert.equal(check.detail, 'The registered Claude inbox is busy.');
+      assert.doesNotMatch(check.detail, REPAIR_VERBS);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  }
+
+  // 2. target_unverified from transient process probe failure: strips "Retry the same call." from claude_inbox.detail.
+  {
+    const res = await claudeProvider.doctor(
+      { processProbe: async () => { throw Object.assign(new Error('probe timeout'), { transient: true }); } },
+      { registryDir },
+      {},
+    );
+    const check = res.checks.find(c => c.name === 'claude_inbox');
+    assert.equal(check.status, 'warning');
+    assert.equal(check.reason, 'target_unverified');
+    assert.equal(check.detail, 'Could not verify the registered Claude Code conversation in time.');
+    assert.doesNotMatch(check.detail, REPAIR_VERBS);
+  }
+
+  // 3. target_unverified from unreadable registration on reread: strips "Check access and retry." from claude_inbox.detail.
+  {
+    const origOpen = fs.openSync;
+    let recordOpens = 0;
+    const mock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+      if (file === recordPath && ++recordOpens >= 2) {
+        throw Object.assign(new Error('reread io error'), { code: 'EIO' });
+      }
+      return origOpen.call(fs, file, ...rest);
+    });
+    try {
+      const res = await claudeProvider.doctor({ processProbe: healthyProbe }, { registryDir }, {});
+      const check = res.checks.find(c => c.name === 'claude_inbox');
+      assert.equal(check.status, 'warning');
+      assert.equal(check.reason, 'target_unverified');
+      assert.equal(check.detail, 'Could not verify the Claude registration on reread.');
+      assert.doesNotMatch(check.detail, REPAIR_VERBS);
+    } finally {
+      mock.mock.restore();
+    }
+  }
+
+  // 4. Observational inconclusive trailing sentence ("Its availability is inconclusive.") is preserved!
+  {
+    const mock = t.mock.method(net, 'connect', () => Object.assign(new EventEmitter(), { destroy() {} }));
+    syncBuiltinESMExports();
+    try {
+      const res = await claudeProvider.doctor({ processProbe: healthyProbe }, { registryDir }, { budgetMs: 3000 });
+      const check = res.checks.find(c => c.name === 'claude_inbox');
+      assert.equal(check.status, 'warning');
+      assert.equal(check.reason, 'target_unverified');
+      assert.equal(check.detail, 'A Claude inbox did not accept a local connection in time. Its availability is inconclusive.');
+      assert.doesNotMatch(check.detail, REPAIR_VERBS);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  }
+});
+
+test('R5-P2-3: callerSessionId survives transient sharing/rename races within its short budget and returns null immediately on missing or stale corrupt files', async t => {
+  const fixture = await nativeFixture(t);
+  const registryDir = path.join(fixture.root, 'sessions');
+  fs.mkdirSync(registryDir, { recursive: true });
+  const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
+  const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+  const pipePath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\LOCAL\\r5-p2-3-${randomUUID().replaceAll('-', '')}`
+    : `/tmp/r5-p2-3-${randomUUID().slice(0, 12)}.sock`;
+  const sessionId = randomUUID();
+  const recordPath = path.join(registryDir, `${process.pid}.json`);
+  const validJson = JSON.stringify({
+    pid: process.pid,
+    sessionId,
+    entrypoint: 'cli',
+    procStart,
+    pidDomain,
+    messagingSocketPath: pipePath,
+    cwd: fixture.cwd,
+    name: 'Caller Session',
+  });
+  fs.writeFileSync(recordPath, validJson);
+
+  // 1. Transient sharing error (EPERM on win32 / EBUSY on POSIX) succeeds within short budget.
+  const transientCode = process.platform === 'win32' ? 'EPERM' : 'EBUSY';
+  {
+    const origOpen = fs.openSync;
+    let attempts = 0;
+    const mock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+      if (file === recordPath && ++attempts <= 2) {
+        throw Object.assign(new Error('transient lock'), { code: transientCode });
+      }
+      return origOpen.call(fs, file, ...rest);
+    });
+    try {
+      const started = performance.now();
+      const got = callerSessionId({ registryDir, parentPid: process.pid });
+      const elapsed = performance.now() - started;
+      assert.equal(got, sessionId);
+      assert.equal(attempts, 3);
+      assert.ok(elapsed < 500, `expected short bounded retry, took ${elapsed}ms`);
+    } finally {
+      mock.mock.restore();
+    }
+  }
+
+  // 2. Transient atomic rename race (ENOENT on openSync after lstatSync observed the file) succeeds!
+  {
+    const origOpen = fs.openSync;
+    let attempts = 0;
+    const mock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+      if (file === recordPath && ++attempts === 1) {
+        throw Object.assign(new Error('transient rename gap'), { code: 'ENOENT' });
+      }
+      return origOpen.call(fs, file, ...rest);
+    });
+    try {
+      const got = callerSessionId({ registryDir, parentPid: process.pid });
+      assert.equal(got, sessionId);
+      assert.equal(attempts, 2);
+    } finally {
+      mock.mock.restore();
+    }
+  }
+
+  // 3. Missing file (ENOENT on initial lstatSync) returns null immediately with zero retries / zero Atomics.wait!
+  {
+    const waits = t.mock.method(Atomics, 'wait', () => assert.fail('missing file must not wait'));
+    let openCalls = 0;
+    const origOpen = fs.openSync;
+    const openMock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+      openCalls++;
+      return origOpen.call(fs, file, ...rest);
+    });
+    try {
+      const got = callerSessionId({ registryDir, parentPid: 2_147_483_644 });
+      assert.equal(got, null);
+      assert.equal(openCalls, 0);
+      assert.equal(waits.mock.callCount(), 0);
+    } finally {
+      openMock.mock.restore();
+      waits.mock.restore();
+    }
+  }
+
+  // 4. Stale corrupt JSON file (mtime > 2s old) returns null immediately with zero retries / zero Atomics.wait!
+  {
+    fs.writeFileSync(recordPath, '{"pid":');
+    const staleDate = new Date(Date.now() - 10_000);
+    fs.utimesSync(recordPath, staleDate, staleDate);
+    const waits = t.mock.method(Atomics, 'wait', () => assert.fail('stale corrupt file must not wait'));
+    let opens = 0;
+    const origOpen = fs.openSync;
+    const openMock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+      if (file === recordPath) opens++;
+      return origOpen.call(fs, file, ...rest);
+    });
+    try {
+      const got = callerSessionId({ registryDir, parentPid: process.pid });
+      assert.equal(got, null);
+      assert.equal(opens, 1);
+      assert.equal(waits.mock.callCount(), 0);
+    } finally {
+      openMock.mock.restore();
+      waits.mock.restore();
+      fs.writeFileSync(recordPath, validJson);
+    }
+  }
+});
+
+test('R5-P2-5: verifiedClaudeSessions, resolveClaudeSession, and resolveClaudeCaller throw immediately on stopped signals without disk I/O', async t => {
+  const fixture = await nativeFixture(t);
+  const registryDir = path.join(fixture.root, 'sessions');
+  fs.mkdirSync(registryDir, { recursive: true });
+
+  const abortedAc = new AbortController();
+  abortedAc.abort();
+  const expiredCall = startCall({ deadlineMs: 0, startedAt: performance.now() - 10 });
+  t.after(() => expiredCall.dispose());
+
+  let diskOps = 0;
+  const origLstat = fs.lstatSync;
+  const origReaddir = fs.readdirSync;
+  const origOpen = fs.openSync;
+  t.mock.method(fs, 'lstatSync', (...args) => { diskOps++; return origLstat.apply(fs, args); });
+  t.mock.method(fs, 'readdirSync', (...args) => { diskOps++; return origReaddir.apply(fs, args); });
+  t.mock.method(fs, 'openSync', (...args) => { diskOps++; return origOpen.apply(fs, args); });
+  const neverProbe = () => assert.fail('probe must not be invoked on stopped signal');
+
+  for (const [label, signal, checkErr] of [
+    ['aborted', abortedAc.signal, err => err.name === 'AbortError' && err.code === 'ABORT_ERR'],
+    ['expired', expiredCall.signal, err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline'],
+  ]) {
+    await assert.rejects(
+      verifiedClaudeSessions({ registryDir, signal, probe: neverProbe }),
+      checkErr,
+      `verifiedClaudeSessions (${label})`,
+    );
+    await assert.rejects(
+      resolveClaudeSession(randomUUID(), { registryDir, signal, probe: neverProbe }),
+      checkErr,
+      `resolveClaudeSession (${label})`,
+    );
+    await assert.rejects(
+      resolveClaudeCaller({ registryDir, parentPid: process.pid, signal, probe: neverProbe }),
+      checkErr,
+      `resolveClaudeCaller (${label})`,
+    );
+  }
+  assert.equal(diskOps, 0, 'entry throwIfStopped must avoid all synchronous disk I/O');
 });

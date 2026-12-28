@@ -206,12 +206,15 @@ function validatePublicationMetadata(manifest) {
   }
 }
 
+export const LOG_CONFIG_PATTERN = /^(off|error|warn|info|debug)(,stderr)?$/i;
+
 function isAllowedPinnedEnvEntry(key, value) {
   if ((!LOCAL_CONFIG_ENV_VARS.includes(key) && !PINNED_CONFIG_ENV_VARS.includes(key)) ||
       typeof value !== 'string' || value.includes('${') || /[\r\n\0]/.test(value)) return false;
   if (key === 'MULTI_AGENT_BRIDGE_OPENCODE_URL' && value) {
     try { validateLoopbackUrl(value); } catch { return false; }
   }
+  if (key === 'MULTI_AGENT_BRIDGE_LOG' && !LOG_CONFIG_PATTERN.test(value)) return false;
   return key !== 'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME' || !value.includes(':');
 }
 

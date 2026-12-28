@@ -1243,3 +1243,93 @@ test('R3-C4-P2#2: retry_failed: true surfaces lock, storage, deadline, and cance
     }
   });
 });
+
+test('R5-P1-2: panel_send and panel_retry_notice classify pre-write DESKTOP_TIMEOUT as route_unverified and ENDPOINT_GONE as route_unavailable while keeping post-write timeout uncertain', windowsOnly, async t => {
+  // 1. ENDPOINT_GONE on panel_send and panel_retry_notice records notice_reason: 'route_unavailable' (not 'internal_error').
+  await t.test('ENDPOINT_GONE on panel_send and panel_retry_notice', async sub => {
+    const f = await setup(sub);
+    await f.codex.close();
+    const sent = await executeBridgeTool('panel_send', f.args, f.context);
+    assert.equal(sent.delivery.status, 'submitted');
+    assert.equal(sent.notice_status, 'failed');
+    assert.equal(sent.notice_retryable, true);
+    assert.deepEqual(sent.notice_outcome, { delivered: false, retry: 'after_fix', reason: 'route_unavailable' });
+    assert.equal(readShadow(f).notice_reason, 'route_unavailable');
+    assert.equal(userFrames(f.claude).length, 1);
+
+    const retried = await executeBridgeTool('panel_retry_notice', {
+      session_id: f.args.session_id,
+      message_id: f.args.message_id,
+    }, f.context);
+    assert.equal(retried.delivery.status, 'submitted');
+    assert.equal(retried.notice_status, 'failed');
+    assert.equal(retried.notice_retryable, true);
+    assert.deepEqual(retried.notice_outcome, { delivered: false, retry: 'after_fix', reason: 'route_unavailable' });
+    assert.equal(readShadow(f).notice_reason, 'route_unavailable');
+    assert.equal(userFrames(f.claude).length, 1);
+  });
+
+  // 2. Pre-write DESKTOP_TIMEOUT (elapsed >= timeoutMs after tools/list) on panel_send and panel_retry_notice
+  //    records notice_reason: 'route_unverified' (not 'internal_error').
+  await t.test('pre-write DESKTOP_TIMEOUT on panel_send and panel_retry_notice', async sub => {
+    const f = await setup(sub);
+    const normal = performance.now.bind(performance);
+    let shift = 0;
+    sub.mock.method(performance, 'now', () => normal() + shift);
+    // Replace codex pipe with one that advances monotonic clock past sendToCodex's 30s budget during tools/list
+    // while leaving >5s before the 55s call deadline so settle() runs cleanly.
+    const slowCatalogPipe = await mockPipe(sub, {
+      framed: true,
+      onMessage(message, socket) {
+        if (message.method === 'tools/list') {
+          shift += 31_000;
+          socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, result: { tools: [messageTool] } }));
+          return;
+        }
+        assert.fail(`pre-write DESKTOP_TIMEOUT must not write ${message.method}`);
+      },
+    });
+    const ctx = {
+      ...f.context,
+      env: { ...f.context.env, CODEX_APP_TOOLS_PIPE_PATH: slowCatalogPipe.pipePath },
+    };
+    const sent = await executeBridgeTool('panel_send', f.args, ctx);
+    assert.equal(sent.delivery.status, 'submitted');
+    assert.equal(sent.notice_status, 'failed');
+    assert.equal(sent.notice_retryable, true);
+    assert.deepEqual(sent.notice_outcome, { delivered: false, retry: 'same_id', reason: 'route_unverified' });
+    assert.equal(readShadow(f).notice_reason, 'route_unverified');
+    assert.equal(userFrames(f.claude).length, 1);
+
+    // Retry also hits pre-write DESKTOP_TIMEOUT and preserves notice_reason: 'route_unverified'.
+    shift = 0;
+    const retried = await executeBridgeTool('panel_retry_notice', {
+      session_id: f.args.session_id,
+      message_id: f.args.message_id,
+    }, ctx);
+    assert.equal(retried.delivery.status, 'submitted');
+    assert.equal(retried.notice_status, 'failed');
+    assert.equal(retried.notice_retryable, true);
+    assert.deepEqual(retried.notice_outcome, { delivered: false, retry: 'same_id', reason: 'route_unverified' });
+    assert.equal(readShadow(f).notice_reason, 'route_unverified');
+    assert.equal(userFrames(f.claude).length, 1);
+  });
+
+  // 3. Post-write DESKTOP_TIMEOUT preserves deliveryUnknown precedence -> notice_status: 'uncertain' / 'delivery_unconfirmed'.
+  await t.test('post-write DESKTOP_TIMEOUT stays delivery_unconfirmed', async sub => {
+    const ac = new AbortController();
+    const f = await setup(sub, {
+      onNotice() {
+        ac.abort(Object.assign(new Error('attempt timeout'), { code: 'ATTEMPT_TIMEOUT' }));
+        return false;
+      },
+    });
+    const sent = await executeBridgeTool('panel_send', f.args, { ...f.context, signal: ac.signal });
+    assert.equal(sent.delivery.status, 'submitted');
+    assert.equal(sent.notice_status, 'uncertain');
+    assert.equal(sent.notice_retryable, false);
+    assert.deepEqual(sent.notice_outcome, { delivered: 'unknown', retry: 'inspect', reason: 'delivery_unconfirmed' });
+    assert.equal(readShadow(f).notice_reason, 'delivery_unconfirmed');
+    assert.equal(f.notices.length, 1);
+  });
+});

@@ -1541,7 +1541,7 @@ test('v2.1.1: knownRootIds-first, caller-hook seeding, foreground cap, timeoutBa
     remaining = step.remaining;
   }
   assert.ok(totalBackfillScanned >= 10, `expected backfill to classify remaining uncached files, scanned ${totalBackfillScanned}`);
-  assert.equal(idleChecks, totalBackfillScanned, 'backfill must invoke waitForIdle once before each RPC');
+  assert.ok(idleChecks >= totalBackfillScanned, `backfill must invoke waitForIdle before scan chunks and each RPC (got ${idleChecks}, scanned ${totalBackfillScanned})`);
   assert.equal(listState.knownRootIds.has(unseededDeepRoot), true, 'backfill must discover deep unseeded root');
   assert.equal(listState.subagentIds.size, 72, 'backfill must classify all 40 + 30 + 2 subagents');
 

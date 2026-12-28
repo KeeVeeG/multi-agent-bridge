@@ -72,6 +72,7 @@ function registryLocation(registryDir) {
 }
 
 const REGISTRY_RETRY_MS = 600;
+const CALLER_SESSION_RETRY_MS = 60;
 const REGISTRY_JSON_RETRY_MS = 200;
 const REGISTRY_JSON_STALE_MTIME_MS = 2_000;
 const REGISTRY_RETRY_STEP_MS = 10;
@@ -400,6 +401,7 @@ function readEndpoint(directory, record, role, changedMessage) {
  * and sends, never copied into bridge configuration or included in diagnostics.
  */
 export async function resolveClaudeSession(sessionId, { registryDir, signal, probe } = {}) {
+  throwIfStopped(signal);
   if (typeof sessionId !== 'string' || !sessionId.trim()) throw failure('An explicit Claude session ID is required.', 'invalid_argument');
   let directory;
   try { directory = registryLocation(registryDir); } catch (error) {
@@ -449,6 +451,7 @@ async function selectEndpoint(directory, records, { signal, probe, connect, skip
 // One scan for all groups; never advertise a PID registration as a verified inbox. The
 // connectivity probe sends no authentication or message and cannot test the receiver's policy.
 export async function verifiedClaudeSessions({ registryDir, signal, probe, skipPid, known, firstOnly = false, budgetMs = 8000 } = {}) {
+  throwIfStopped(signal);
   const sessions = [], issues = [];
   const details = {};
   let directory, records, candidates = 0;
@@ -471,7 +474,9 @@ export async function verifiedClaudeSessions({ registryDir, signal, probe, skipP
   candidates = groups.size;
   const groupLastActive = group => group.reduce((max, record) => Math.max(max, lastActive(record)), 0);
   const orderedGroups = [...groups.values()].sort((left, right) => groupLastActive(right) - groupLastActive(left));
-  const budget = startCall({ cancelSignal: signal, deadlineMs: Math.min(remainingMs(signal), budgetMs) });
+  throwIfStopped(signal);
+  const ownBudget = remainingMs(signal) > budgetMs;
+  const budget = ownBudget ? startCall({ cancelSignal: signal, deadlineMs: budgetMs }) : { signal, dispose() {} };
   try {
     for (const group of orderedGroups) {
       try {
@@ -533,6 +538,7 @@ function callerDirectory(registryDir) {
  */
 export async function resolveClaudeCaller({ registryDir, parentPid = process.ppid,
   socketPath = process.env.CLAUDE_CODE_MESSAGING_SOCKET, signal, probe } = {}) {
+  throwIfStopped(signal);
   const emitCallerProbeFail = (reason, detail) => {
     if (currentTraceId()) {
       diagEvent({ comp: 'claude', phase: 'process_probe', ok: false, reason, detail });
@@ -570,7 +576,11 @@ export async function resolveClaudeCaller({ registryDir, parentPid = process.ppi
 /** The conversation currently registered for this bridge's parent, read without any process check.
  * Used to notice that a queued call outlived the conversation that issued it (A201). */
 export function callerSessionId({ registryDir, parentPid = process.ppid } = {}) {
-  try { return knownRecord(registryLocation(registryDir), parentPid, { retry: false }).record?.sessionId ?? null; } catch { return null; }
+  try {
+    return knownRecord(registryLocation(registryDir), parentPid, { retry: true, budgetMs: CALLER_SESSION_RETRY_MS }).record?.sessionId ?? null;
+  } catch {
+    return null;
+  }
 }
 function checkToken(token) {
   if (typeof token !== 'string' || !token.trim() || token.length > 4096 || /[\r\n\0]/.test(token)) {

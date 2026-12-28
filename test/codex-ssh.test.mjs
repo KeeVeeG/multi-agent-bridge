@@ -445,3 +445,137 @@ test('R1-11: SSH preserves BRIDGE_DEADLINE and BRIDGE_OUTPUT_BUSY on pre-aborted
     assert.equal(fixture.requests.filter(r => r.method === 'turn/start').length, 1);
   }
 });
+
+test('R5-P1-1: SshRpc ignores stdin EPIPE so early SSH close preserves stderr diagnosis and tags non-close errors', async () => {
+  // 1. Early SSH exit with stdin EPIPE before stderr + close preserves ssh_auth_denied and ssh_host_key with nextAction.
+  for (const [label, stderrText, expectedReason, expectedAction] of [
+    [
+      'ssh_auth_denied',
+      'Permission denied (publickey,keyboard-interactive).\n',
+      'ssh_auth_denied',
+      'Check authorized noninteractive authentication for the selected alias.',
+    ],
+    [
+      'ssh_host_key',
+      'Host key verification failed.\n',
+      'ssh_host_key',
+      'Verify the configured host key with its operator.',
+    ],
+  ]) {
+    const spawnImpl = () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      const origWrite = child.stdin.write.bind(child.stdin);
+      child.stdin.write = (...args) => {
+        // Simulate EPIPE arriving on stdin before stderr finishes draining and close fires.
+        queueMicrotask(() => {
+          child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+          child.stderr.end(stderrText);
+          child.stderr.once('end', () => child.emit('close', 255));
+        });
+        return origWrite(...args);
+      };
+      return child;
+    };
+    await assert.rejects(
+      sendToCodex({
+        sshHostAlias: 'codex-test-host',
+        threadId: 'target-thread',
+        messageId: `epipe-${label}`,
+        message: 'hello',
+        spawnImpl,
+        timeoutMs: 1000,
+      }),
+      err => {
+        assert.equal(err.reason, expectedReason, `${label}: expected ${expectedReason}, got ${err.reason} (${err.message})`);
+        assert.equal(err.nextAction, expectedAction, `${label}: nextAction must be preserved`);
+        assert.doesNotMatch(err.message, /Could not write to the configured SSH proxy/);
+        return true;
+      },
+    );
+  }
+
+  // 2. Non-close spawn / stream I/O errors are tagged route_unavailable.
+  for (const [label, makeSpawn] of [
+    ['spawn error event', () => () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      queueMicrotask(() => child.emit('error', Object.assign(new Error('spawn /usr/bin/ssh ENOENT'), { code: 'ENOENT' })));
+      return child;
+    }],
+    ['missing stdio streams', () => () => {
+      const child = new EventEmitter();
+      child.kill = () => true;
+      return child;
+    }],
+    ['stdout error event', () => () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      queueMicrotask(() => child.stdout.emit('error', new Error('stream read failure')));
+      return child;
+    }],
+  ]) {
+    await assert.rejects(
+      sendToCodex({
+        sshHostAlias: 'codex-test-host',
+        threadId: 'target-thread',
+        messageId: `io-${label}`,
+        message: 'hello',
+        spawnImpl: makeSpawn(),
+        timeoutMs: 1000,
+      }),
+      err => {
+        assert.equal(err.reason, 'route_unavailable', `${label}: expected route_unavailable, got ${err.reason}`);
+        return true;
+      },
+    );
+  }
+
+  // 3. WebSocket handshake and frame violations are tagged protocol_incompatible.
+  const badHandshake = sshFixture({ handshake: 'invalid' });
+  await assert.rejects(
+    sendToCodex(options(badHandshake)),
+    err => err.reason === 'protocol_incompatible' && /handshake/i.test(err.message),
+  );
+
+  const badFrameSpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => true;
+    let pending = Buffer.alloc(0);
+    child.stdin.on('data', chunk => {
+      pending = Buffer.concat([pending, chunk]);
+      const end = pending.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      const headers = pending.subarray(0, end).toString();
+      const key = /Sec-WebSocket-Key: ([^\r]+)/i.exec(headers)?.[1];
+      const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+      child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      // Send a frame with reserved bits set (0xc1).
+      child.stdout.write(Buffer.from([0xc1, 0x00]));
+    });
+    return child;
+  };
+  await assert.rejects(
+    sendToCodex({
+      sshHostAlias: 'codex-test-host',
+      threadId: 'target-thread',
+      messageId: 'bad-frame',
+      message: 'hello',
+      spawnImpl: badFrameSpawn,
+      timeoutMs: 1000,
+    }),
+    err => err.reason === 'protocol_incompatible' && /frame/i.test(err.message),
+  );
+});

@@ -29,9 +29,9 @@ export function interruptedSend(record) {
   const age = Date.now() - record.createdAt;
   // A future date beside a live PID is a wall-clock rollback, not abandonment (R3D03): age it here. Once that
   // exact attempt has a monotonic first sight, civil time catching up to its date does not restart it (R4C05).
-  if (pid && Number.isFinite(age)) {
+  if (pid && Number.isFinite(age) && /^[a-f0-9]{64}$/.test(record.fingerprint ?? '')) {
     const key = legacyKey(record);
-    if (age < 0 || legacySeen.has(key)) return /^[a-f0-9]{64}$/.test(record.fingerprint ?? '') && legacyAge(key) > 60_000;
+    if (age < 0 || legacySeen.has(key)) return legacyAge(key) > 60_000;
   }
   return !Number.isFinite(age) || age < 0 || age > 60_000;
 }

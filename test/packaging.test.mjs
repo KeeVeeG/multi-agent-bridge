@@ -10,7 +10,7 @@ import { buildPackages, publishPackageOutputs, zipEntries } from '../scripts/pac
 import { runFixtureChild } from './fixture-child.mjs';
 import { basicAuthHeader, discoverOpenCodeRegistrations } from '../lib/providers/opencode/service.mjs';
 import { PLUGIN_NAME, PLUGIN_SCHEMA, MCP_SCHEMA, PORTABLE_RUNTIME_FILES, NATIVE_RUNTIME_FILES,
-  antigravitySidecarConfig, checkManifests, compatibilityFiles, opencodeMcpServerEntry, syncManifests, validateCanonical } from '../scripts/manifests.mjs';
+  antigravityPluginFiles, antigravitySidecarConfig, checkManifests, compatibilityFiles, opencodeMcpServerEntry, syncManifests, validateCanonical } from '../scripts/manifests.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const work = path.join(root, 'work');
@@ -763,5 +763,51 @@ test('opencodeMcpServerEntry accepts POSIX/Windows local absolute paths and reje
     'scripts/mcp.mjs',
   ]) {
     assert.throws(() => opencodeMcpServerEntry({ mcpScriptPath: invalid }), /local absolute/, `must reject ${invalid}`);
+  }
+});
+
+test('R5 P2-1: checkManifests, antigravityPluginFiles, and opencodeMcpServerEntry validate pinned MULTI_AGENT_BRIDGE_LOG', t => {
+  const { source } = copySource(t);
+  const manifest = JSON.parse(fs.readFileSync(path.join(source, 'plugin.json'), 'utf8'));
+  const baseMcp = JSON.parse(fs.readFileSync(path.join(source, 'mcp.json'), 'utf8'));
+  const mcpPath = path.join(source, 'mcp.json');
+
+  for (const valid of ['off', 'error', 'warn', 'info', 'debug', 'info,stderr', 'DEBUG,STDERR']) {
+    const mcp = structuredClone(baseMcp);
+    mcp.mcpServers[PLUGIN_NAME].env = { MULTI_AGENT_BRIDGE_LOG: valid };
+    fs.writeFileSync(mcpPath, json(mcp));
+    const checked = checkManifests(source, { checkNative: false, allowConfiguredSource: true });
+    assert.equal(checked.mcp.mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_LOG, valid);
+    const agFiles = antigravityPluginFiles(manifest, baseMcp, { envOverrides: { MULTI_AGENT_BRIDGE_LOG: valid } });
+    assert.equal(agFiles['mcp_config.json'].mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_LOG, valid);
+    const ocEntry = opencodeMcpServerEntry({
+      mcpScriptPath: '/opt/bridge/scripts/mcp.mjs',
+      env: { MULTI_AGENT_BRIDGE_LOG: valid },
+    });
+    assert.equal(ocEntry.environment.MULTI_AGENT_BRIDGE_LOG, valid);
+  }
+
+  for (const invalid of ['', '   ', 'verbose', 'debug,stdout', 'debug, stderr', ' debug ', 'info,stderr,extra', '${MULTI_AGENT_BRIDGE_LOG}', 'debug\n']) {
+    const mcp = structuredClone(baseMcp);
+    mcp.mcpServers[PLUGIN_NAME].env = { MULTI_AGENT_BRIDGE_LOG: invalid };
+    fs.writeFileSync(mcpPath, json(mcp));
+    assert.throws(
+      () => checkManifests(source, { checkNative: false, allowConfiguredSource: true }),
+      /Invalid local MCP environment/,
+      `checkManifests must reject ${JSON.stringify(invalid)}`,
+    );
+    assert.throws(
+      () => antigravityPluginFiles(manifest, baseMcp, { envOverrides: { MULTI_AGENT_BRIDGE_LOG: invalid } }),
+      /Invalid Antigravity MCP environment overrides/,
+      `antigravityPluginFiles must reject ${JSON.stringify(invalid)}`,
+    );
+    assert.throws(
+      () => opencodeMcpServerEntry({
+        mcpScriptPath: '/opt/bridge/scripts/mcp.mjs',
+        env: { MULTI_AGENT_BRIDGE_LOG: invalid },
+      }),
+      /Invalid OpenCode MCP environment/,
+      `opencodeMcpServerEntry must reject ${JSON.stringify(invalid)}`,
+    );
   }
 });

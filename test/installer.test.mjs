@@ -875,3 +875,78 @@ test('R4 P2-5: claude plugin marketplace add rollback uses selectsStage known_ma
     assert.equal(marketPresent, true);
   }
 });
+
+test('R5 P2-1: primary installer pins valid MULTI_AGENT_BRIDGE_LOG (case-normalized) and fails closed preflight on invalid values', async t => {
+  for (const [input, expected] of [['debug', 'debug'], ['  Info,StdErr  ', 'info,stderr']]) {
+    const { homeDir } = fixture(t);
+    const prepared = await main(['--claude', '--prepare-only'], {
+      homeDir,
+      env: { MULTI_AGENT_BRIDGE_LOG: input },
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+    });
+    const sourceMcp = JSON.parse(fs.readFileSync(path.join(prepared.destination, 'config', 'mcp-source.json'), 'utf8'));
+    assert.equal(sourceMcp.mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_LOG, expected);
+    assert.equal(stagedServer(prepared.destination, '.codex-plugin').env.MULTI_AGENT_BRIDGE_LOG, expected);
+    assert.equal(stagedServer(prepared.destination, '.claude-plugin').env.MULTI_AGENT_BRIDGE_LOG, expected);
+    assert.equal(
+      checkManifests(prepared.destination, { allowConfiguredSource: true }).mcp.mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_LOG,
+      expected,
+    );
+  }
+
+  for (const invalid of ['verbose', 'debug,stdout', 'debug, stderr', '   ', 'debug\n', '${MULTI_AGENT_BRIDGE_LOG}']) {
+    const { homeDir } = fixture(t);
+    await assert.rejects(
+      main(['--claude', '--prepare-only'], {
+        homeDir,
+        env: { MULTI_AGENT_BRIDGE_LOG: invalid },
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+      }),
+      /MULTI_AGENT_BRIDGE_LOG/,
+    );
+    assert.equal(fs.existsSync(path.join(homeDir, 'plugins')), false, `invalid ${JSON.stringify(invalid)} must fail preflight before creating ~/plugins`);
+  }
+});
+
+test('R5 P2-2: primary backup pruning uses removeVerifiedTree and preserves concurrent edit or added file during sharing retry', async t => {
+  for (const mode of ['edit-during-retry', 'added-file-enotempty']) {
+    const { homeDir, stagedBackups } = backupFixture(t);
+    const olderBackup = stagedBackups[0];
+    const unlink = fs.unlinkSync;
+    let preservedPath = null;
+    fs.unlinkSync = target => {
+      const resolved = path.resolve(String(target));
+      if (!preservedPath && resolved.startsWith(path.resolve(olderBackup) + path.sep)) {
+        if (mode === 'edit-during-retry' && resolved === path.resolve(olderBackup, 'scripts', 'mcp.mjs')) {
+          preservedPath = resolved;
+          fs.writeFileSync(preservedPath, 'edited during primary backup prune retry');
+          throw Object.assign(new Error('transient lock during primary backup prune'), { code: 'EBUSY' });
+        }
+        if (mode === 'added-file-enotempty') {
+          preservedPath = path.join(olderBackup, 'user-added.txt');
+          fs.writeFileSync(preservedPath, 'added during primary backup prune');
+        }
+      }
+      return unlink(target);
+    };
+    let prepared;
+    try {
+      prepared = await main(['--claude', '--prepare-only'], {
+        ...installationOptions(homeDir),
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true },
+      });
+    } finally {
+      fs.unlinkSync = unlink;
+    }
+
+    assert.equal(prepared.cleanupPending, true, `${mode}: pruning conflict must set cleanupPending`);
+    assert.ok(preservedPath && fs.existsSync(preservedPath), `${mode}: concurrent user change in pruned primary backup must be preserved`);
+    assert.equal(
+      fs.readFileSync(preservedPath, 'utf8'),
+      mode === 'edit-during-retry' ? 'edited during primary backup prune retry' : 'added during primary backup prune',
+    );
+  }
+});

@@ -6,7 +6,7 @@ import { readHistoryLedger } from './history-ledger-reader.mjs';
 import { failure, REASONS } from './outcome.mjs';
 import { manualMessageMatches, readManualPage, readManualRecords } from './manual-service.mjs';
 import { DEFAULT_PANEL_APP, getPeerProvider, PEER_PROVIDER_IDS, providerByLedgerThread } from './providers/index.mjs';
-import { throwIfAborted } from './call-time.mjs';
+import { remainingMs, throwIfAborted, throwIfStopped } from './call-time.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const MiB = 1024 * 1024;
@@ -81,7 +81,12 @@ function isValidPeerId(provider, id) {
   catch { return false; }
 }
 
-const checkCancellation = signal => throwIfAborted(signal, 'Bridge history request was cancelled.');
+function checkCancellation(signal) {
+  if (signal?.reason?.code === 'BRIDGE_DEADLINE' || signal?.reason?.code === 'BRIDGE_OUTPUT_BUSY' || (!signal?.aborted && remainingMs(signal) <= 0)) {
+    throwIfStopped(signal);
+  }
+  throwIfAborted(signal, 'Bridge history request was cancelled.');
+}
 
 const samePath = (left, right) => process.platform === 'win32'
   ? path.resolve(left).toLowerCase() === path.resolve(right).toLowerCase()

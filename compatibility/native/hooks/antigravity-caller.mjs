@@ -17,13 +17,20 @@ import {
   assertNotAntigravitySubagent,
   BRIDGE_SERVER_NAMES,
   callersDirPaths,
+  hasAntigravitySubagentMetadata,
   hashAntigravityArgs,
   normalizeBridgeToolName,
   recordAntigravityCaller,
   recordDeniedAntigravityCall,
 } from '../lib/providers/antigravity/caller.mjs';
-import { validateLoopbackAddress } from '../lib/providers/antigravity/client.mjs';
-import { computeLsKey, inspectAntigravityHostRegistrySync, readAntigravityHostPins } from '../lib/providers/antigravity/host.mjs';
+import { validateCsrfToken, validateLoopbackAddress } from '../lib/providers/antigravity/client.mjs';
+import {
+  claimAntigravityHostLsExitedOnce,
+  clearAntigravityHostLsExited,
+  computeLsKey,
+  inspectAntigravityHostRegistrySync,
+  readAntigravityHostPins,
+} from '../lib/providers/antigravity/host.mjs';
 
 const MAX_STDIN_BYTES = 2 * 1024 * 1024;
 const HOST_SCRIPT_URL = new URL('../scripts/antigravity-host.mjs', import.meta.url);
@@ -233,6 +240,7 @@ function maybeAutoStartHost({ stateDir, env, spawnImpl, now = Date.now() }) {
   let validLsAddress;
   try {
     validLsAddress = validateLoopbackAddress(trimmedLsAddress).address;
+    validateCsrfToken(csrfToken);
   } catch {
     return false;
   }
@@ -264,36 +272,43 @@ function maybeAutoStartHost({ stateDir, env, spawnImpl, now = Date.now() }) {
 
 function claimDeadHostNoticeOnce({ stateDir, now }) {
   const reg = inspectAntigravityHostRegistrySync({ stateDir });
-  if (!reg.exists || reg.live.length > 0 || reg.dead.length === 0) return false;
-  const deadGeneration = reg.dead[0].generation.toLowerCase();
+  if (reg.live.length > 0) return false;
   const { root, dir } = callersDirPaths(stateDir);
   if (!isPrivateRealDir(root)) return false;
-  try {
-    fs.mkdirSync(dir, { mode: 0o700 });
-  } catch (error) {
-    if (error.code !== 'EEXIST') return false;
-  }
-  if (!isPrivateRealDir(dir)) return false;
-  const markerName = `dead-host-${deadGeneration}.notified`;
-  const markerPath = path.join(dir, markerName);
-  try {
-    fs.writeFileSync(markerPath, `${now}\n`, { flag: 'wx', mode: 0o600 });
-  } catch {
-    // EEXIST means this dead-host generation was already notified; any other error fails open.
-    return false;
-  }
-  try {
-    for (const name of fs.readdirSync(dir)) {
-      if (name !== markerName && DEAD_HOST_MARKER_RE.test(name)) {
-        try { fs.unlinkSync(path.join(dir, name)); } catch { /* ignore */ }
-      }
+  if (reg.exists && reg.dead.length > 0) {
+    const deadGeneration = reg.dead[0].generation.toLowerCase();
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 });
+    } catch (error) {
+      if (error.code !== 'EEXIST') return false;
     }
-  } catch { /* best-effort cleanup of older dead-host markers */ }
-  return true;
+    if (!isPrivateRealDir(dir)) return false;
+    const markerName = `dead-host-${deadGeneration}.notified`;
+    const markerPath = path.join(dir, markerName);
+    try {
+      fs.writeFileSync(markerPath, `${now}\n`, { flag: 'wx', mode: 0o600 });
+    } catch {
+      // EEXIST means this dead-host generation was already notified; any other error fails open.
+      return false;
+    }
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (name !== markerName && DEAD_HOST_MARKER_RE.test(name)) {
+          try { fs.unlinkSync(path.join(dir, name)); } catch { /* ignore */ }
+        }
+      }
+    } catch { /* best-effort cleanup of older dead-host markers */ }
+    clearAntigravityHostLsExited(stateDir);
+    return true;
+  }
+  return claimAntigravityHostLsExitedOnce({ stateDir });
 }
 
 function isSubagentHookPayload(payload, conversationId) {
   const id = typeof conversationId === 'string' ? conversationId.trim() : '';
+  if (!id && (hasAntigravitySubagentMetadata(payload) || hasAntigravitySubagentMetadata(payload.metadata))) {
+    return true;
+  }
   try {
     assertNotAntigravitySubagent(payload, id);
     assertNotAntigravitySubagent(payload.metadata, id);
@@ -378,14 +393,7 @@ export async function runAntigravityCallerHook({
               }
             }
 
-            if (shouldRecord && isSubagentPayload) {
-              if (typeof toolCallId === 'string' && toolCallId.trim()) {
-                stage = 'state_dir';
-                hookStateDir = resolveHookStateDir(env, getPinned);
-                stage = 'record_failed';
-                recordDeniedAntigravityCall({ stateDir: hookStateDir, toolCallId, now });
-              }
-            } else if (shouldRecord) {
+            if (shouldRecord) {
               const parsedArgs = parseArgs(rawArgs);
               const isEmptyRawArgs = rawArgs === undefined || rawArgs === null || (typeof rawArgs === 'string' && !rawArgs.trim());
               const argsHash = event === 'PreToolUse'
@@ -393,19 +401,35 @@ export async function runAntigravityCallerHook({
                   ? hashAntigravityArgs(parsedArgs)
                   : (isEmptyRawArgs ? hashAntigravityArgs({}) : undefined))
                 : undefined;
-              stage = 'state_dir';
-              hookStateDir = resolveHookStateDir(env, getPinned);
-              stage = 'record_failed';
-              recordAntigravityCaller({
-                stateDir: hookStateDir,
-                conversationId,
-                toolCallId: typeof toolCallId === 'string' ? toolCallId : undefined,
-                toolName: event === 'PreToolUse' ? toolName : undefined,
-                argsHash,
-                cwd,
-                event,
-                now,
-              });
+              const normalizedToolCallId = typeof toolCallId === 'string' && toolCallId.trim() ? toolCallId.trim() : undefined;
+              if (isSubagentPayload) {
+                if (normalizedToolCallId || (toolName && argsHash)) {
+                  stage = 'state_dir';
+                  hookStateDir = resolveHookStateDir(env, getPinned);
+                  stage = 'record_failed';
+                  recordDeniedAntigravityCall({
+                    stateDir: hookStateDir,
+                    toolCallId: normalizedToolCallId,
+                    toolName: event === 'PreToolUse' ? toolName : undefined,
+                    argsHash,
+                    now,
+                  });
+                }
+              } else {
+                stage = 'state_dir';
+                hookStateDir = resolveHookStateDir(env, getPinned);
+                stage = 'record_failed';
+                recordAntigravityCaller({
+                  stateDir: hookStateDir,
+                  conversationId,
+                  toolCallId: normalizedToolCallId,
+                  toolName: event === 'PreToolUse' ? toolName : undefined,
+                  argsHash,
+                  cwd,
+                  event,
+                  now,
+                });
+              }
             }
           }
         }

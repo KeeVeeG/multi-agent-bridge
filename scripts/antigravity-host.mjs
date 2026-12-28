@@ -206,7 +206,9 @@ export async function runAntigravityHostSidecar({
         detachStartupListeners();
         return reportExistingHost(existing);
       }
-      for (let attempt = 0; ; attempt++) {
+      let allowDedup = true;
+      let busyAttempts = 0;
+      for (;;) {
         if (startupController.signal.aborted) {
           detachStartupListeners();
           emitStartupCancelledStop();
@@ -221,14 +223,31 @@ export async function runAntigravityHostSidecar({
             signal: startupController.signal,
             unref: false,
             backgroundIndex: true,
+            dedupLsKey: allowDedup,
           });
           break;
         } catch (startError) {
           if (startupController.signal.aborted) throw startError;
-          if (startError?.reason !== 'state_busy' || attempt >= STARTUP_STATE_BUSY_RETRIES) {
+          if (startError?.duplicateLsKey === true && allowDedup) {
+            const existingAfterRace = await findLiveAntigravityHostForLs({
+              stateDir,
+              lsAddress,
+              csrfToken,
+              signal: startupController.signal,
+            });
+            if (existingAfterRace) {
+              detachStartupListeners();
+              return reportExistingHost(existingAfterRace);
+            }
+            // Existing same-lsKey record is stale/unhealthy; retry publication once without dedup.
+            allowDedup = false;
+            continue;
+          }
+          if (startError?.reason !== 'state_busy' || busyAttempts >= STARTUP_STATE_BUSY_RETRIES) {
             throw startError;
           }
-          const baseMs = 250 + attempt * 150;
+          const baseMs = 250 + busyAttempts * 150;
+          busyAttempts++;
           const jitteredMs = Math.max(250, Math.min(1000, Math.round(baseMs * (0.8 + Math.random() * 0.4))));
           await delay(jitteredMs, undefined, { signal: startupController.signal });
           const existingAfterRetry = await findLiveAntigravityHostForLs({
@@ -320,7 +339,7 @@ export async function runAntigravityHostSidecar({
           ok: true,
           detail: stopDetail,
         }, { stateDir, env: effectiveEnv, stderr });
-        Promise.resolve(host.close()).catch(() => {}).then(resolve);
+        Promise.resolve(host.close({ reason: stopDetail })).catch(() => {}).then(resolve);
       };
 
       if (Number.isFinite(livenessIntervalMs) && livenessIntervalMs > 0) {

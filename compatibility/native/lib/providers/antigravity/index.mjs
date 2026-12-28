@@ -94,6 +94,7 @@ export async function isRelevant(config, { who, application, signal } = {}) {
       const liveHosts = await getAntigravityHosts({ stateDir, signal });
       if (liveHosts.length > 0) return true;
     } catch {
+      throwIfStopped(signal);
       return true;
     }
   }

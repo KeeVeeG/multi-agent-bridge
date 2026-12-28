@@ -336,7 +336,7 @@ function validateEventRecord(value, kind) {
     throw failure('Invalid Antigravity caller event timestamp.', 'state_unavailable');
   }
   if (kind === 'denied') {
-    const toolCallId = typeof value.toolCallId === 'string' && value.toolCallId.trim() ? value.toolCallId.trim() : undefined;
+    const toolCallId = normalizeToolCallId(value.toolCallId) || undefined;
     if (value.toolCallId !== undefined && !toolCallId) {
       throw failure('Invalid denied Antigravity call ID.', 'state_unavailable');
     }
@@ -371,10 +371,11 @@ function validateEventRecord(value, kind) {
   if (kind === 'ptu' && (!toolName || !normalizeBridgeToolName(toolName))) {
     throw failure('Invalid Antigravity PreToolUse tool name in caller store.', 'state_unavailable');
   }
+  const normalizedRecordToolCallId = normalizeToolCallId(value.toolCallId);
   return {
     schemaVersion: 1,
     conversationId: validId,
-    ...(typeof value.toolCallId === 'string' && value.toolCallId ? { toolCallId: value.toolCallId } : {}),
+    ...(normalizedRecordToolCallId ? { toolCallId: normalizedRecordToolCallId } : {}),
     ...(toolName ? { toolName } : {}),
     ...(typeof value.argsHash === 'string' && /^[a-f0-9]{64}$/.test(value.argsHash) ? { argsHash: value.argsHash } : {}),
     ...(typeof value.cwd === 'string' && value.cwd ? { cwd: value.cwd } : {}),
@@ -667,7 +668,7 @@ function claimPtuFile(filePath) {
 }
 
 function normalizeToolCallId(value) {
-  return typeof value === 'string' && value.trim() ? value.trim().slice(0, 256) : '';
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, 256).trim() : '';
 }
 
 // Denials must never participate in argument/session fallback, including on old
@@ -855,7 +856,13 @@ export function lookupAntigravityCaller({
     }
     const exactResult = matchExactToolCallId(ptuEntries, requestedToolCallId, toolName, consume);
     if (exactResult.matched) return exactResult.matched;
-    if (exactResult.consumedByRace) return null;
+    if (exactResult.consumedByRace) {
+      throw failure(
+        'This Antigravity tool call ID was already consumed by a concurrent call; caller identity could not be verified.',
+        'caller_unverified',
+        { application: 'antigravity' },
+      );
+    }
   }
 
   // 2. Fresh PreToolUse match on (toolName, argsHash) within tighter TOOL_ARGS_TTL_MS (atomic single-use)
@@ -1138,7 +1145,7 @@ export async function resolveAntigravityCaller({
       signal,
     });
   } else if (!conversationId && allowHookStore) {
-    const matched = exactToolCallConsumedByRace ? null : lookupAntigravityCaller({
+    const matched = lookupAntigravityCaller({
       stateDir,
       toolCallId,
       toolName,

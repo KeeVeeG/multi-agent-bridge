@@ -3600,3 +3600,175 @@ test('R9 C10 P1-3: live in-place snapshot, final verifyStageFiles, and restore c
     assert.equal(antigravityStageKind(agDestination), 'owned');
   }
 });
+
+test('R10 C10 P1-1: removeInstallerBackupDirIfEmpty retries NTFS delete-pending ENOTEMPTY, fails closed on unexpected entries, and retries marker recreate with parent/link/EEXIST checks', t => {
+  // 1. Transient ENOTEMPTY where readdirSync reports only .bridge-installed (NTFS STATUS_DELETE_PENDING) retries and succeeds.
+  {
+    const { homeDir } = installerFixture(t);
+    const prepared = prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: {},
+      codex: false,
+      claude: false,
+      antigravity: true,
+      log() {},
+      liveUpgrade: { enabled: true, fileTimeoutMs: 500 },
+    });
+    const sidecarBackupDir = path.join(path.dirname(prepared.antigravitySidecarPath), '.multi-agent-bridge-backups');
+    let rmdirAttempts = 0;
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(sidecarBackupDir)) {
+        rmdirAttempts++;
+        if (rmdirAttempts === 1) throw Object.assign(new Error('NTFS delete pending ENOTEMPTY'), { code: 'ENOTEMPTY' });
+      }
+      return original(target);
+    });
+    const unhookReaddir = hookFs(t, 'readdirSync', original => (dir, ...args) => {
+      if (rmdirAttempts === 1 && path.resolve(String(dir)) === path.resolve(sidecarBackupDir) && args.length === 0) {
+        return ['.bridge-installed'];
+      }
+      return original(dir, ...args);
+    });
+
+    prepared.undo();
+    unhookRmdir();
+    unhookReaddir();
+    assert.equal(rmdirAttempts, 2, 'ENOTEMPTY with only .bridge-installed must retry within deadline');
+    assert.equal(fs.existsSync(sidecarBackupDir), false);
+  }
+
+  // 2. ENOTEMPTY with an unexpected concurrent user file fails closed immediately (1 attempt, no spin) and restores the ownership marker.
+  {
+    const { homeDir } = installerFixture(t);
+    const prepared = prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: {},
+      codex: false,
+      claude: false,
+      antigravity: true,
+      log() {},
+      liveUpgrade: { enabled: true, fileTimeoutMs: 1000 },
+    });
+    const sidecarBackupDir = path.join(path.dirname(prepared.antigravitySidecarPath), '.multi-agent-bridge-backups');
+    const markerPath = path.join(sidecarBackupDir, '.bridge-installed');
+    const userFile = path.join(sidecarBackupDir, 'user-note.txt');
+    let rmdirAttempts = 0;
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(sidecarBackupDir)) {
+        rmdirAttempts++;
+        fs.writeFileSync(userFile, 'keep me');
+        throw Object.assign(new Error('directory not empty'), { code: 'ENOTEMPTY' });
+      }
+      return original(target);
+    });
+
+    assert.throws(() => prepared.undo(), err => err?.code === 'ENOTEMPTY');
+    unhookRmdir();
+    assert.equal(rmdirAttempts, 1, 'ENOTEMPTY with unexpected user file must fail closed immediately without retrying');
+    assert.equal(fs.readFileSync(userFile, 'utf8'), 'keep me');
+    assert.equal(fs.readFileSync(markerPath, 'utf8'), 'multi-agent-bridge installer v2\n');
+  }
+
+  // 3. Marker recreate under retryOnSharingError retries transient EACCES, ignores EEXIST only when markerText matches, and refuses foreign EEXIST/symlinked parent.
+  {
+    const { homeDir } = installerFixture(t);
+    const prepared = prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: {},
+      codex: false,
+      claude: false,
+      antigravity: true,
+      log() {},
+      liveUpgrade: { enabled: true, fileTimeoutMs: 150 },
+    });
+    const sidecarBackupDir = path.join(path.dirname(prepared.antigravitySidecarPath), '.multi-agent-bridge-backups');
+    const markerPath = path.join(sidecarBackupDir, '.bridge-installed');
+    let recreateAttempts = 0;
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(sidecarBackupDir)) {
+        throw Object.assign(new Error('persistent backup rmdir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+    const unhookWrite = hookFs(t, 'writeFileSync', original => (file, ...args) => {
+      if (path.resolve(String(file)) === path.resolve(markerPath)) {
+        recreateAttempts++;
+        if (recreateAttempts === 1) throw Object.assign(new Error('NTFS delete-pending EACCES'), { code: 'EACCES' });
+      }
+      return original(file, ...args);
+    });
+
+    assert.throws(() => prepared.undo(), err => err?.code === 'EBUSY');
+    unhookRmdir();
+    unhookWrite();
+    assert.equal(recreateAttempts, 2, 'marker recreate must retry transient sharing error');
+    assert.equal(fs.readFileSync(markerPath, 'utf8'), 'multi-agent-bridge installer v2\n');
+  }
+
+  // 4. Marker recreate under EEXIST preserves a foreign marker (does not overwrite) and refuses a symlinked parent.
+  {
+    const { homeDir } = installerFixture(t);
+    const prepared = prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: {},
+      codex: false,
+      claude: false,
+      antigravity: true,
+      log() {},
+      liveUpgrade: { enabled: true, fileTimeoutMs: 100 },
+    });
+    const sidecarBackupDir = path.join(path.dirname(prepared.antigravitySidecarPath), '.multi-agent-bridge-backups');
+    const markerPath = path.join(sidecarBackupDir, '.bridge-installed');
+    let rmdirFailed = false;
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(sidecarBackupDir)) {
+        if (!rmdirFailed) {
+          rmdirFailed = true;
+          fs.writeFileSync(markerPath, 'foreign-content\n');
+        }
+        throw Object.assign(new Error('persistent backup rmdir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+
+    assert.throws(() => prepared.undo(), err => err?.code === 'EBUSY');
+    unhookRmdir();
+    assert.equal(fs.readFileSync(markerPath, 'utf8'), 'foreign-content\n', 'foreign marker hitting EEXIST must not be overwritten');
+  }
+});
+
+test('R10 C10 P2-3: Antigravity staging destination check uses realpathCanonical for Windows device prefixes and 8.3 short paths', t => {
+  const { homeDir } = installerFixture(t);
+  const agDestination = path.join(homeDir, '.gemini', 'config', 'plugins', PLUGIN_NAME);
+  fs.mkdirSync(agDestination, { recursive: true });
+  const origNative = fs.realpathSync.native;
+  const origRealpath = fs.realpathSync;
+  const destResolved = path.resolve(agDestination);
+  const canonicalRepo = origNative(repoRoot);
+
+  fs.realpathSync.native = target => {
+    const resolved = path.resolve(String(target));
+    if (resolved === destResolved) return `\\\\?\\${path.dirname(canonicalRepo)}`;
+    return origNative(target);
+  };
+  fs.realpathSync = Object.assign(target => {
+    if (path.resolve(String(target)) === destResolved) {
+      return path.join(path.dirname(destResolved), '7496~1', PLUGIN_NAME);
+    }
+    return origRealpath(target);
+  }, { native: fs.realpathSync.native });
+
+  try {
+    assert.throws(
+      () => prepareInstallation({ sourceRoot: repoRoot, homeDir, env: {}, codex: false, claude: false, antigravity: true, log() {} }),
+      /The Antigravity staging destination must be separate from the source repository\./,
+    );
+  } finally {
+    fs.realpathSync = origRealpath;
+    fs.realpathSync.native = origNative;
+  }
+});

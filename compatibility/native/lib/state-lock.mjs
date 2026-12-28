@@ -34,24 +34,25 @@ const isFt = s => typeof s === 'string' && /^\d{1,20}$/.test(s);
 const OWN_START_WARMUP_MS = 10_000;
 const OWN_START_RETRY_BACKOFF_MS = 5_000;
 const FOREIGN_PROBE_INTERVAL_MS = 500;
+const MAX_PID = 0x7fffffff;
 const ownerIdentityKey = value => `${value.pid}\0${typeof value.token === 'string' ? value.token : ''}\0${value.procStartFt ?? ''}\0${value.procStartUtc ?? ''}\0${value.procStartMs ?? ''}`;
 let ownStart;
 let ownStartWarmup = null;
 let ownStartRetryAfter = 0;
 
 export function processAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!Number.isInteger(pid) || pid <= 0 || pid > MAX_PID) return false;
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 export function readMacProcessStart(pid, { spawnImpl = spawnSync } = {}) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PID) return null;
   try {
     const r = spawnImpl('/bin/ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 1000, maxBuffer: 16384, env: { ...scrubChildEnv(process.env), LC_ALL: 'C', TZ: 'UTC' } });
     return !r.error && r.status === 0 && typeof r.stdout === 'string' ? iso(r.stdout.trim()) : null;
   } catch { return null; }
 }
 export function macLockOwnerAlive(owner, { isAlive = processAlive, readStart = readMacProcessStart } = {}) {
-  if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0 || !isAlive(owner.pid)) return false;
+  if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0 || owner.pid > MAX_PID || !isAlive(owner.pid)) return false;
   if (!validDate(owner.procStartUtc)) return true; // Civil time cannot disprove a tokenless live owner.
   try { const actual = readStart(owner.pid); return !validDate(actual) || actual === owner.procStartUtc; } catch { return true; }
 }
@@ -213,7 +214,7 @@ async function probeWhileHeld(file, owner, { signal, remaining, probe }, state) 
 function publish(file, owner) {
   const tmp = `${file}.${randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(owner), { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(tmp, JSON.stringify(owner), { flag: 'wx', mode: 0o600, flush: true });
     try { fs.linkSync(tmp, file); } catch (e) {
       if (['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(e.code)) throw failure('Bridge storage requires a writable local volume that supports hard links. Move the state directory with all bridge sessions stopped, then run bridge_doctor.', 'state_unavailable', { code: 'LOCK_LINKS_UNSUPPORTED' });
       throw e;
@@ -234,7 +235,7 @@ function readOwner(file) {
       return incomplete();
     },
     validate(value) {
-      if (!value || typeof value !== 'object' || Array.isArray(value) || !Number.isSafeInteger(value.pid) || value.pid <= 0) throw incomplete();
+      if (!value || typeof value !== 'object' || Array.isArray(value) || !Number.isSafeInteger(value.pid) || value.pid <= 0 || value.pid > MAX_PID) throw incomplete();
       return value;
     },
   });

@@ -10,7 +10,7 @@ const PLATFORMS = {
   x64: ['codex-win32-x64', 'x86_64-pc-windows-msvc'],
   arm64: ['codex-win32-arm64', 'aarch64-pc-windows-msvc'],
 };
-const LAUNCHER = /"((?:%~?dp0%?|[A-Za-z]:)[^"\r\n]*[\\/]codex\.js)"/i;
+const LAUNCHER = /"((?:%~?dp0%?|[A-Za-z]:[\\/])[^"\r\n\0]*[\\/]codex\.js)"/i;
 // Volta's shim carries no path; its package image is <VOLTA_HOME>\tools\image\packages\<name>, and the source
 // directory inside it depends on the package manager (npm: the root, pnpm: 5, yarn: lib).
 const VOLTA_SOURCE_DIRS = ['', '5', 'lib'];

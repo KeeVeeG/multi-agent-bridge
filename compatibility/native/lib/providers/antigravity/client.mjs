@@ -101,25 +101,63 @@ function pinnedTaskkillPath(env = process.env) {
 
 function terminateChild(child, { platform = process.platform, spawnImpl = spawn } = {}) {
   if (!child) return;
-  try { child.kill?.(); } catch { /* best-effort kill */ }
-  const pid = child.pid;
-  if (!Number.isInteger(pid) || pid <= 0) return;
   if (typeof child.exitCode === 'number' || typeof child.signalCode === 'string') return;
-  if (platform === 'win32') {
+  const pid = child.pid;
+  const hasValidPid = Number.isInteger(pid) && pid > 0;
+  if (platform === 'win32' && hasValidPid) {
+    let fallbackDone = false;
+    let fallbackTimer = null;
+    const clearFallbackTimer = () => {
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+    const fallbackKill = () => {
+      if (fallbackDone) return;
+      fallbackDone = true;
+      clearFallbackTimer();
+      if (typeof child.exitCode === 'number' || typeof child.signalCode === 'string') return;
+      try { child.kill?.(); } catch { /* already exited */ }
+    };
+    let killer;
     try {
-      const killer = spawnImpl(pinnedTaskkillPath(process.env), ['/T', '/F', '/PID', String(pid)], {
+      killer = spawnImpl(pinnedTaskkillPath(process.env), ['/T', '/F', '/PID', String(pid)], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
         env: scrubChildEnv(process.env),
       });
-      killer?.on?.('error', () => {});
-      killer?.unref?.();
     } catch {
-      // Best-effort process-tree termination on Windows.
+      fallbackKill();
+      return;
     }
+    if (!killer) {
+      fallbackKill();
+      return;
+    }
+    fallbackTimer = setTimeout(fallbackKill, 1_500);
+    fallbackTimer.unref?.();
+    child.once?.('exit', () => {
+      fallbackDone = true;
+      clearFallbackTimer();
+    });
+    const onKillerExit = code => {
+      if (code !== 0) fallbackKill();
+    };
+    if (typeof killer.once === 'function') {
+      killer.once('error', fallbackKill);
+      killer.once('exit', onKillerExit);
+    } else if (typeof killer.on === 'function') {
+      killer.on('error', fallbackKill);
+      killer.on('exit', onKillerExit);
+    }
+    killer.unref?.();
     return;
   }
+  try { child.kill?.(); } catch { /* best-effort kill */ }
+  if (!hasValidPid) return;
+  if (typeof child.exitCode === 'number' || typeof child.signalCode === 'string') return;
   const sigkillTimer = setTimeout(() => {
     if (typeof child.exitCode === 'number' || typeof child.signalCode === 'string') return;
     try { child.kill?.('SIGKILL'); } catch { /* already exited */ }
@@ -1339,6 +1377,7 @@ async function scanDiskBackedConversations({
   const olderKnownSet = new Set(olderKnownEntries.map(entry => entry.id));
   let cacheSkipped = ownedSurface.skippedCount ?? 0;
   let backedOffCount = 0;
+  let olderRootSkippedCount = 0;
   const uncachedDisk = [];
   for (const candidate of ownedSurface.candidates) {
     if (queuedIds.has(candidate.id) || olderKnownSet.has(candidate.id)) continue;
@@ -1351,6 +1390,7 @@ async function scanDiskBackedConversations({
     }
     if (state?.knownRootIds?.size >= stopTarget && hasFreshOlderRootCache(state?.olderRootCache, candidate.id, candidate.mtimeMs)) {
       cacheSkipped++;
+      olderRootSkippedCount++;
       continue;
     }
     uncachedDisk.push(candidate);
@@ -1519,9 +1559,10 @@ async function scanDiskBackedConversations({
       break;
     }
   }
-  const hasProbeableUncached = hasRemainingUncachedInQueue || uncachedDisk.length > addedUncachedCount;
+  const hasRecoverableOlderRoots = olderRootSkippedCount > 0 && (state?.knownRootIds?.size ?? 0) < stopTarget;
+  const hasProbeableUncached = hasRemainingUncachedInQueue || uncachedDisk.length > addedUncachedCount || hasRecoverableOlderRoots;
   const hasUncheckedKnown = nextIndex < queue.length || unqueuedKnownCount > 0;
-  const partial = sorted.length < stopTarget && (hitTimeLimit || timeouts > 0 || hasProbeableUncached || hasUncheckedKnown || backedOffCount > 0);
+  const partial = sorted.length < stopTarget && (hitTimeLimit || timeouts > 0 || hasProbeableUncached || hasUncheckedKnown || backedOffCount > 0 || hasRecoverableOlderRoots);
   const freshSnap = state?.snapshotIfFresh(SNAPSHOT_TTL_MS);
   if (sorted.length === 0 && partial) {
     if (freshSnap) {
@@ -1596,7 +1637,7 @@ export async function backfillAntigravityDiskIndex({
     if (hasFreshNegativeCache(listState.archivedCache, candidate.id, candidate.mtimeMs, now)) continue;
     if (hasFreshNegativeCache(listState.notFoundCache, candidate.id, candidate.mtimeMs, now)) continue;
     if (hasFreshNegativeCache(listState.timeoutBackoffCache, candidate.id, candidate.mtimeMs, now, TIMEOUT_BACKOFF_TTL_MS)) continue;
-    if (hasFreshOlderRootCache(listState.olderRootCache, candidate.id, candidate.mtimeMs)) continue;
+    if (listState.knownRootIds.size >= MAX_KNOWN_ROOT_IDS && hasFreshOlderRootCache(listState.olderRootCache, candidate.id, candidate.mtimeMs)) continue;
     uncached.push(candidate);
   }
   if (uncached.length === 0) return { scanned: 0, remaining: 0, backedOff: false };
@@ -1617,7 +1658,7 @@ export async function backfillAntigravityDiskIndex({
       attemptedIds?.has(item.id) ||
       listState.knownRootIds.has(item.id) ||
       listState.subagentIds.has(item.id) ||
-      hasFreshOlderRootCache(listState.olderRootCache, item.id, item.mtimeMs)
+      (listState.knownRootIds.size >= MAX_KNOWN_ROOT_IDS && hasFreshOlderRootCache(listState.olderRootCache, item.id, item.mtimeMs))
     ) {
       continue;
     }
@@ -2614,7 +2655,6 @@ export async function sendAntigravityMessageDirect({
             shell: false,
             windowsHide: true,
             env: childEnv,
-            signal,
             maxBuffer: MAX_CLI_BUFFER_BYTES,
             encoding: 'utf8',
           },
@@ -2629,6 +2669,7 @@ export async function sendAntigravityMessageDirect({
                 return finish(preSpawn);
               }
               if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+                terminateChild(child, { platform, spawnImpl });
                 annotateCliResult({
                   error,
                   stdout,

@@ -647,3 +647,50 @@ test('R1-11: Windows last-key case-insensitive env, isolated homeDir (no os.home
     'empty last-key localappdata must skip LOCALAPPDATA probe and fall through to PATH',
   );
 });
+
+test('R10 C2 P2-5: parseBatShim allows safe quoted %~dp0 metachar subdir paths while still rejecting unquoted and QUOTED_TARGET_FORBIDDEN chars', () => {
+  const shimDir = 'C:\\Users\\Alice\\.gemini\\antigravity\\bin';
+  const shim = path.win32.join(shimDir, 'agentapi.bat');
+  const rdExe = path.win32.join(shimDir, 'R&D', 'agentapi.exe');
+  const bangExe = path.win32.join(shimDir, 'A;B!^C', 'agy.exe');
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: shim },
+      exists: filesOnly([shim, rdExe]),
+      read: () => '@echo off\r\n"%~dp0R&D\\agentapi.exe" %*\r\n',
+    }),
+    { command: rdExe, prefixArgs: [] },
+  );
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: shim },
+      exists: filesOnly([shim, bangExe]),
+      read: () => '@echo off\r\n"%~dp0\\A;B!^C\\agy.exe" agentapi %*\r\n',
+    }),
+    { command: bangExe, prefixArgs: ['agentapi'] },
+  );
+
+  for (const badContent of [
+    '@echo off\r\n%~dp0R&D\\agentapi.exe %*\r\n',
+    '@echo off\r\n"%~dp0bad|pipe\\agentapi.exe" %*\r\n',
+    '@echo off\r\n"%~dp0bad<lt\\agentapi.exe" %*\r\n',
+    '@echo off\r\n"%~dp0%EVIL%\\agentapi.exe" %*\r\n',
+    '@echo off\r\n"%~dp0bad`tick\\agentapi.exe" %*\r\n',
+    '@echo off\r\n"%~dp0bad*glob\\agentapi.exe" %*\r\n',
+  ]) {
+    assert.equal(
+      resolveAntigravityExecutable({
+        platform: 'win32',
+        env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: shim },
+        exists: () => true,
+        read: () => badContent,
+      }),
+      null,
+      `expected unsafe shim to be rejected: ${JSON.stringify(badContent)}`,
+    );
+  }
+});

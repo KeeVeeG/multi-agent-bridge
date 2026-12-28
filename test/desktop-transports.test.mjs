@@ -1544,3 +1544,187 @@ test('R9 C3-P2-5: publishCodexHost computes writeNow and re-checks freshness und
   assert.equal(written.publishedAt, expectedWriteNow, 'publishedAt must reflect lock-time writeNow, not pre-lock now');
   assert.equal(getCodexHost({ stateDir }).publishedAt, expectedWriteNow);
 });
+
+test('R10 C3-P1-1: inquire preserves definite transport errors across attempt expiry and Desktop caller list() keeps -32000 as internal_error', async t => {
+  // 1. Definite non-timeout/non-abort transport errors survive attempt deadline expiry without turning into AttemptTimeoutError or inconclusive.
+  let clock = 10_000;
+  t.mock.method(performance, 'now', () => clock);
+  const definiteCases = [
+    Object.assign(new Error('handler stalled'), { reason: 'internal_error', code: -32000, rpcCode: -32000, wrote: true }),
+    Object.assign(new Error('unsupported protocol'), { reason: 'protocol_incompatible', wrote: true }),
+    Object.assign(new Error('gone'), { reason: 'route_unavailable', code: 'ENDPOINT_GONE', wrote: false }),
+    Object.assign(new Error('rejected'), { reason: 'request_rejected', rpcCode: -32602, wrote: true }),
+  ];
+  for (const transportErr of definiteCases) {
+    let attempts = 0;
+    await assert.rejects(
+      inquire(async () => {
+        attempts++;
+        clock += 5_000; // expire 1 s attempt deadline before rejecting
+        throw transportErr;
+      }, { attempts: 3, attemptMs: 1_000 }),
+      err => {
+        assert.equal(err, transportErr);
+        assert.equal(err.inconclusive, undefined, `definite ${transportErr.reason} must not be marked inconclusive`);
+        return true;
+      },
+    );
+    assert.equal(attempts, 1, `definite ${transportErr.reason} must not retry`);
+  }
+
+  // 2. Timeout, route_unverified, AbortError, and transient errors still follow attempt-timeout / retry rules.
+  for (const [label, makeErr, expectedAttempts] of [
+    ['route_unverified', () => Object.assign(new Error('unverified'), { reason: 'route_unverified', wrote: false }), 3],
+    ['DESKTOP_TIMEOUT', () => Object.assign(new Error('timeout'), { reason: 'route_unavailable', code: 'DESKTOP_TIMEOUT', wrote: false }), 3],
+    ['transient true', () => Object.assign(new Error('retry me'), { reason: 'route_unavailable', transient: true }), 3],
+    ['AbortError', () => Object.assign(new Error('aborted'), { name: 'AbortError', code: 'ABORT_ERR', reason: 'route_unavailable', wrote: false }), 3],
+  ]) {
+    let attempts = 0;
+    await assert.rejects(
+      inquire(async () => {
+        attempts++;
+        clock += 5_000;
+        throw makeErr();
+      }, { attempts: 3, attemptMs: 1_000 }),
+      err => err.inconclusive === true,
+      label,
+    );
+    assert.equal(attempts, expectedAttempts, label);
+  }
+
+  // 3. Desktop caller path in codexProvider.list() records -32000 as internal_error (not route_unverified) even when racing attempt expiry.
+  const { stateDir } = await nativeFixture(t);
+  const parse = JSON.parse;
+  t.mock.method(JSON, 'parse', (...args) => {
+    const parsed = parse(...args);
+    if (parsed?.error?.code === -32000) clock += 20_000;
+    return parsed;
+  });
+  const pipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        answer(socket, message.id, { tools: [messageTool, { name: 'list_threads', namespace: 'codex_app' }] });
+      } else {
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'stalled handler' } }));
+      }
+    },
+  });
+  const who = { kind: 'codex', transport: 'desktop', pipePath: pipe.pipePath, threadId: 'ctx-r10' };
+  await assert.rejects(
+    codexProvider.list({}, { who }, { stateDir, env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' } }),
+    err => err.reason === 'internal_error' && /-32000/.test(err.message),
+  );
+});
+
+test('R10 C3-P2-1: sendNativeToCodex validates timeoutMs and enforces beforeWrite before calling listCodexTools when catalog is omitted', async t => {
+  const pipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') answer(socket, message.id, { tools: [messageTool] });
+      else answer(socket, message.id, { success: true, contentItems: [] });
+    },
+  });
+
+  // 1. Non-finite timeoutMs throws RangeError before connecting.
+  for (const timeoutMs of [Number.NaN, Infinity, -Infinity]) {
+    await assert.rejects(
+      sendToCodex({ pipePath: pipe.pipePath, contextThreadId: 'ctx-1', threadId: 'dst-1', message: 'hi', timeoutMs }),
+      err => err instanceof RangeError && /finite/i.test(err.message),
+    );
+  }
+
+  // 2. timeoutMs <= 0 throws preConnectTimeoutError('send_message_to_thread', 0) before connecting.
+  for (const timeoutMs of [0, -10]) {
+    await assert.rejects(
+      sendToCodex({ pipePath: pipe.pipePath, contextThreadId: 'ctx-1', threadId: 'dst-1', message: 'hi', timeoutMs }),
+      err => {
+        assert.equal(err.code, 'DESKTOP_TIMEOUT');
+        assert.equal(err.rpcMethod, 'send_message_to_thread');
+        assert.equal(err.wrote, false);
+        assert.equal(err.phase, 'connect');
+        assert.equal(err.elapsedMs, 0);
+        assert.notEqual(err.deliveryUnknown, true);
+        return true;
+      },
+    );
+  }
+
+  // 3. Signal inside WRITE_RESERVE_MS (< 5 s left) fails via beforeWrite BEFORE calling listCodexTools (0 pipe connections).
+  const shortCall = startCall({ deadlineMs: 2_000 });
+  t.after(() => shortCall.dispose());
+  setCallPhase(shortCall.signal, 'dispatch');
+  await assert.rejects(
+    sendToCodex({ pipePath: pipe.pipePath, contextThreadId: 'ctx-1', threadId: 'dst-1', message: 'hi', signal: shortCall.signal }),
+    err => err.code === 'BRIDGE_DEADLINE' && /write reserve/.test(err.message) && !err.deliveryUnknown,
+  );
+  assert.equal(pipe.connections.length, 0, 'sendNativeToCodex must not connect to listCodexTools when timeoutMs or write reserve fails');
+});
+
+test('R10 C3-P2-2 & C3-P2-3: validateHost rejects lone UTF-16 surrogates and publishCodexHost checks signal after getCodexHosts before creating stateDir', async t => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const fixture = await nativeFixture(t);
+  const validPipe = process.platform === 'win32'
+    ? `\\\\.\\pipe\\LOCAL\\r10-host-${randomUUID()}`
+    : `/tmp/r10-host-${randomUUID()}.sock`;
+
+  // 1. C3-P2-2: Lone UTF-16 surrogates in threadId (all platforms) and pipePath (win32) are rejected.
+  for (const badThread of ['ctx-\uD800-high', 'ctx-\uDC00-low']) {
+    assert.throws(
+      () => publishCodexHost({ stateDir: fixture.stateDir, pipePath: validPipe, threadId: badThread }),
+      /real context task ID/,
+    );
+  }
+  if (process.platform === 'win32') {
+    for (const badPipe of ['\\\\.\\pipe\\bad-\uD800-pipe', '\\\\.\\pipe\\LOCAL\\bad-\uDC00-pipe']) {
+      assert.throws(
+        () => publishCodexHost({ stateDir: fixture.stateDir, pipePath: badPipe, threadId: 'ctx-ok' }),
+        /local named pipe or absolute Unix socket/,
+      );
+    }
+  }
+
+  // 2. C3-P2-3: Signal aborted while awaiting getCodexHosts in skipIfFreshMs path must NOT create stateDir.
+  const freshDir = path.join(fixture.root, 'never-created-state-dir');
+  assert.equal(fs.existsSync(freshDir), false);
+  const ac = new AbortController();
+  const pending = publishCodexHost({
+    stateDir: freshDir,
+    pipePath: validPipe,
+    threadId: 'ctx-abort-after-read',
+    signal: ac.signal,
+    skipIfFreshMs: 5_000,
+  });
+  // getCodexHosts returns [] synchronously on ENOENT, then the async IIFE suspends at `await`; abort before it resumes.
+  ac.abort();
+  await assert.rejects(pending, err => err.name === 'AbortError' || err.code === 'ABORT_ERR');
+  assert.equal(fs.existsSync(freshDir), false, 'aborted publishCodexHost must not create stateDir after getCodexHosts');
+});
+
+test('R10 C3-P2-5: beforeWrite reports the binding parent deadlineMs and elapsedMs for a clamped nested startCall', t => {
+  let fakeNow = 50_000;
+  t.mock.method(performance, 'now', () => fakeNow);
+
+  const outer = startCall({ deadlineMs: 10_000, startedAt: fakeNow });
+  t.after(() => outer.dispose());
+  setCallPhase(outer.signal, 'dispatch');
+  fakeNow += 6_000; // 4 s remaining on outer (< 5 s WRITE_RESERVE_MS)
+
+  const inner = startCall({ cancelSignal: outer.signal, deadlineMs: 40_000, startedAt: fakeNow });
+  t.after(() => inner.dispose());
+  assert.equal(inner.deadline, outer.deadline, 'inner must be clamped to outer deadline');
+
+  assert.throws(
+    () => beforeWrite(inner.signal),
+    err => {
+      assert.ok(err instanceof CallDeadlineError);
+      assert.equal(err.code, 'BRIDGE_DEADLINE');
+      assert.equal(err.deadlineMs, 10_000, 'must report binding parent deadlineMs (10000), not inner (40000)');
+      assert.equal(err.elapsedMs, 6_000, 'must report binding parent elapsedMs (6000), not inner (0)');
+      assert.equal(err.phase, 'dispatch');
+      assert.match(err.message, /ran out of time before the message was written/);
+      return true;
+    },
+  );
+});

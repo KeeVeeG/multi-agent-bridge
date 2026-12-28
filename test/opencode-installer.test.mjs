@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -2615,5 +2616,96 @@ test('R9 C10 P1-2 & P1-3: OpenCode undoSkill/undoConfig retry unlink/rmdir + pre
       [],
       'failed snapshot backup dir must be removed after retry',
     );
+  }
+});
+
+test('R10 C10 P2-3: OpenCode link boundary and staging containment checks use realpathCanonical for Windows device prefixes and 8.3 short paths', t => {
+  const hookFs = (methodName, wrap) => {
+    const original = fs[methodName];
+    fs[methodName] = wrap(original);
+    const restore = () => { fs[methodName] = original; };
+    t.after(restore);
+    return restore;
+  };
+
+  // 1. prepareOpenCodeStage uses realpathCanonical(ocDestination) when checking containment against root.
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, 'oc-canonical-check');
+    const ocDestination = path.join(configDir, PLUGIN_NAME);
+    fs.mkdirSync(ocDestination, { recursive: true });
+    const origNative = fs.realpathSync.native;
+    const origRealpath = fs.realpathSync;
+    const destResolved = path.resolve(ocDestination);
+    const canonicalRepo = origNative(repoRoot);
+
+    fs.realpathSync.native = target => {
+      if (path.resolve(String(target)) === destResolved) return `\\\\?\\${path.dirname(canonicalRepo)}`;
+      return origNative(target);
+    };
+    fs.realpathSync = Object.assign(target => {
+      if (path.resolve(String(target)) === destResolved) return path.join(path.dirname(destResolved), '7496~1', PLUGIN_NAME);
+      return origRealpath(target);
+    }, { native: fs.realpathSync.native });
+    try {
+      assert.throws(
+        () => prepareInstallation({
+          sourceRoot: repoRoot,
+          homeDir,
+          env: { OPENCODE_CONFIG_DIR: configDir },
+          codex: false,
+          claude: false,
+          antigravity: false,
+          opencode: true,
+          log() {},
+        }),
+        /The OpenCode staging destination must be separate from the source repository\./,
+      );
+    } finally {
+      fs.realpathSync = origRealpath;
+      fs.realpathSync.native = origNative;
+    }
+  }
+
+  // 2. refuseOpenCodeConfigLinks resolves os.tmpdir() via realpathCanonical(tmpDir) so a linked ancestor inside tmp is refused without walking above tmp.
+  {
+    const { homeDir } = installerFixture(t);
+    const tmpBase = path.resolve(os.tmpdir());
+    const customParent = fs.mkdtempSync(path.join(tmpBase, 'oc-r10-tmp-'));
+    t.after(() => fs.rmSync(customParent, { recursive: true, force: true }));
+    const configDir = path.join(customParent, 'nested', 'opencode');
+    const lstatTargets = [];
+    const origNative = fs.realpathSync.native;
+    let sawTmpCanonical = false;
+
+    const unhookLstat = hookFs('lstatSync', original => (target, opts) => {
+      lstatTargets.push(path.resolve(String(target)));
+      return original(target, opts);
+    });
+    fs.realpathSync.native = target => {
+      if (path.resolve(String(target)) === tmpBase) {
+        sawTmpCanonical = true;
+        return `\\\\?\\${origNative(tmpBase)}`;
+      }
+      return origNative(target);
+    };
+    try {
+      const prepared = prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: configDir },
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+      });
+      assert.equal(prepared.opencodeConfigDir, path.resolve(configDir));
+    } finally {
+      fs.realpathSync.native = origNative;
+      unhookLstat();
+    }
+    assert.equal(sawTmpCanonical, true, 'refuseOpenCodeConfigLinks must canonicalize os.tmpdir() via realpathCanonical');
+    assert.equal(lstatTargets.includes(path.resolve(configDir)), true);
   }
 });

@@ -1504,3 +1504,250 @@ test('R9 C4-P1-1 & C4-P2-1/2/3/5: daemon stream cleanup, stdout data guards, typ
   assert.equal(skippedVer, null, 'readDaemonVersions must return null immediately when remainingMs(signal) <= 0');
   assert.equal(execStdinEnded.length, countBefore, 'expired readDaemonVersions must not spawn a child');
 });
+
+test('R10 C4-P1-1, P1-2, P1-3, P2-1 & P2-4: daemon closed-request fallback, exit-with-open-stdio grace, Windows case-insensitive env merge, summarize fallback, and spawn-error killTimer guard', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+
+  function wsTextFrame(obj) {
+    const b = Buffer.from(JSON.stringify(obj));
+    const h = b.length < 126 ? Buffer.from([0x81, b.length]) : Buffer.from([0x81, 126, b.length >> 8, b.length & 255]);
+    return Buffer.concat([h, b]);
+  }
+
+  let nextChild;
+  const spawnedEnvs = [];
+  const origSpawn = childProcess.spawn;
+  const mockSpawn = t.mock.method(childProcess, 'spawn', (cmd, args, opts) => {
+    if (cmd === 'mock-r10-daemon') {
+      spawnedEnvs.push(opts?.env);
+      return nextChild(args, opts);
+    }
+    return origSpawn(cmd, args, opts);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mockSpawn.mock.restore(); syncBuiltinESMExports(); });
+
+  function makeChild({ onUpgrade, onInit } = {}) {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.kills = [];
+    child.unref = () => {};
+    child.kill = sig => { child.kills.push(sig); return true; };
+    const decoder = new FrameDecoder({ upgraded: true, clientFrames: true });
+    let buf = Buffer.alloc(0);
+    let upgraded = false;
+    child.stdin.on('data', chunk => {
+      let data = chunk;
+      if (!upgraded) {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        upgraded = true;
+        const key = /Sec-WebSocket-Key: (.+)\r\n/i.exec(buf.subarray(0, end).toString('latin1'))[1].trim();
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        if (onUpgrade) {
+          onUpgrade(child, accept);
+          return;
+        }
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+        data = buf.subarray(end + 4);
+        if (!data.length) return;
+      }
+      for (const ev of decoder.push(data)) {
+        if (ev.type !== 'text') continue;
+        const req = JSON.parse(ev.text);
+        if (req.method === 'initialize') {
+          if (onInit) onInit(req, child, wsTextFrame);
+          else child.stdout.write(wsTextFrame({ id: req.id, result: { userAgent: 'r10-daemon' } }));
+        }
+      }
+    });
+    return child;
+  }
+
+  // 1. C4-P1-1: request() on closed/ended stream before closeCause is set returns ABNORMAL_CLOSE post-open (with err_code span) and DaemonUnavailableError pre-open.
+  let cPostClosed;
+  nextChild = () => (cPostClosed = makeChild());
+  const connPost = await openDaemon({ command: 'mock-r10-daemon', args: [] });
+  t.after(() => connPost.close());
+  cPostClosed.stdout.end(); // triggers stdoutEnded = true and 250 ms grace timer, while closeCause is still undefined
+  let postTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'send', app: 'codex' }, () => {
+      postTrace = currentTraceId();
+      return connPost.request('thread/read', { threadId: 't-eof' });
+    }),
+    err => err.code === ABNORMAL_CLOSE && err.reason === 'route_unavailable',
+  );
+  const postSpan = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: postTrace, limit: 50 })
+    .find(e => e.comp === 'codex' && e.phase === 'daemon_rpc');
+  assert.equal(postSpan.err_code, ABNORMAL_CLOSE);
+  assert.equal(postSpan.reason, 'route_unavailable');
+
+  // Pre-open: stdin ended before upgrade completes so afterUpgrade()'s initialize request sees stdin.writableEnded with opened === false and closeCause === undefined.
+  nextChild = () => makeChild({
+    onUpgrade(child, accept) {
+      child.stdin.end();
+      child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+    },
+  });
+  await assert.rejects(
+    () => openDaemon({ command: 'mock-r10-daemon', args: [] }),
+    err => err instanceof DaemonUnavailableError && err.reason === 'route_unavailable',
+  );
+
+  // 2. C4-P1-2: child 'exit' with open stdout/stderr (no stdout.end or close) settles via 250 ms grace timer preserving exitCode classification.
+  // 2a. Pre-open exit(1) with daemon_not_running stderr -> NOT_RUNNING_MESSAGE + exit_code: 1.
+  let cPreExit;
+  nextChild = () => (cPreExit = makeChild({
+    onUpgrade(child) {
+      child.stderr.write('failed to connect to socket (os error 10061)\n');
+      child.exitCode = 1;
+      child.emit('exit', 1, null);
+    },
+  }));
+  let preExitTrace;
+  const tPreExit = performance.now();
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'list_conversations', app: 'codex' }, () => {
+      preExitTrace = currentTraceId();
+      return openDaemon({ command: 'mock-r10-daemon', args: [], timeoutMs: 8_000 });
+    }),
+    err => err instanceof DaemonUnavailableError && err.message === NOT_RUNNING_MESSAGE,
+  );
+  assert.ok(performance.now() - tPreExit < 1500, 'pre-open exit with open stdio must settle via 250 ms grace timer');
+  const preExitSpan = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: preExitTrace, limit: 50 })
+    .find(e => e.comp === 'codex' && e.phase === 'daemon_open');
+  assert.equal(preExitSpan.exit_code, 1);
+  assert.equal(cPreExit.stdin.writableEnded, true);
+
+  // 2b. Post-open exit(0), exit(1)+denied stderr, and exit(2) with open stdio -> failPostOpenClose(code).
+  for (const [label, exitCode, stderrText, check] of [
+    ['clean exit 0', 0, '', err => err instanceof DaemonUnavailableError && /proxy disconnected/.test(err.message)],
+    ['permission denied stderr', 1, 'Access is denied. (os error 5)\n', err => err.reason === 'access_denied'],
+    ['abnormal exit 2', 2, '', err => !(err instanceof DaemonUnavailableError) && err.code === ABNORMAL_CLOSE && err.reason === 'route_unavailable'],
+  ]) {
+    let cExit;
+    nextChild = () => (cExit = makeChild());
+    const conn = await openDaemon({ command: 'mock-r10-daemon', args: [] });
+    t.after(() => conn.close());
+    const pending = conn.request('thread/read', { threadId: 't-exit' }, { timeoutMs: 15_000 });
+    const started = performance.now();
+    if (stderrText) cExit.stderr.write(stderrText);
+    cExit.exitCode = exitCode;
+    cExit.emit('exit', exitCode, null);
+    await assert.rejects(() => pending, check, label);
+    assert.ok(performance.now() - started < 1500, `${label}: must settle via 250 ms grace timer`);
+  }
+
+  // 3. C4-P2-1: summarize() falls back to preview when name is whitespace-only or non-string, and yields '' when preview is also non-string.
+  const connection = {
+    async request() {
+      return {
+        data: [
+          { id: 'ws-name', name: '   \t\n ', preview: 'From preview', status: { type: 'idle' } },
+          { id: 'obj-name', name: { bad: true }, preview: 'Object fallback', status: { type: 'idle' } },
+          { id: 'non-string-both', name: 42, preview: { bad: true }, status: { type: 'active' } },
+          { id: 'real-name', name: '  Real Name  ', preview: 'Ignored preview', status: { type: 'idle' } },
+        ],
+      };
+    },
+  };
+  const listed = await listTerminalThreads(connection, { limit: 10 });
+  assert.deepEqual(listed.map(row => [row.thread_id, row.title]), [
+    ['ws-name', 'From preview'],
+    ['obj-name', 'Object fallback'],
+    ['non-string-both', ''],
+    ['real-name', 'Real Name'],
+  ]);
+
+  // 4. C4-P1-3: On Windows, mergeChildEnv removes case-differing keys from process.env across openDaemon, queueToTerminalThread, and readDaemonVersions.
+  if (process.platform === 'win32') {
+    const prevMixed = process.env.R10_Mixed_Case_Key;
+    process.env.R10_Mixed_Case_Key = 'from-process';
+    t.after(() => {
+      if (prevMixed === undefined) delete process.env.R10_Mixed_Case_Key;
+      else process.env.R10_Mixed_Case_Key = prevMixed;
+    });
+
+    spawnedEnvs.length = 0;
+    nextChild = () => makeChild();
+    const envConn = await openDaemon({
+      command: 'mock-r10-daemon',
+      args: [],
+      env: { r10_mixed_case_key: 'first-override', R10_MIXED_CASE_KEY: 'final-override' },
+    });
+    envConn.close();
+    const daemonEnv = spawnedEnvs[0];
+    const daemonKeys = Object.keys(daemonEnv).filter(k => k.toUpperCase() === 'R10_MIXED_CASE_KEY');
+    assert.deepEqual(daemonKeys, ['R10_MIXED_CASE_KEY']);
+    assert.equal(daemonEnv.R10_MIXED_CASE_KEY, 'final-override');
+
+    const execEnvs = [];
+    const origExecFile = childProcess.execFile;
+    const mockExec = t.mock.method(childProcess, 'execFile', (file, args, opts, cb) => {
+      if (file === 'mock-r10-exec') {
+        execEnvs.push({ cmd: args[0], env: opts?.env });
+        const fake = new EventEmitter();
+        fake.stdin = new PassThrough();
+        if (args[0] === 'queue') {
+          const tid = args[args.indexOf('--thread') + 1];
+          queueMicrotask(() => cb(null, `Queued message q-r10 for thread ${tid}.\n`, ''));
+        } else {
+          queueMicrotask(() => cb(null, JSON.stringify({ cliVersion: '1.0.0', appServerVersion: '1.0.0' }), ''));
+        }
+        return fake;
+      }
+      return origExecFile(file, args, opts, cb);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { mockExec.mock.restore(); syncBuiltinESMExports(); });
+
+    const qId = randomUUID();
+    await queueToTerminalThread({
+      threadId: qId,
+      text: 'hi',
+      command: 'mock-r10-exec',
+      env: { r10_mixed_case_key: 'queue-first', R10_MIXED_CASE_KEY: 'queue-final' },
+    });
+    await readDaemonVersions({
+      command: 'mock-r10-exec',
+      args: ['version'],
+      env: { r10_mixed_case_key: 'ver-first', R10_MIXED_CASE_KEY: 'ver-final' },
+    });
+    assert.equal(execEnvs.length, 2);
+    for (const [entry, expected] of [[execEnvs[0], 'queue-final'], [execEnvs[1], 'ver-final']]) {
+      const keys = Object.keys(entry.env).filter(k => k.toUpperCase() === 'R10_MIXED_CASE_KEY');
+      assert.deepEqual(keys, ['R10_MIXED_CASE_KEY'], entry.cmd);
+      assert.equal(entry.env.R10_MIXED_CASE_KEY, expected, entry.cmd);
+    }
+  }
+
+  // 5. C4-P2-4: child 'error' sets childExited = true and clears killTimer without arming a 1500 ms SIGKILL escalation timer.
+  await t.test('child error never arms SIGKILL escalation timer', async sub => {
+    const origPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    const scheduled = [];
+    const realSetTimeout = globalThis.setTimeout;
+    sub.mock.method(globalThis, 'setTimeout', (fn, ms, ...rest) => {
+      scheduled.push(ms);
+      return realSetTimeout(fn, ms, ...rest);
+    });
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      nextChild = () => {
+        const child = makeChild();
+        queueMicrotask(() => child.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' })));
+        return child;
+      };
+      await assert.rejects(() => openDaemon({ command: 'mock-r10-daemon', args: [] }), err => err instanceof DaemonUnavailableError);
+      assert.equal(scheduled.includes(1500), false, `spawn error must not arm 1500 ms SIGKILL timer; saw ${JSON.stringify(scheduled)}`);
+    } finally {
+      Object.defineProperty(process, 'platform', origPlatform);
+    }
+  });
+});

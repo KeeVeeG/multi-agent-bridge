@@ -613,3 +613,59 @@ test('R3I02: installer and catalog locks left by a dead owner and a dead recover
     assert.equal(fs.existsSync(f.stage), false); assert.deepEqual(mutations(f.calls), []);
   }
 });
+
+test('R10 C10 P2-2: installSelected propagates liveUpgrade to serveRetained renameDirectoryWithRetry and grantClaudeSendPermission', async t => {
+  // 1. serveRetained respects liveUpgrade: { enabled: false } (fails on 1st EBUSY without retrying)
+  //    and retries transient EBUSY when liveUpgrade: { enabled: true }.
+  for (const enabled of [false, true]) {
+    await t.test(`serveRetained liveUpgrade.enabled=${enabled}`, async sub => {
+      const f = clientFixture(sub);
+      const older = await f.installOlder();
+      await main(['--claude'], f.options);
+      const backup = f.retained(older);
+      f.c.refuse = true;
+      let serveAttempts = 0;
+      let returnAttempts = 0;
+      hook(sub, 'renameSync', original => (from, to) => {
+        if (path.resolve(String(from)) === path.resolve(backup) && path.resolve(String(to)) === path.resolve(f.stage)) {
+          serveAttempts++;
+          if (serveAttempts === 1) throw Object.assign(new Error('serveRetained EBUSY'), { code: 'EBUSY' });
+        } else if (path.resolve(String(from)) === path.resolve(f.stage) && path.resolve(String(to)) === path.resolve(backup)) {
+          returnAttempts++;
+          if (returnAttempts === 1) throw Object.assign(new Error('returnRetained EBUSY'), { code: 'EBUSY' });
+        }
+        return original(from, to);
+      });
+      const error = await main([], { ...f.options, liveUpgrade: { enabled } }).then(() => assert.fail('run must fail'), e => e);
+      if (!enabled) {
+        assert.equal(serveAttempts, 1, 'liveUpgrade.enabled=false must not retry serveRetained holder->destination rename');
+        assert.equal(returnAttempts, 0);
+        assert.match(error.message, /Rollback could not finish/);
+      } else {
+        assert.equal(serveAttempts, 2, 'liveUpgrade.enabled=true must retry transient serveRetained holder->destination EBUSY');
+        assert.equal(returnAttempts, 2, 'liveUpgrade.enabled=true must retry transient serveRetained destination->holder EBUSY');
+        assert.doesNotMatch(error.message, /Rollback could not finish/);
+        assert.deepEqual(f.codexRuns(), [older]);
+      }
+    });
+  }
+
+  // 2. installSelected propagates liveUpgrade to grantClaudeSendPermission (enabled: false fails immediately on settings.json EBUSY).
+  await t.test('grantClaudeSendPermission liveUpgrade.enabled=false', async sub => {
+    const f = clientFixture(sub);
+    const settingsPath = path.join(f.homeDir, '.claude', 'settings.json');
+    let linkAttempts = 0;
+    hook(sub, 'linkSync', original => (from, to) => {
+      if (path.resolve(String(to)) === path.resolve(settingsPath)) {
+        linkAttempts++;
+        throw Object.assign(new Error('settings publish EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    await assert.rejects(
+      main(['--claude'], { ...f.options, liveUpgrade: { enabled: false, fileTimeoutMs: 500 } }),
+      /EBUSY/,
+    );
+    assert.equal(linkAttempts, 1, 'liveUpgrade.enabled=false must reach grantClaudeSendPermission without retrying');
+  });
+});

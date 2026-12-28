@@ -84,7 +84,7 @@ export async function saveJson(file, state, { signal, check = () => throwIfStopp
   check();
   const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(tmp, store.encodeState(state, { reserve }), { flag: 'wx', mode: 0o600 });
+    fs.writeFileSync(tmp, store.encodeState(state, { reserve }), { flag: 'wx', mode: 0o600, flush: true });
     const until = performance.now() + 1000;
     for (;;) {
       check();

@@ -16,7 +16,7 @@ import { readProcessStart, stopProcessProbe, testing, verifyClaudeProcess } from
 import { listClaudeConversations } from '../lib/providers/claude/history.mjs';
 import { callerSessionId, canonicalClaudeSocket, resolveClaudeCaller, resolveClaudeSession, sendToClaude, verifiedClaudeSessions } from '../lib/providers/claude/sessions.mjs';
 import { pinnedPowerShellPath } from '../lib/child-env.mjs';
-import { CallDeadlineError, inquire, startCall } from '../lib/call-time.mjs';
+import { CallDeadlineError, deadlineOf, inquire, startCall } from '../lib/call-time.mjs';
 import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { mockPipe, nativeFixture } from './native-helpers.mjs';
 
@@ -2051,5 +2051,161 @@ test('R9 [C5 P2-2]: native sendToClaude checks throwIfStopped before socket conn
       call.dispose();
       nowMock.mock.restore();
     }
+  }
+});
+
+test('R10 [C5 P2-1]: native sendToClaude createVerifyScope adds 1ms headroom so IEEE-754 1-ULP rounding never breaks parentBinds', {
+  skip: !['win32', 'darwin'].includes(process.platform) && 'Native Claude process identity supports Windows and macOS.',
+}, async t => {
+  const fixture = await nativeFixture(t);
+  const registryDir = path.join(fixture.root, 'sessions-r10-ulp');
+  fs.mkdirSync(registryDir, { recursive: true });
+  const pipe = await mockPipe(t);
+  const sessionId = randomUUID();
+  const token = 'a'.repeat(32);
+  const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
+  const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({
+    pid: process.pid, sessionId, entrypoint: 'cli', procStart, pidDomain,
+    messagingSocketPath: pipe.pipePath, cwd: fixture.cwd, name: 'ULP Check', status: 'idle',
+  }));
+  const keyHash = createHash('sha256').update(canonicalClaudeSocket(pipe.pipePath)).digest('hex');
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.${keyHash}.key`), JSON.stringify({
+    peerToken: token, [process.platform === 'win32' ? 'procStartFt' : 'procStart']: procStart, pidDomain,
+  }));
+
+  const resolved = await resolveClaudeSession(sessionId, { registryDir, probe: async () => ({ start: procStart }) });
+
+  // Exact IEEE-754 pair where verifyStartedAt + (parentDeadline - verifyStartedAt) < parentDeadline
+  // and remainingMs < 15_000 so inquire()'s attempt signal inherits parentDeadline directly.
+  let now = 2000;
+  const nowMock = t.mock.method(performance, 'now', () => now);
+  const call = startCall({ startedAt: 2000, deadlineMs: 10144.9 });
+  assert.equal(deadlineOf(call.signal), 12144.9);
+  assert.ok(2048.3 + (12144.9 - 2048.3) < 12144.9, 'sanity check IEEE-754 1-ULP underflow');
+
+  let capturedDeadline;
+  try {
+    now = 2048.3;
+    const res = await sendToClaude({
+      ...resolved,
+      message: 'IEEE-754 headroom test',
+      signal: call.signal,
+      probe: async (_pid, { signal }) => {
+        capturedDeadline = deadlineOf(signal);
+        return { start: procStart };
+      },
+    });
+    assert.equal(res.status, 'written');
+    assert.equal(
+      capturedDeadline,
+      deadlineOf(call.signal),
+      'native createVerifyScope must preserve exact parentDeadline under IEEE-754 1-ULP rounding',
+    );
+  } finally {
+    call.dispose();
+    nowMock.mock.restore();
+  }
+});
+
+test('R10 [C5 P2-2]: verifyClaudeProcess rejects malformed macOS procStart fast as invalid before calling probe', async () => {
+  for (const badProcStart of [
+    '133700000000000000',
+    'not-a-ps-date',
+    'Thu Oct  8 02:03:04 2026\n',
+    '2026-10-08T02:03:04Z',
+    'Thu Oct 99 02:03:04 2026',
+  ]) {
+    const probe = counted(() => assert.fail(`malformed darwin procStart ${JSON.stringify(badProcStart)} must not probe`));
+    await assert.rejects(
+      verifyClaudeProcess({ ...darwinRecord, procStart: badProcStart }, { platform: 'darwin', hostName: 'fixture', probe }),
+      error => error.kind === 'invalid' && /another computer or has invalid creation metadata/.test(error.message),
+    );
+    assert.equal(probe.calls, 0);
+  }
+});
+
+test('R10 [C5 P2-3]: sessions.mjs readRegularJson skips Atomics.wait retries when corrupt JSON has a future mtime (backward NTP jump)', async t => {
+  const fixture = await nativeFixture(t);
+  const registryDir = path.join(fixture.root, 'sessions-r10-ntp');
+  fs.mkdirSync(registryDir, { recursive: true });
+  const recordPath = path.join(registryDir, `${process.pid}.json`);
+  fs.writeFileSync(recordPath, '{"pid":');
+  const futureDate = new Date(Date.now() + 10_000);
+  fs.utimesSync(recordPath, futureDate, futureDate);
+
+  const waits = t.mock.method(Atomics, 'wait', () => assert.fail('future-mtime corrupt registry JSON must not stall via Atomics.wait'));
+  let opens = 0;
+  const origOpen = fs.openSync;
+  const openMock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+    if (file === recordPath) opens++;
+    return origOpen.call(fs, file, ...rest);
+  });
+  try {
+    assert.equal(callerSessionId({ registryDir, parentPid: process.pid }), null);
+    assert.equal(opens, 1);
+    assert.equal(waits.mock.callCount(), 0);
+  } finally {
+    openMock.mock.restore();
+    waits.mock.restore();
+  }
+});
+
+test('R10 [CI macOS]: WindowsProcessHelper refs abandonedMs timer while live followers wait and unrefs it whenever the queue empties', async () => {
+  let stallFirst = true;
+  const spawned = [];
+  const helper = new testing.WindowsProcessHelper({
+    idleMs: 60_000,
+    abandonedMs: 40,
+    spawnImpl() {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stdout.setEncoding = () => {};
+      child.stdin = new EventEmitter();
+      child.stdin.end = () => {};
+      child.killed = false;
+      child.kill = () => { child.killed = true; };
+      child.stdin.write = line => {
+        const pid = Number(line.trim());
+        if (!stallFirst) queueMicrotask(() => child.stdout.emit('data', `S:${pid}000\r\n`));
+      };
+      spawned.push(child);
+      queueMicrotask(() => child.stdout.emit('data', 'R\r\n'));
+      return child;
+    },
+  });
+  try {
+    const ac1 = new AbortController();
+    const q1 = helper.query(501, ac1.signal, { killOnAbort: false });
+    await new Promise(setImmediate);
+
+    // 1. Abandon active job with empty queue -> abandonedMs timer stays unref'd so idle process can exit.
+    ac1.abort();
+    await assert.rejects(q1, { transient: true });
+    assert.equal(helper.active?.abandoned, true);
+    assert.equal(helper.active.timer.hasRef(), false, 'abandoned placeholder with empty queue must keep timer unref’d');
+
+    // 2. Enqueue a live follower -> timer must be ref'd to keep the event loop alive until abandonedMs or reply.
+    const ac2 = new AbortController();
+    const q2 = helper.query(502, ac2.signal);
+    assert.equal(helper.active.timer.hasRef(), true, 'enqueuing behind abandoned placeholder must ref abandonedMs timer');
+
+    // 3. Abort the follower so queue empties again -> timer must be unref'd again.
+    ac2.abort();
+    await assert.rejects(q2, { transient: true });
+    assert.equal(helper.active?.abandoned, true);
+    assert.equal(helper.active.timer.hasRef(), false, 'emptying queue while abandoned placeholder remains active must unref timer');
+
+    // 4. Enqueue another live follower -> timer refs again and fires after 40ms to reject q3 and kill stalled helper.
+    const q3 = helper.query(503);
+    assert.equal(helper.active.timer.hasRef(), true);
+    await assert.rejects(q3, { transient: true });
+    assert.equal(spawned[0].killed, true);
+
+    stallFirst = false;
+    assert.deepEqual(await helper.query(504), { start: '504000' });
+    assert.equal(spawned.length, 2);
+  } finally {
+    helper.stop();
   }
 });

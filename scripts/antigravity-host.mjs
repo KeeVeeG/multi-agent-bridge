@@ -97,7 +97,7 @@ export async function runAntigravityHostSidecar({
     stdin.on?.('error', ignoreStdinError);
   };
   try {
-    if (hasUnsafeNodeDebug(env)) {
+    if (hasUnsafeNodeDebug(env, { platform })) {
       logError.write(`Antigravity bridge host did not start: ${UNSAFE_NODE_DEBUG_ADVICE}\n`);
       return 1;
     }
@@ -198,7 +198,7 @@ export async function runAntigravityHostSidecar({
     }
 
     try {
-      stateDir = defaultStateDir({ env: effectiveEnv });
+      stateDir = defaultStateDir({ env: effectiveEnv, platform });
       if (startupController.signal.aborted) {
         detachStartupListeners();
         emitStartupCancelledStop();
@@ -227,6 +227,9 @@ export async function runAntigravityHostSidecar({
             };
           } catch (findError) {
             if (startupController.signal.aborted) throw findError;
+            if (findError?.code === 'HOST_JSON_CORRUPT') {
+              return { aborted: false, existing: null };
+            }
             if (findError?.reason !== 'state_busy' || busyAttempts >= STARTUP_STATE_BUSY_RETRIES) {
               throw findError;
             }

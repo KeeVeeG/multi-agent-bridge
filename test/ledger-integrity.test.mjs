@@ -8,7 +8,8 @@ import test from 'node:test';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
 import { listMessages, lookupMessage, repairSettlement, retainSettlement, routedRecord, saveJson } from '../lib/call-store.mjs';
 import { defaultStateDir, ensureStateDirectory, legacyStatePaths } from '../lib/state-directory.mjs';
-import { allocateOrder, createSession, finishMessage, getSession, readSession, recordMessage, withStateLock } from '../lib/store.mjs';
+import { replaceTextSync } from '../lib/state-files.mjs';
+import { allocateOrder, createSession, finishMessage, getSession, readSession, recordMessage, withStateLock, withStateLockAsync } from '../lib/store.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
 const lock = (_, run) => run();
@@ -308,4 +309,48 @@ test('R9 C7-P1-4: ledger-worker preserves warm cache across pre-load deadline/ca
   const afterStorage = await call('lookup', [sender, draft]);
   assert.equal(afterStorage.error, undefined);
   assert.equal(Atomics.load(ctrl, 0), 5, 'storage error must invalidate cached snapshot');
+});
+
+test('R10 C7-P2-3: atomic temp writes pass flush: true in replaceTextSync, saveJson, and state-lock publish', async t => {
+  const { owner, session } = await setup(t);
+  const docFile = path.join(owner.root, 'atomic-doc.json');
+  const syncLockDir = path.join(owner.root, 'sync-lock-flush');
+  const asyncLockDir = path.join(owner.root, 'async-lock-flush');
+  const origWrite = fs.writeFileSync;
+  const writes = [];
+
+  t.mock.method(fs, 'writeFileSync', (target, data, opts) => {
+    if (typeof target === 'string' && target.endsWith('.tmp')) {
+      writes.push({ target, opts });
+    }
+    return origWrite(target, data, opts);
+  });
+
+  // 1. lib/state-files.mjs replaceTextSync
+  replaceTextSync(docFile, '{"ok":true}\n');
+  // 2. lib/call-store.mjs saveJson
+  await saveJson(session.stateFile, readSession(session));
+  // 3. lib/state-lock.mjs publish (sync + async)
+  assert.equal(withStateLock(syncLockDir, () => 'sync-ok'), 'sync-ok');
+  assert.equal(await withStateLockAsync(asyncLockDir, async () => 'async-ok'), 'async-ok');
+
+  fs.writeFileSync.mock.restore();
+
+  const expectedOpts = { flag: 'wx', mode: 0o600, flush: true };
+  const byPrefix = prefix => writes.filter(entry => entry.target.startsWith(`${prefix}.`));
+  const docWrites = byPrefix(docFile);
+  const stateWrites = byPrefix(session.stateFile);
+  const syncLockWrites = byPrefix(path.join(syncLockDir, 'state.lock'));
+  const asyncLockWrites = byPrefix(path.join(asyncLockDir, 'state.lock'));
+
+  assert.equal(docWrites.length, 1);
+  assert.equal(stateWrites.length, 1);
+  assert.equal(syncLockWrites.length, 1);
+  assert.equal(asyncLockWrites.length, 1);
+  for (const entry of [...docWrites, ...stateWrites, ...syncLockWrites, ...asyncLockWrites]) {
+    assert.deepEqual(entry.opts, expectedOpts, `expected flush: true atomic options for ${entry.target}`);
+  }
+  assert.equal(fs.readFileSync(docFile, 'utf8'), '{"ok":true}\n');
+  assert.equal(fs.existsSync(path.join(syncLockDir, 'state.lock')), false);
+  assert.equal(fs.existsSync(path.join(asyncLockDir, 'state.lock')), false);
 });

@@ -1383,3 +1383,202 @@ test('R9 [C7 P2-6]: requestBounded tags pre-dispatch abort/budget errors with de
     }
   }
 });
+
+test('R10 [C6 P1-1]: sibling registration sorting aligns mixed-case Windows SERVICE-*.json and prefix-sharing channels deterministically', async t => {
+  const stateDir = makeTempDir(t);
+  const entries = [
+    ['SERVICE-zeta.JSON', 4451],
+    ['service-dev.json', 4452],
+    ['SERVICE-dev-1.json', 4453],
+    ['service-v2.json', 4454],
+    ['SERVICE-v2.1.JSON', 4455],
+    ['service-Beta.json', 4456],
+    ['SERVICE-alpha.json', 4457],
+  ];
+  for (const [name, port] of entries) {
+    fs.writeFileSync(path.join(stateDir, name), JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid }));
+  }
+
+  // Verify both sync and async discovery sort identically on Windows (case-insensitive primary, code-unit tie-break).
+  for (const discover of [discoverOpenCodeRegistrations, discoverOpenCodeRegistrationsAsync]) {
+    const res = await discover({ env: {}, platform: 'win32', opencode: { stateDir } });
+    assert.equal(res.issues.length, 0);
+    assert.deepEqual(
+      res.registrations.map(r => r.channel),
+      ['alpha', 'Beta', 'dev-1', 'dev', 'v2.1', 'v2', 'zeta'],
+    );
+  }
+});
+
+test('R10 [C7 P1-1]: preDispatchStopError preserves BRIDGE_OUTPUT_BUSY / server_busy without mutating signal.reason in place', async t => {
+  // 1. Pre-aborted BRIDGE_OUTPUT_BUSY signal (frozen AND non-frozen) preserves server_busy & never mutates signal.reason.
+  for (const freeze of [false, true]) {
+    for (const includeReason of [true, false]) {
+      const busy = Object.assign(
+        new Error('The reply stream is busy.'),
+        { code: 'BRIDGE_OUTPUT_BUSY', ...(includeReason ? { reason: 'server_busy' } : {}) },
+      );
+      if (freeze) Object.freeze(busy);
+      const ac = new AbortController();
+      ac.abort(busy);
+
+      let caught;
+      await assert.rejects(
+        requestBounded('http://127.0.0.1:4096/api/session/ses_busy/prompt', {
+          method: 'POST',
+          body: '{}',
+          signal: ac.signal,
+        }),
+        err => { caught = err; return true; },
+      );
+      assert.ok(caught instanceof Error);
+      assert.notEqual(caught, busy, 'must clone BRIDGE_OUTPUT_BUSY rather than mutating shared signal.reason');
+      assert.equal(caught.code, 'BRIDGE_OUTPUT_BUSY');
+      assert.equal(caught.reason, 'server_busy');
+      assert.equal(caught.deliveryUnknown, false);
+      assert.equal(caught.message, 'The reply stream is busy.');
+      assert.equal(Object.hasOwn(busy, 'deliveryUnknown'), false, 'signal.reason must not be mutated with deliveryUnknown');
+      if (includeReason) {
+        assert.equal(busy.reason, 'server_busy');
+      } else {
+        assert.equal(Object.hasOwn(busy, 'reason'), false, 'signal.reason must not be mutated with reason');
+      }
+    }
+  }
+
+  // 2. sendOpenCodePrompt pre-connect failure colliding with a frozen BRIDGE_OUTPUT_BUSY abort preserves server_busy without mutating signal.reason.
+  {
+    const closed = await startStubServer(t, (_req, res) => { res.writeHead(200); res.end('{}'); });
+    const closedPort = closed.port;
+    await new Promise(resolve => closed.server.close(resolve));
+
+    const busyReason = Object.freeze(Object.assign(
+      new Error('The reply stream is busy.'),
+      { reason: 'server_busy', code: 'BRIDGE_OUTPUT_BUSY' },
+    ));
+    const ac = new AbortController();
+    let infoDone = false;
+    const origRequest = http.request;
+    const reqMock = t.mock.method(http, 'request', (options, cb) => {
+      if (options.method === 'GET' && options.path === '/api/info') {
+        const req = new EventEmitter();
+        req.destroy = () => {};
+        req.end = () => {
+          infoDone = true;
+          const socket = { remoteAddress: '127.0.0.1' };
+          req.emit('socket', socket);
+          const body = JSON.stringify({ version: '2.5.0', pid: process.pid });
+          const res = new EventEmitter();
+          res.socket = socket;
+          res.statusCode = 200;
+          res.headers = { 'content-length': String(Buffer.byteLength(body)) };
+          res.complete = true;
+          res.destroy = () => {};
+          cb(res);
+          queueMicrotask(() => {
+            res.emit('data', Buffer.from(body));
+            res.emit('end');
+          });
+        };
+        return req;
+      }
+      // Abort with frozen BRIDGE_OUTPUT_BUSY right as POST hits pre-connect ECONNREFUSED.
+      const req = origRequest(options, cb);
+      req.once('error', () => { ac.abort(busyReason); });
+      return req;
+    });
+    try {
+      let caught;
+      await assert.rejects(
+        sendOpenCodePrompt({
+          sessionId: 'ses_busy_pre',
+          messageId: 'msg-busy-pre',
+          text: 'Never sent',
+          signal: ac.signal,
+          opencode: { url: `http://127.0.0.1:${closedPort}` },
+        }),
+        err => { caught = err; return true; },
+      );
+      assert.equal(infoDone, true);
+      assert.ok(caught instanceof Error);
+      assert.notEqual(caught, busyReason);
+      assert.equal(caught.code, 'BRIDGE_OUTPUT_BUSY');
+      assert.equal(caught.reason, 'server_busy');
+      assert.equal(caught.deliveryUnknown, false);
+      assert.equal(Object.hasOwn(busyReason, 'deliveryUnknown'), false);
+    } finally {
+      reqMock.mock.restore();
+    }
+  }
+});
+
+test('R10 [C7 P1-2]: readServiceRegistrationOnce opens with O_NONBLOCK and fails closed immediately if a FIFO is swapped before openSync', async t => {
+  const stateDir = makeTempDir(t);
+  const serviceFile = path.join(stateDir, 'service.json');
+  fs.writeFileSync(serviceFile, JSON.stringify({ url: 'http://127.0.0.1:4096', pid: process.pid }));
+
+  const expectedFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+  // 1. Verify exact openSync flags on normal read (both sync and async discovery).
+  for (const discover of [discoverOpenCodeRegistrations, discoverOpenCodeRegistrationsAsync]) {
+    const seenFlags = [];
+    const spyingFs = {
+      lstatSync: (...a) => fs.lstatSync(...a),
+      realpathSync: (...a) => fs.realpathSync(...a),
+      fstatSync: (...a) => fs.fstatSync(...a),
+      readSync: (...a) => fs.readSync(...a),
+      closeSync: (...a) => fs.closeSync(...a),
+      readdirSync: (...a) => fs.readdirSync(...a),
+      openSync: (target, flags, ...rest) => {
+        seenFlags.push(flags);
+        return fs.openSync(target, flags, ...rest);
+      },
+    };
+    const res = await discover({ env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: serviceFile }, fsImpl: spyingFs });
+    assert.equal(res.issues.length, 0);
+    assert.equal(res.registrations.length, 1);
+    assert.deepEqual(seenFlags, [expectedFlags]);
+    if (fs.constants.O_NONBLOCK) {
+      assert.notEqual(seenFlags[0] & fs.constants.O_NONBLOCK, 0, 'O_NONBLOCK bit must be set on POSIX');
+    }
+  }
+
+  // 2. FIFO swapped between lstatSync and openSync fails closed immediately without hanging or retrying, and closes fd.
+  for (const discover of [discoverOpenCodeRegistrations, discoverOpenCodeRegistrationsAsync]) {
+    let opens = 0;
+    let closes = 0;
+    const fifoFs = {
+      lstatSync: (...a) => fs.lstatSync(...a),
+      realpathSync: (...a) => fs.realpathSync(...a),
+      readdirSync: (...a) => fs.readdirSync(...a),
+      readSync: () => { throw new Error('must never read from a FIFO'); },
+      openSync: (_target, flags) => {
+        opens++;
+        assert.equal(flags, expectedFlags);
+        return 777;
+      },
+      fstatSync: fd => {
+        assert.equal(fd, 777);
+        return {
+          dev: 1n,
+          ino: 99n,
+          size: 0n,
+          mtimeNs: 1n,
+          ctimeNs: 1n,
+          isFile: () => false,
+          isFIFO: () => true,
+          isSymbolicLink: () => false,
+        };
+      },
+      closeSync: fd => {
+        assert.equal(fd, 777);
+        closes++;
+      },
+    };
+    const res = await discover({ env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: serviceFile }, fsImpl: fifoFs });
+    assert.equal(opens, 1, 'FIFO swap must fail closed immediately without retrying');
+    assert.equal(closes, 1, 'opened FIFO descriptor must be closed in finally');
+    assert.equal(res.registrations.length, 0);
+    assert.equal(res.issues[0]?.reason, 'state_unavailable');
+  }
+});

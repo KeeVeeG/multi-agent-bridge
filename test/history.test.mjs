@@ -424,9 +424,7 @@ test('R9 [C6 P2-4]: root directory change or access loss mid-project-scan aborts
   {
     const fixture = await nativeFixture(t);
     const projectsDir = path.join(fixture.root, 'projects-r9-root-gone');
-    const outsideDir = path.join(fixture.root, 'outside-r9-root');
     fs.mkdirSync(projectsDir, { recursive: true });
-    fs.mkdirSync(outsideDir, { recursive: true });
     for (let i = 0; i < 12; i++) {
       writeHistory(path.join(projectsDir, `proj-${String(i).padStart(2, '0')}`), randomUUID(), [
         { type: 'custom-title', customTitle: `Title ${i}`, cwd: fixture.cwd },
@@ -436,16 +434,20 @@ test('R9 [C6 P2-4]: root directory change or access loss mid-project-scan aborts
     let rootSwapped = false;
     const openedProjects = [];
     const origOpendir = fsPromises.opendir;
-    const mock = t.mock.method(fsPromises, 'opendir', async (directory, ...args) => {
+    const origLstat = fsPromises.lstat;
+    const opendirMock = t.mock.method(fsPromises, 'opendir', async (directory, ...args) => {
       if (directory !== projectsDir) {
         openedProjects.push(path.basename(directory));
-        if (!rootSwapped) {
-          rootSwapped = true;
-          fs.renameSync(projectsDir, path.join(fixture.root, 'original-r9-root'));
-          fs.symlinkSync(outsideDir, projectsDir, process.platform === 'win32' ? 'junction' : 'dir');
-        }
+        rootSwapped = true;
       }
       return origOpendir.call(fsPromises, directory, ...args);
+    });
+    const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...args) => {
+      const stat = await origLstat.call(fsPromises, target, ...args);
+      if (rootSwapped && String(target) === projectsDir) {
+        return { ...stat, isSymbolicLink: () => true, isDirectory: () => true };
+      }
+      return stat;
     });
     try {
       const result = await listClaudeConversations({
@@ -465,7 +467,8 @@ test('R9 [C6 P2-4]: root directory change or access loss mid-project-scan aborts
       );
       assert.ok(openedProjects.length <= 4, `scanNative must abort after first window instead of looping remaining projects, opened ${openedProjects.length}`);
     } finally {
-      mock.mock.restore();
+      lstatMock.mock.restore();
+      opendirMock.mock.restore();
     }
   }
 
@@ -518,5 +521,264 @@ test('R9 [C6 P2-4]: root directory change or access loss mid-project-scan aborts
       lstatMock.mock.restore();
       opendirMock.mock.restore();
     }
+  }
+});
+
+test('R10 [C6 P1-2]: verifyDirectory classifies EACCES as DIRECTORY_UNAVAILABLE across historyMetadata, scanNative, and final verification without spurious warnings', async t => {
+  // 1. Project directory EACCES during sidecarTitle propagates DIRECTORY_UNAVAILABLE (project unavailable warning only; no sidecar or file-skipped warning).
+  {
+    const fixture = await nativeFixture(t);
+    const projectsDir = path.join(fixture.root, 'projects-r10-proj-eacces');
+    const projectDir = path.join(projectsDir, 'proj-1');
+    const sessionId = randomUUID();
+    const otherId = randomUUID();
+    const sidecarDir = path.join(projectDir, sessionId);
+    fs.mkdirSync(sidecarDir, { recursive: true });
+    const firstFile = path.join(projectDir, `${sessionId}.jsonl`);
+    writeHistory(projectDir, sessionId, [{ type: 'custom-title', sessionId, customTitle: 'Fallback', cwd: fixture.cwd }]);
+    writeHistory(projectDir, otherId, [{ type: 'custom-title', sessionId: otherId, customTitle: 'Second', cwd: fixture.cwd }]);
+    fs.writeFileSync(path.join(sidecarDir, 'custom-title.json'), JSON.stringify({ customTitle: 'Sidecar' }));
+
+    let openedFirst = false;
+    const origOpen = fsPromises.open;
+    const origLstat = fsPromises.lstat;
+    const openMock = t.mock.method(fsPromises, 'open', async (target, ...args) => {
+      if (String(target) === firstFile) openedFirst = true;
+      return origOpen.call(fsPromises, target, ...args);
+    });
+    const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...args) => {
+      if (openedFirst && String(target) === projectDir) {
+        throw Object.assign(new Error('project access denied'), { code: 'EACCES' });
+      }
+      return origLstat.call(fsPromises, target, ...args);
+    });
+    try {
+      const res = await listClaudeConversations({
+        projectsDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-r10-c6-1',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.deepEqual(res.conversations, []);
+      assert.ok(res.warnings.includes('Some Claude project metadata directories could not be verified. Check read access, then retry.'));
+      assert.equal(res.warnings.some(w => /custom title metadata/.test(w)), false, 'project EACCES must not emit sidecar fallback warning');
+      assert.equal(res.warnings.some(w => /conversation metadata was unreadable/.test(w)), false, 'project EACCES must not emit file-skipped warning');
+    } finally {
+      lstatMock.mock.restore();
+      openMock.mock.restore();
+    }
+  }
+
+  // 2. Root directory EACCES during historyMetadata aborts scanNative immediately with ONLY root unavailable warning.
+  {
+    const fixture = await nativeFixture(t);
+    const projectsDir = path.join(fixture.root, 'projects-r10-root-eacces-meta');
+    const projectDir = path.join(projectsDir, 'proj-1');
+    const sessionId = randomUUID();
+    const jsonlFile = path.join(projectDir, `${sessionId}.jsonl`);
+    writeHistory(projectDir, sessionId, [{ type: 'custom-title', sessionId, customTitle: 'One', cwd: fixture.cwd }]);
+
+    let openedJsonl = false;
+    const origOpen = fsPromises.open;
+    const origLstat = fsPromises.lstat;
+    const openMock = t.mock.method(fsPromises, 'open', async (target, ...args) => {
+      if (String(target) === jsonlFile) openedJsonl = true;
+      return origOpen.call(fsPromises, target, ...args);
+    });
+    const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...args) => {
+      if (openedJsonl && String(target) === projectsDir) {
+        throw Object.assign(new Error('root access denied during metadata'), { code: 'EACCES' });
+      }
+      return origLstat.call(fsPromises, target, ...args);
+    });
+    try {
+      const res = await listClaudeConversations({
+        projectsDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-r10-c6-2',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.deepEqual(res.conversations, []);
+      assert.deepEqual(res.warnings, [
+        'The Claude project metadata directory could not be verified; native metadata was skipped. Check read access, then retry.',
+      ]);
+    } finally {
+      lstatMock.mock.restore();
+      openMock.mock.restore();
+    }
+  }
+
+  // 3. Root change or EACCES during listClaudeConversations final project verification loop clears earlier projects,
+  //    emits ONLY the root warning (no spurious project warning), and breaks immediately without checking later projects.
+  for (const mode of ['changed', 'unavailable']) {
+    const fixture = await nativeFixture(t);
+    const projectsDir = path.join(fixture.root, `projects-r10-final-${mode}`);
+    const registryDir = path.join(fixture.root, `reg-r10-final-${mode}`);
+    fs.mkdirSync(registryDir, { recursive: true });
+    const names = ['proj-a', 'proj-b', 'proj-c']
+      .map(name => ({ name, key: hash(name) }))
+      .sort((a, b) => (a.key < b.key ? -1 : 1));
+    for (const entry of names) {
+      writeHistory(path.join(projectsDir, entry.name), randomUUID(), [
+        { type: 'custom-title', customTitle: `Title ${entry.name}`, cwd: fixture.cwd },
+      ]);
+    }
+    const dirA = path.join(projectsDir, names[0].name);
+    const dirC = path.join(projectsDir, names[2].name);
+
+    let inFinalVerify = false;
+    let firstProjectVerified = false;
+    let dirCVerifiedInFinal = false;
+    const origReaddirSync = fs.readdirSync;
+    const origLstat = fsPromises.lstat;
+    const readdirMock = t.mock.method(fs, 'readdirSync', (target, ...args) => {
+      if (String(target) === registryDir) inFinalVerify = true;
+      return origReaddirSync.call(fs, target, ...args);
+    });
+    const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...args) => {
+      const targetStr = String(target);
+      if (inFinalVerify && targetStr === dirC) dirCVerifiedInFinal = true;
+      if (firstProjectVerified && targetStr === projectsDir) {
+        if (mode === 'unavailable') throw Object.assign(new Error('root denied mid-final'), { code: 'EACCES' });
+        const stat = await origLstat.call(fsPromises, target, ...args);
+        return { ...stat, isSymbolicLink: () => true, isDirectory: () => true };
+      }
+      const stat = await origLstat.call(fsPromises, target, ...args);
+      if (inFinalVerify && targetStr === dirA) firstProjectVerified = true;
+      return stat;
+    });
+    try {
+      const res = await listClaudeConversations({
+        projectsDir,
+        registryDir,
+        stateDir: fixture.stateDir,
+        ownerThreadId: `owner-r10-final-${mode}`,
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.equal(firstProjectVerified, true, 'proj-a must have verified before root fault triggered');
+      assert.equal(dirCVerifiedInFinal, false, 'final loop must break immediately on root fault without verifying proj-c');
+      assert.deepEqual(res.conversations, [], 'earlier verified proj-a conversations must be cleared');
+      assert.equal(res.next_cursor, null);
+      const expectedRootWarning = mode === 'changed'
+        ? 'The Claude project metadata directory changed during the read; native metadata was skipped. Refresh to retry.'
+        : 'The Claude project metadata directory could not be verified; native metadata was skipped. Check read access, then retry.';
+      assert.deepEqual(res.warnings, [expectedRootWarning], `mode=${mode} must emit only root warning with zero spurious project warnings`);
+    } finally {
+      lstatMock.mock.restore();
+      readdirMock.mock.restore();
+    }
+  }
+});
+
+test('R10 [C6 P2-2]: historyMetadata and sidecarTitle strip leading UTF-8 BOM cleanly', async t => {
+  const fixture = await nativeFixture(t);
+  const projectsDir = path.join(fixture.root, 'projects-r10-bom');
+  const projectDir = path.join(projectsDir, 'proj-bom');
+  fs.mkdirSync(projectDir, { recursive: true });
+
+  const idJsonlBom = randomUUID();
+  const idSidecarBom = randomUUID();
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+
+  // 1. .jsonl starting with UTF-8 BOM parses first line's custom-title, cwd, and timestamp cleanly.
+  const firstLine = JSON.stringify({
+    type: 'custom-title',
+    sessionId: idJsonlBom,
+    customTitle: 'BOM JSONL Title',
+    cwd: fixture.cwd,
+    timestamp: '2026-02-03T04:05:06.000Z',
+  }) + '\n';
+  fs.writeFileSync(path.join(projectDir, `${idJsonlBom}.jsonl`), Buffer.concat([bom, Buffer.from(firstLine, 'utf8')]));
+
+  // 2. custom-title.json sidecar starting with UTF-8 BOM overrides fallback title cleanly with zero warnings.
+  writeHistory(projectDir, idSidecarBom, [{ type: 'custom-title', sessionId: idSidecarBom, customTitle: 'Fallback Title', cwd: fixture.cwd }]);
+  const sidecarDir = path.join(projectDir, idSidecarBom);
+  fs.mkdirSync(sidecarDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(sidecarDir, 'custom-title.json'),
+    Buffer.concat([bom, Buffer.from(JSON.stringify({ customTitle: 'BOM Sidecar Title' }), 'utf8')]),
+  );
+
+  const res = await listClaudeConversations({
+    projectsDir,
+    registryDir: path.join(fixture.root, 'absent'),
+    stateDir: fixture.stateDir,
+    ownerThreadId: 'owner-r10-bom',
+    exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+  });
+  assert.deepEqual(res.warnings, [], 'UTF-8 BOM files must parse with zero warnings');
+  const first = res.conversations.find(c => c.session_id === idJsonlBom);
+  const second = res.conversations.find(c => c.session_id === idSidecarBom);
+  assert.equal(first?.title, 'BOM JSONL Title');
+  assert.equal(first?.cwd, fixture.cwd);
+  assert.equal(second?.title, 'BOM Sidecar Title');
+});
+
+test('R10 [C6 P2-3]: historyMetadata bounds mtimeMs and record.timestamp to [0, 8.64e15] and defaults last_activity_at to null when neither is valid', async t => {
+  const fixture = await nativeFixture(t);
+  const projectsDir = path.join(fixture.root, 'projects-r10-epoch');
+  const projectDir = path.join(projectsDir, 'proj-epoch');
+  fs.mkdirSync(projectDir, { recursive: true });
+
+  const idPoisonedRecord = randomUUID();
+  const idBadMtimeGoodRecord = randomUUID();
+  const idBothOutOfRange = randomUUID();
+  const idMaxBoundary = randomUUID();
+
+  writeHistory(projectDir, idPoisonedRecord, [
+    { type: 'custom-title', sessionId: idPoisonedRecord, customTitle: 'Valid Mtime Only', timestamp: 8.64e15 + 1 },
+    { type: 'user', sessionId: idPoisonedRecord, timestamp: 1e20 },
+    { type: 'user', sessionId: idPoisonedRecord, timestamp: -500 },
+    { type: 'user', sessionId: idPoisonedRecord, timestamp: -0.5 },
+  ]);
+  writeHistory(projectDir, idBadMtimeGoodRecord, [
+    { type: 'custom-title', sessionId: idBadMtimeGoodRecord, customTitle: 'Good Record Timestamp', timestamp: 1700000000123.9 },
+  ]);
+  writeHistory(projectDir, idBothOutOfRange, [
+    { type: 'custom-title', sessionId: idBothOutOfRange, customTitle: 'No Valid Timestamp', timestamp: 9e15 },
+    { type: 'user', sessionId: idBothOutOfRange, timestamp: -100 },
+  ]);
+  writeHistory(projectDir, idMaxBoundary, [
+    { type: 'custom-title', sessionId: idMaxBoundary, customTitle: 'Exact Max Epoch', timestamp: 8.64e15 },
+  ]);
+
+  const goodMtime = 1_750_000_000_000n;
+  const badMtimeMap = new Map([
+    [path.join(projectDir, `${idPoisonedRecord}.jsonl`), goodMtime],
+    [path.join(projectDir, `${idBadMtimeGoodRecord}.jsonl`), -5000n],
+    [path.join(projectDir, `${idBothOutOfRange}.jsonl`), 9_000_000_000_000_000n],
+    [path.join(projectDir, `${idMaxBoundary}.jsonl`), -1n],
+  ]);
+
+  const origOpen = fsPromises.open;
+  const openMock = t.mock.method(fsPromises, 'open', async (target, ...args) => {
+    const handle = await origOpen.call(fsPromises, target, ...args);
+    const forcedMtime = badMtimeMap.get(String(target));
+    if (forcedMtime !== undefined) {
+      const origStat = handle.stat.bind(handle);
+      handle.stat = async opts => {
+        const stat = await origStat(opts);
+        return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { mtimeMs: forcedMtime });
+      };
+    }
+    return handle;
+  });
+  try {
+    const res = await listClaudeConversations({
+      projectsDir,
+      registryDir: path.join(fixture.root, 'absent'),
+      stateDir: fixture.stateDir,
+      ownerThreadId: 'owner-r10-epoch',
+      exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+    });
+    const byId = new Map(res.conversations.map(c => [c.session_id, c]));
+    assert.equal(byId.get(idPoisonedRecord)?.last_activity_at, Number(goodMtime), 'out-of-range record timestamps must not poison valid mtimeMs');
+    assert.equal(byId.get(idBadMtimeGoodRecord)?.last_activity_at, 1700000000123, 'valid record timestamp must be used when mtimeMs is out of range');
+    assert.equal(byId.get(idBothOutOfRange)?.last_activity_at, null, 'last_activity_at must default to null when both mtimeMs and timestamps are out of range');
+    assert.equal(byId.get(idMaxBoundary)?.last_activity_at, 8.64e15, 'exact MAX_EPOCH_MS boundary (8.64e15) must remain valid');
+  } finally {
+    openMock.mock.restore();
   }
 });

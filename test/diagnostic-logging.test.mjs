@@ -1580,3 +1580,121 @@ test('R9 C8-P2-5: pruneSegments never pushes deletion into the newest maxSegment
     'active lagging segment 00 must NOT push pruning into newest maxSegments window [01, 02, 03]',
   );
 });
+
+test('R10 C8-P1-3: backward NTP jump prunes stale future-dated segments (> +1d) and bounds readRecentDoctorDiagnostics upper timestamp', t => {
+  const fixedNow = Date.UTC(2026, 11, 28, 12, 0, 0);
+  const env = { MULTI_AGENT_BRIDGE_LOG: 'debug' };
+
+  // 1. Stale future-dated segments (> today + 1 UTC day) are pruned even when appending to an existing segment
+  //    (needsPrune triggers without createdNew) and before count-based pruning so today's live logs survive.
+  {
+    const stateDir = makeTempDir(t);
+    const diagDir = path.join(stateDir, 'diagnostics');
+    fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+    const realDiag = fs.realpathSync.native(diagDir);
+
+    const writeSeg = (name, ts, detail) => {
+      fs.writeFileSync(
+        path.join(realDiag, name),
+        `${JSON.stringify({ v: 1, ts, pid: 1, comp: 'mcp', lvl: 'info', op: 'rpc', detail })}\n`,
+        { mode: 0o600 },
+      );
+    };
+    writeSeg('bridge-20261228-00.jsonl', '2026-12-28T11:00:00.000Z', 'today_live');
+    writeSeg('bridge-20261229-00.jsonl', '2026-12-29T00:05:00.000Z', 'tomorrow_skew_ok');
+    writeSeg('bridge-20261230-00.jsonl', '2026-12-30T00:00:00.000Z', 'future_plus_2d');
+    writeSeg('bridge-20300101-00.jsonl', '2030-01-01T00:00:00.000Z', 'future_2030_00');
+    writeSeg('bridge-20300101-01.jsonl', '2030-01-01T01:00:00.000Z', 'future_2030_01');
+
+    // Existing today-00 has space (createdNew = false), countLimit = 10 (> 5 segments),
+    // so ONLY the futureCutoffUtcMs check in needsPrune triggers pruneSegments!
+    diagEvent(
+      { comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'today_appended' },
+      { stateDir, env, now: () => fixedNow, maxSegments: 10 },
+    );
+
+    const remaining = fs.readdirSync(realDiag).sort();
+    assert.deepEqual(
+      remaining,
+      ['bridge-20261228-00.jsonl', 'bridge-20261229-00.jsonl'],
+      'stale future segments (> +1 UTC day) must be pruned while preserving today and +1d tolerance',
+    );
+    const todayEvents = fs.readFileSync(path.join(realDiag, 'bridge-20261228-00.jsonl'), 'utf8')
+      .trim().split('\n').map(l => JSON.parse(l));
+    assert.deepEqual(todayEvents.map(e => e.detail), ['today_live', 'today_appended']);
+  }
+
+  // 2. When rolling over under a tight maxSegments cap with stale future segments present,
+  //    future segments are pruned first so today's earlier live segment is NOT evicted.
+  {
+    const stateDir = makeTempDir(t);
+    const diagDir = path.join(stateDir, 'diagnostics');
+    fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+    const realDiag = fs.realpathSync.native(diagDir);
+
+    const line = (ts, detail) => `${JSON.stringify({ v: 1, ts, pid: 1, comp: 'mcp', lvl: 'info', op: 'rpc', detail })}\n`;
+    fs.writeFileSync(path.join(realDiag, 'bridge-20261228-00.jsonl'), line('2026-12-28T11:55:00.000Z', 'today_00'), { mode: 0o600 });
+    fs.writeFileSync(path.join(realDiag, 'bridge-20300501-00.jsonl'), line('2030-05-01T00:00:00.000Z', 'future_00'), { mode: 0o600 });
+    fs.writeFileSync(path.join(realDiag, 'bridge-20300501-01.jsonl'), line('2030-05-01T00:01:00.000Z', 'future_01'), { mode: 0o600 });
+
+    // Force rollover from 00 -> 01 with tiny maxSegmentBytes and maxSegments: 2.
+    diagEvent(
+      { comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'today_01' },
+      { stateDir, env, now: () => fixedNow, maxSegmentBytes: 10, maxSegments: 2 },
+    );
+
+    const remaining = fs.readdirSync(realDiag).sort();
+    assert.deepEqual(
+      remaining,
+      ['bridge-20261228-00.jsonl', 'bridge-20261228-01.jsonl'],
+      'stale future segments must be pruned instead of evicting today_00 during rollover',
+    );
+  }
+
+  // 3. readRecentDoctorDiagnostics filters out future-dated events (> now + 5m) so stale future segments
+  //    (even +1d segments tolerated by pruning) never blind bridge_doctor's recent_diagnostics.
+  {
+    const stateDir = makeTempDir(t);
+    const diagDir = path.join(stateDir, 'diagnostics');
+    fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+    const realDiag = fs.realpathSync.native(diagDir);
+
+    const errLine = (msOffset, detail) => JSON.stringify({
+      v: 1,
+      ts: new Date(fixedNow + msOffset).toISOString(),
+      pid: 1,
+      comp: 'mcp',
+      lvl: 'error',
+      op: 'send',
+      ok: false,
+      detail,
+    });
+
+    // Today's segment: 2 real recent errors + 1 within +5m skew tolerance + 1 just over +5m.
+    fs.writeFileSync(
+      path.join(realDiag, 'bridge-20261228-00.jsonl'),
+      [
+        errLine(-120_000, 'real_err_1'),
+        errLine(-30_000, 'real_err_2'),
+        errLine(4 * 60_000, 'minor_skew_err'),
+        errLine(5 * 60_000 + 1000, 'too_far_future_today'),
+      ].join('\n') + '\n',
+      { mode: 0o600 },
+    );
+
+    // Tomorrow's segment (+1d): 10 stale future errors (> limit 6) that sit at the tail of scan order.
+    const futureLines = Array.from({ length: 10 }, (_, i) => errLine(24 * 3600_000 + i * 1000, `stale_future_${i}`));
+    fs.writeFileSync(
+      path.join(realDiag, 'bridge-20261229-00.jsonl'),
+      futureLines.join('\n') + '\n',
+      { mode: 0o600 },
+    );
+
+    const recent = readRecentDoctorDiagnostics({ stateDir, now: fixedNow, limit: 6 });
+    assert.deepEqual(
+      recent.map(ev => ev.detail),
+      ['real_err_1', 'real_err_2', 'minor_skew_err'],
+      'stale future events (> now + 5m) must be excluded so real recent errors remain visible',
+    );
+  }
+});

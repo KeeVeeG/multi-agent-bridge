@@ -1305,3 +1305,44 @@ test('R9 [C6 P1-3]: opencodeProvider.listPanelCatalog bounds disk discovery + HT
     openMock.mock.restore();
   }
 });
+
+test('R10 [C6 P2-4]: whitespace-only MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE is ignored and listPanelCatalog reports NODE_DEBUG access_denied clearly', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r10-p24-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // 1. Whitespace-only MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE must NOT mark OpenCode relevant or emit spurious panel warnings.
+  const whitespaceEnv = {
+    XDG_STATE_HOME: path.join(root, 'empty-state'),
+    XDG_CONFIG_HOME: path.join(root, 'empty-config'),
+    MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: '   \t  ',
+  };
+  assert.equal(
+    await opencodeProvider.isRelevant({ env: whitespaceEnv, platform: process.platform }),
+    false,
+    'whitespace-only MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE must not make OpenCode relevant',
+  );
+  const panelClean = await opencodeProvider.listPanelCatalog({
+    config: { env: whitespaceEnv, platform: process.platform },
+    exchange: { contacts: new Map([['ses_hist_1', 1765274400000]]), orders: new Map(), warnings: [] },
+  });
+  assert.deepEqual(panelClean.warnings, []);
+  assert.deepEqual(panelClean.publicWarnings, []);
+  assert.equal(panelClean.next_cursor, null);
+  assert.deepEqual(panelClean.sessions.map(s => [s.session_id, s.live]), [['ses_hist_1', false]]);
+
+  // 2. Unsafe NODE_DEBUG / NODE_DEBUG_NATIVE in listPanelCatalog surfaces explicit access_denied warning instead of generic unavailable.
+  const expectedWarning = 'OpenCode requests are blocked while unsafe NODE_DEBUG or NODE_DEBUG_NATIVE tracing is active.';
+  for (const debugEnv of [{ NODE_DEBUG: 'http' }, { NODE_DEBUG_NATIVE: 'http' }]) {
+    const panelBlocked = await opencodeProvider.listPanelCatalog({
+      config: {
+        env: { ...debugEnv, MULTI_AGENT_BRIDGE_OPENCODE_URL: 'http://127.0.0.1:4096' },
+        platform: process.platform,
+      },
+      exchange: { contacts: new Map([['ses_hist_2', 1765274500000]]), orders: new Map(), warnings: [] },
+    });
+    assert.deepEqual(panelBlocked.warnings, [expectedWarning]);
+    assert.deepEqual(panelBlocked.publicWarnings, [expectedWarning]);
+    assert.equal(panelBlocked.next_cursor, null);
+    assert.deepEqual(panelBlocked.sessions.map(s => [s.session_id, s.live]), [['ses_hist_2', false]]);
+  }
+});

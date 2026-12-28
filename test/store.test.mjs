@@ -1274,3 +1274,97 @@ test('R9 C7-P2-7: async allocateOrder and call-store.recordMessage yield asynchr
     }
   }
 });
+
+test('R10 C7-P2-2: readBoundedJson converts openSync ELOOP and EISDIR TOCTOU swaps into invalid(entry) without leaking OS errors or paths', async t => {
+  const setup = await fixture(t);
+  const file = path.join(setup.root, 'toctou-target.json');
+  fs.writeFileSync(file, JSON.stringify({ ok: true }));
+
+  // 1. Direct readBoundedJson converts ELOOP and EISDIR into invalid('entry'), while rethrowing other openSync errors untouched.
+  for (const code of ['ELOOP', 'EISDIR']) {
+    const origOpen = fs.openSync;
+    const phases = [];
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      if (target === file) throw Object.assign(new Error(`${code}: swapped ${file}`), { code, path: file });
+      return origOpen(target, ...args);
+    });
+    try {
+      assert.throws(
+        () => readBoundedJson(file, 4096, {
+          invalid(phase) {
+            phases.push(phase);
+            return Object.assign(new Error(`sanitized:${phase}`), { reason: 'state_unavailable' });
+          },
+          validate: v => v,
+        }),
+        err => err.message === 'sanitized:entry' && err.reason === 'state_unavailable',
+      );
+      assert.deepEqual(phases, ['entry']);
+    } finally {
+      fs.openSync.mock.restore();
+    }
+  }
+  {
+    const origOpen = fs.openSync;
+    const otherErr = Object.assign(new Error('transient io failure'), { code: 'EIO' });
+    let invalidCalls = 0;
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      if (target === file) throw otherErr;
+      return origOpen(target, ...args);
+    });
+    try {
+      assert.throws(
+        () => readBoundedJson(file, 4096, {
+          invalid() { invalidCalls++; return new Error('should not convert EIO'); },
+          validate: v => v,
+        }),
+        err => err === otherErr,
+      );
+      assert.equal(invalidCalls, 0);
+    } finally {
+      fs.openSync.mock.restore();
+    }
+  }
+
+  // 2. End-to-end readSession and allocateOrder (sync + async) fail closed with state_unavailable and never leak OS error or path.
+  const session = createSession({ ...setup, threadId: 'r10-toctou-open' });
+  allocateOrder(session);
+  const clockFile = path.join(setup.stateDir, 'order', 'clock.json');
+  for (const code of ['ELOOP', 'EISDIR']) {
+    const origOpen = fs.openSync;
+    let stateOpenHits = 0;
+    let clockOpenHits = 0;
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      if (target === session.stateFile) {
+        stateOpenHits++;
+        throw Object.assign(new Error(`${code}: swapped ${session.stateFile}`), { code, path: session.stateFile });
+      }
+      if (target === clockFile) {
+        clockOpenHits++;
+        throw Object.assign(new Error(`${code}: swapped ${clockFile}`), { code, path: clockFile });
+      }
+      return origOpen(target, ...args);
+    });
+    try {
+      assert.throws(
+        () => readSession(session),
+        err => err.reason === 'state_unavailable' && !err.message.includes(code) && !err.message.includes(session.stateFile),
+      );
+      assert.equal(stateOpenHits, 1, `readSession must fail closed immediately on ${code} without retrying`);
+
+      assert.throws(
+        () => allocateOrder(session),
+        err => err.reason === 'state_unavailable' && !err.message.includes(code) && !err.message.includes(clockFile),
+      );
+      assert.equal(clockOpenHits, 1, `sync allocateOrder must fail closed immediately on ${code} without retrying`);
+
+      await assert.rejects(
+        allocateOrder(session, { lock: withStateLockAsync, save: calls.saveJson }),
+        err => err.reason === 'state_unavailable' && !err.message.includes(code) && !err.message.includes(clockFile),
+      );
+      assert.equal(clockOpenHits, 2, `async allocateOrder must fail closed immediately on ${code} without retrying`);
+    } finally {
+      fs.openSync.mock.restore();
+    }
+  }
+});

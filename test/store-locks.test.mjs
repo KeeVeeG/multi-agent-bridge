@@ -1709,3 +1709,144 @@ test('R9 C7-P2-5: probeWhileHeld removes its abort listener in finally even when
   }
   assert.equal(resolvers.length, 5, 'all 5 hanging probes ran and were detached cleanly in finally');
 });
+
+test('R10 C7-P2-1 & C7-P2-2: state-lock enforces MAX_PID = 0x7fffffff and converts openSync ELOOP/EISDIR into LOCK_INCOMPLETE without leaking paths', async t => {
+  const MAX_PID = 0x7fffffff;
+  const outOfRangePids = [
+    MAX_PID + 1,
+    0xffffffff,
+    0x100000000,
+    0x100000000 + process.pid,
+    Number.MAX_SAFE_INTEGER,
+    Number.MAX_SAFE_INTEGER + 1,
+  ];
+
+  // 1. processAlive rejects > MAX_PID without calling process.kill (preventing 32-bit int truncation/wrapping),
+  //    while MAX_PID (0x7fffffff) remains valid and is checked via process.kill.
+  {
+    const killCalls = [];
+    const origKill = process.kill;
+    t.mock.method(process, 'kill', (pid, sig) => {
+      killCalls.push([pid, sig]);
+      return origKill.call(process, pid, sig);
+    });
+    for (const pid of outOfRangePids) {
+      assert.equal(processAlive(pid), false, `processAlive(${pid}) must be false`);
+    }
+    assert.deepEqual(killCalls, [], 'out-of-range PIDs must never invoke process.kill');
+    assert.equal(processAlive(MAX_PID), false);
+    assert.deepEqual(killCalls, [[MAX_PID, 0]], 'MAX_PID itself must still be probed via process.kill');
+    process.kill.mock.restore();
+  }
+
+  // 2. readMacProcessStart rejects > MAX_PID without spawning /bin/ps, while MAX_PID is accepted.
+  for (const pid of outOfRangePids) {
+    assert.equal(
+      readMacProcessStart(pid, { spawnImpl: () => assert.fail(`out-of-range PID ${pid} must not spawn`) }),
+      null,
+    );
+  }
+  assert.equal(
+    readMacProcessStart(MAX_PID, { spawnImpl: () => ({ status: 0, stdout: 'Thu Oct 15 07:08:09 2026\n' }) }),
+    '2026-10-15T07:08:09.000Z',
+  );
+
+  // 3. macLockOwnerAlive rejects > MAX_PID without probing isAlive/readStart, while MAX_PID invokes isAlive.
+  for (const pid of outOfRangePids) {
+    assert.equal(
+      macLockOwnerAlive(
+        { pid, procStartUtc: '2026-10-15T07:08:09.000Z' },
+        {
+          isAlive: () => assert.fail(`out-of-range PID ${pid} must not call isAlive`),
+          readStart: () => assert.fail(`out-of-range PID ${pid} must not call readStart`),
+        },
+      ),
+      false,
+    );
+  }
+  let probedMaxPid = false;
+  assert.equal(
+    macLockOwnerAlive(
+      { pid: MAX_PID },
+      { isAlive: pid => { probedMaxPid = pid === MAX_PID; return false; } },
+    ),
+    false,
+  );
+  assert.equal(probedMaxPid, true);
+
+  // 4. Damaged state.lock or state.lock.recovery with pid > MAX_PID throws LOCK_INCOMPLETE (never treated as dead owner).
+  for (const target of ['main', 'recovery']) {
+    for (const badPid of [MAX_PID + 1, 0x100000000 + process.pid]) {
+      const setup = await fixture(t);
+      const lockDir = path.join(setup.root, `bad-pid-${target}-${badPid}`);
+      fs.mkdirSync(lockDir, { recursive: true });
+      const lockFile = path.join(lockDir, 'state.lock');
+      const guardFile = path.join(lockDir, 'state.lock.recovery');
+      const badBytes = JSON.stringify({ pid: badPid, token: 'damaged-owner' });
+      const deadBytes = JSON.stringify({ pid: DEAD_PID, token: 'dead-owner' });
+      fs.writeFileSync(lockFile, target === 'main' ? badBytes : deadBytes);
+      if (target === 'recovery') fs.writeFileSync(guardFile, badBytes);
+
+      let syncClock = 0;
+      assert.throws(
+        () => withStateLock(lockDir, () => assert.fail('damaged out-of-range PID must never grant ownership'), {
+          waitMs: 5000,
+          now: () => (syncClock += 200),
+        }),
+        err => err.code === 'LOCK_INCOMPLETE' && err.reason === 'state_unavailable' && assertOfflineRecovery(err),
+      );
+      let asyncClock = 0;
+      await assert.rejects(
+        withStateLockAsync(lockDir, () => assert.fail('damaged out-of-range PID must never grant ownership'), {
+          waitMs: 5000,
+          now: () => (asyncClock += 200),
+        }),
+        err => err.code === 'LOCK_INCOMPLETE' && err.reason === 'state_unavailable' && assertOfflineRecovery(err),
+      );
+      const inspected = await inspectStateLocks(lockDir);
+      assert.equal(inspected?.status, 'fail');
+      assert.match(inspected.detail, /offline lock recovery/);
+      assert.equal(fs.readFileSync(lockFile, 'utf8'), target === 'main' ? badBytes : deadBytes);
+      if (target === 'recovery') assert.equal(fs.readFileSync(guardFile, 'utf8'), badBytes);
+      else assert.equal(fs.existsSync(guardFile), false);
+    }
+  }
+
+  // 5. TOCTOU symlink/dir swap (ELOOP / EISDIR from openSync) on state.lock fails closed as LOCK_INCOMPLETE without leaking OS error or path.
+  for (const code of ['ELOOP', 'EISDIR']) {
+    const setup = await fixture(t);
+    const lockDir = path.join(setup.root, `toctou-${code}`);
+    fs.mkdirSync(lockDir, { recursive: true });
+    const lockFile = path.join(lockDir, 'state.lock');
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: DEAD_PID, token: 'dead-owner' }));
+    const origOpen = fs.openSync;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === lockFile) {
+        throw Object.assign(new Error(`${code}: swapped ${lockFile}`), { code, path: lockFile });
+      }
+      return origOpen(file, ...args);
+    });
+    try {
+      let clock = 0;
+      await assert.rejects(
+        withStateLockAsync(lockDir, () => assert.fail('must not enter on ELOOP/EISDIR'), {
+          waitMs: 5000,
+          now: () => (clock += 200),
+        }),
+        err => {
+          assert.equal(err.code, 'LOCK_INCOMPLETE');
+          assert.equal(err.reason, 'state_unavailable');
+          assert.equal(err.message.includes(code), false);
+          assert.equal(err.message.includes(lockFile), false);
+          return true;
+        },
+      );
+      const inspected = await inspectStateLocks(lockDir);
+      assert.equal(inspected?.status, 'fail');
+      assert.equal(inspected.detail.includes(code), false);
+      assert.equal(inspected.detail.includes(lockFile), false);
+    } finally {
+      fs.openSync.mock.restore();
+    }
+  }
+});

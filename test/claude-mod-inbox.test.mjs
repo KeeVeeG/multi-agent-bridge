@@ -1174,3 +1174,64 @@ test('R9 [C5 P1-4]: sendToClaudeMod passes a linked verifySignal preserving dead
     assert.equal(outer.signal.aborted, false);
   }
 });
+
+test('R10 [C5 P2-1]: sendToClaudeMod createVerifyScope adds 1ms headroom so IEEE-754 1-ULP rounding never breaks parentBinds', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+
+  // Exact IEEE-754 pair where verifyStartedAt + (parentDeadline - verifyStartedAt) < parentDeadline:
+  // 2048.3 + (12144.9 - 2048.3) === 12144.899999999998 < 12144.9.
+  let now = 2000;
+  const nowMock = t.mock.method(performance, 'now', () => now);
+  const call = startCall({ startedAt: 2000, deadlineMs: 10144.9 });
+  assert.equal(deadlineOf(call.signal), 12144.9);
+  assert.ok(2048.3 + (12144.9 - 2048.3) < 12144.9, 'sanity check IEEE-754 1-ULP underflow');
+
+  let capturedSignal;
+  try {
+    now = 2048.3;
+    const res = await f.send({
+      signal: call.signal,
+      verify: async verifySignal => {
+        capturedSignal = verifySignal;
+      },
+    });
+    assert.equal(res.status, 'queued');
+    assert.ok(capturedSignal);
+    assert.equal(
+      deadlineOf(capturedSignal),
+      deadlineOf(call.signal),
+      'createVerifyScope must preserve exact parentDeadline when parentDeadline - startedAt rounds down by 1 ULP',
+    );
+  } finally {
+    call.dispose();
+    nowMock.mock.restore();
+  }
+});
+
+test('R10 [C5 P2-3]: mod-inbox registration reader skips Atomics.wait retries when corrupt JSON has a future mtime (backward NTP jump)', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+
+  const fullText = fs.readFileSync(f.registration, 'utf8');
+  fs.writeFileSync(f.registration, '{"pid":');
+  const futureDate = new Date(Date.now() + 10_000);
+  fs.utimesSync(f.registration, futureDate, futureDate);
+
+  const waits = t.mock.method(Atomics, 'wait', () => assert.fail('future-mtime corrupt registration must not stall event loop via Atomics.wait'));
+  let opens = 0;
+  const origOpen = fs.openSync;
+  const openMock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+    if (file === f.registration) opens++;
+    return origOpen.call(fs, file, ...rest);
+  });
+  try {
+    await assert.rejects(f.send({ message: 'must fail fast' }), { reason: 'state_unavailable' });
+    assert.equal(opens, 1);
+    assert.equal(waits.mock.callCount(), 0);
+  } finally {
+    openMock.mock.restore();
+    waits.mock.restore();
+    fs.writeFileSync(f.registration, fullText);
+  }
+});

@@ -562,6 +562,13 @@ async function sendNativeToCodex({ pipePath, contextThreadId, threadId, message,
   requiredText(contextThreadId, 'Registered Codex context task id');
   requiredText(threadId, 'Selected Codex task id');
   requiredText(message, 'Message');
+  if (!Number.isFinite(timeoutMs)) {
+    throw new RangeError('Codex Desktop request timeout must be a finite number.');
+  }
+  if (timeoutMs <= 0) {
+    throw preConnectTimeoutError('send_message_to_thread', 0);
+  }
+  beforeWrite(signal);
   const startedAt = monotonicNow();
   const resolvedCatalog = catalog ?? await listCodexTools(pipePath, { signal, timeoutMs, connectTimeoutMs });
   const tool = localMessageTool(resolvedCatalog);

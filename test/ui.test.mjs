@@ -41,7 +41,8 @@ function harness(hash = '', { now, storage, matchMedia } = {}) {
     setTimeout: (callback, ms) => { const id = ++timerId; timers.set(id, {callback, ms}); return id; }, clearTimeout: id => timers.delete(id),
     setInterval: callback => intervals.push(callback), clearInterval: id => cleared.push(id),
   });
-  if (now !== undefined) vm.runInContext(`Date.now = () => ${now};`, context);
+  if (typeof now === 'function') { context.__now = now; vm.runInContext('Date.now = () => __now();', context); }
+  else if (now !== undefined) vm.runInContext(`Date.now = () => ${now};`, context);
   const bootstrap = new vm.Script(`(async () => { ${script}\n })()`).runInContext(context);
   const emit = (message, { source = parent, origin = 'https://desktop.example' } = {}) => listeners.get('message')?.({ source, origin, data: message });
   const reply = (request, data, options = {}) => emit({ jsonrpc: '2.0', id: request.message.id, result: { structuredContent: data } }, options);
@@ -3454,4 +3455,345 @@ test('C9-P2-3: initial catalog error clears Connecting… label and evicted chat
     await flush();
     assert.equal(h.requests('panel_history').length, callsBeforeSettle, 's1 must still be cached in memory');
   }
+});
+
+test('R10 C9 P1-1: confirmReceipts marks aged-out outbox rows only on applyNewest with hasMore, preserving settlement_failed, newer writes, active notice retries, and loadOlder', async () => {
+  // 1. primary_note === 'settlement_failed' outbox row is NEVER marked agedOut even when newest page jumps past its timestamp with hasMore.
+  {
+    const h = await live();
+    await h.choose('a', []);
+    type(h, 'Unsettled primary');
+    h.node('composer').dispatch('submit');
+    await flush();
+    const sendReq = h.requests('panel_send').at(-1);
+    const id = sendReq.message.params.arguments.message_id;
+    h.reply(sendReq, {
+      delivery: delivery(id, 'Unsettled primary', { manual: true, created_at: 1000 }),
+      manual: true,
+      notice_status: 'submitted',
+      outcome: { delivered: true, reason: 'settlement_failed' },
+    });
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record('m2', 'Recent 2', { created_at: 2000 }), record('m3', 'Recent 3', { created_at: 3000 })],
+      has_more: true,
+      next_cursor: 'older-1',
+      warnings: [],
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Recent 2', 'Recent 3', 'Unsettled primary'], 'settlement_failed row must never be hidden as agedOut');
+    assert.match(h.node('timeline').textContent, /Not recorded by the bridge; do not send it again/);
+  }
+
+  // 2. An older in-flight panel_history read (readVersion < row.version) does NOT age out a newer send even with older timestamp;
+  //    a subsequent post-send read (readVersion >= row.version) DOES mark it agedOut and removes it even when page rows are unchanged.
+  {
+    const h = await live();
+    await h.choose('a', [
+      record('m2', 'Recent 2', { created_at: 2000 }),
+      record('m3', 'Recent 3', { created_at: 3000 }),
+    ], { has_more: true, next_cursor: 'older-1' });
+
+    // Start quiet poll BEFORE the send so its readVersion predates the send.
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), launcher());
+    await flush();
+    const staleHistoryReq = h.requests('panel_history').at(-1);
+
+    type(h, 'Clock-skewed send');
+    h.node('composer').dispatch('submit');
+    await flush();
+    const sendReq = h.requests('panel_send').at(-1);
+    const sendId = sendReq.message.params.arguments.message_id;
+    h.reply(sendReq, {
+      delivery: delivery(sendId, 'Clock-skewed send', { manual: true, created_at: 1500 }),
+      manual: true,
+      notice_status: 'submitted',
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Recent 2', 'Recent 3', 'Clock-skewed send']);
+
+    // Settle the older history read: row.version > readVersion -> MUST NOT age out!
+    h.reply(staleHistoryReq, {
+      session_id: 'a',
+      messages: [record('m2', 'Recent 2', { created_at: 2000 }), record('m3', 'Recent 3', { created_at: 3000 })],
+      has_more: true,
+      next_cursor: 'older-1',
+      warnings: [],
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Recent 2', 'Recent 3', 'Clock-skewed send'], 'stale history read must not age out a newer outbox row');
+
+    // Follow-up cache.again read started AFTER the send -> same unchanged page now marks agedOut and triggers re-render!
+    const freshHistoryReq = h.requests('panel_history').at(-1);
+    assert.notEqual(freshHistoryReq, staleHistoryReq);
+    h.reply(freshHistoryReq, {
+      session_id: 'a',
+      messages: [record('m2', 'Recent 2', { created_at: 2000 }), record('m3', 'Recent 3', { created_at: 3000 })],
+      has_more: true,
+      next_cursor: 'older-1',
+      warnings: [],
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Recent 2', 'Recent 3'], 'post-send newest page must age out unseen older outbox row');
+
+    // Load earlier messages restores it at the top in its historical slot.
+    timelineButton(h, 'Load earlier messages').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record(sendId, 'Clock-skewed send', { manual: true, created_at: 1500, notice_status: 'submitted' })],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Clock-skewed send', 'Recent 2', 'Recent 3']);
+  }
+
+  // 3. Active noticeRetries keeps an outbox row visible even when a poll jumps past its timestamp with hasMore.
+  {
+    const h = await live();
+    await h.choose('a', [record('m1', 'Init', { created_at: 1000 })], { has_more: true, next_cursor: 'older-0' });
+    type(h, 'Retry in flight');
+    h.node('composer').dispatch('submit');
+    await flush();
+    const sendReq = h.requests('panel_send').at(-1);
+    const sendId = sendReq.message.params.arguments.message_id;
+    h.reply(sendReq, {
+      delivery: delivery(sendId, 'Retry in flight', { manual: true, created_at: 1500 }),
+      manual: true,
+      notice_status: 'failed',
+      notice_retryable: true,
+    });
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record('m1', 'Init', { created_at: 1000 })],
+      has_more: true,
+      next_cursor: 'older-0',
+      warnings: [],
+    });
+    await flush();
+
+    // Start notice retry and keep it in-flight.
+    timelineButton(h, 'Post the copy again').dispatch('click');
+    await flush();
+    assert.equal(h.requests('panel_retry_notice').length, 1);
+
+    // Background poll jumps ahead past created_at 1500 with hasMore: true.
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), launcher());
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record('m2', 'Later 2', { created_at: 2000 }), record('m3', 'Later 3', { created_at: 3000 })],
+      has_more: true,
+      next_cursor: 'older-1',
+      warnings: [],
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Later 2', 'Later 3', 'Retry in flight'], 'row with active noticeRetry must not be marked agedOut');
+  }
+
+  // 4. loadOlder() does NOT pass hasMore: true to confirmReceipts, so loading an older page never ages out unconfirmed outbox rows.
+  {
+    const h = await live();
+    await h.choose('a', [record('m2', 'Mid', { created_at: 2000 })], { has_more: true, next_cursor: 'older-1' });
+    type(h, 'Unconfirmed older ts');
+    h.node('composer').dispatch('submit');
+    await flush();
+    const sendReq = h.requests('panel_send').at(-1);
+    const sendId = sendReq.message.params.arguments.message_id;
+    h.reply(sendReq, {
+      delivery: delivery(sendId, 'Unconfirmed older ts', { manual: true, created_at: 1500 }),
+      manual: true,
+      notice_status: 'submitted',
+    });
+    await flush();
+    // Return incomplete on the post-send newest read so confirmReceipts has not run from applyNewest.
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [],
+      has_more: true,
+      next_cursor: 'older-1',
+      incomplete: true,
+      warnings: ['Partial read'],
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Mid', 'Unconfirmed older ts']);
+
+    // Load an older page whose oldest row is 1600 (> 1500) with has_more: true.
+    timelineButton(h, 'Load earlier messages').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record('m1', 'Earlier', { created_at: 1600 })],
+      has_more: true,
+      next_cursor: 'older-0',
+      warnings: [],
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Earlier', 'Mid', 'Unconfirmed older ts'], 'loadOlder must never age out outbox rows');
+  }
+});
+
+test('R10 C9 P2-1: unloaded timelines show Panel disconnected and Codex chat changed instead of Loading history… or active-send copy', async () => {
+  // 1. Teardown while initial history load is in-flight shows Panel disconnected (never stuck on Loading history… or active-send copy).
+  {
+    const h = await live();
+    const rowA = h.node('chat-list').children.find(c => c.dataset.sessionId === 'a');
+    rowA.dispatch('click');
+    await flush();
+    assert.match(h.node('timeline').textContent, /Loading history…/);
+
+    h.emit({ jsonrpc: '2.0', id: 'teardown-loading', method: 'ui/resource-teardown', params: {} });
+    await flush();
+    assert.match(h.node('timeline').textContent, /Panel disconnected/);
+    assert.match(h.node('timeline').textContent, /Reopen Multi-Agent Bridge from Codex Desktop to view history\./);
+    assert.doesNotMatch(h.node('timeline').textContent, /Loading history…|No bridge messages yet|Messages you write below/);
+  }
+
+  // 2. Owner change while initial history load is in-flight AND selecting another unloaded chat after owner change show Codex chat changed.
+  {
+    const h = await live();
+    const findRow = id => h.node('chat-list').children.find(c => c.dataset.sessionId === id);
+    findRow('a').dispatch('click');
+    await flush();
+    assert.match(h.node('timeline').textContent, /Loading history…/);
+
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { owner: 'other-owner' }) });
+    await flush();
+    assert.match(h.node('timeline').textContent, /Codex chat changed/);
+    assert.match(h.node('timeline').textContent, /Reopen Multi-Agent Bridge in the original Codex chat to view history\./);
+    assert.doesNotMatch(h.node('timeline').textContent, /Loading history…|No bridge messages yet|Messages you write below/);
+
+    // Clicking another unloaded chat while ownerChanged must NOT fall back to "No bridge messages yet" active-send copy!
+    findRow('b').dispatch('click');
+    await flush();
+    assert.match(h.node('timeline').textContent, /Codex chat changed/);
+    assert.match(h.node('timeline').textContent, /Reopen Multi-Agent Bridge in the original Codex chat to view history\./);
+    assert.doesNotMatch(h.node('timeline').textContent, /Loading history…|No bridge messages yet|Messages you write below/);
+  }
+
+  // 3. A genuinely loaded empty chat still displays "No bridge messages yet".
+  {
+    const h = await live();
+    await h.choose('a', []);
+    assert.match(h.node('timeline').textContent, /No bridge messages yet/);
+  }
+});
+
+test('R10 C9 P2-2: applyNewest clears cache.olderError and cache.olderWarnings on !more and first < 0 gap replacements', async () => {
+  // 1. !more replacement clears stale olderError and olderWarnings.
+  {
+    const h = await live();
+    await h.choose('a', [record('m2', 'Two', { created_at: 2000 })], { has_more: true, next_cursor: 'c1' });
+    timelineButton(h, 'Load earlier messages').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [],
+      has_more: true,
+      next_cursor: 'c1',
+      incomplete: true,
+      warnings: ['Stale older warning.'],
+    });
+    await flush();
+    assert.equal(h.node('conversation-alert').hidden, false);
+    assert.match(h.node('alert-text').textContent, /Earlier messages could not be read in full\./);
+    assert.ok(timelineButton(h, 'Retry earlier messages'));
+
+    // Refresh returns complete history (!more) -> clears olderError & olderWarnings.
+    h.node('refresh').dispatch('click');
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), launcher());
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record('m2', 'Two', { created_at: 2000 })],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+    assert.equal(h.node('conversation-alert').hidden, true, '!more replacement must clear olderError and olderWarnings');
+  }
+
+  // 2. first < 0 gap replacement clears stale olderError and olderWarnings and resets the Retry earlier messages button.
+  {
+    const h = await live();
+    await h.choose('a', [record('m2', 'Two', { created_at: 2000 })], { has_more: true, next_cursor: 'c1' });
+    timelineButton(h, 'Load earlier messages').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [],
+      has_more: true,
+      next_cursor: 'c1',
+      incomplete: true,
+      warnings: ['Stale gap older warning.'],
+    });
+    await flush();
+    assert.equal(h.node('conversation-alert').hidden, false);
+    assert.ok(timelineButton(h, 'Retry earlier messages'));
+
+    // Refresh returns a disjoint newest page (first < 0) with a new cursor.
+    h.node('refresh').dispatch('click');
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), launcher());
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record('m9', 'Nine', { created_at: 9000 })],
+      has_more: true,
+      next_cursor: 'c9',
+      warnings: [],
+    });
+    await flush();
+    assert.equal(h.node('conversation-alert').hidden, true, 'first < 0 gap replacement must clear olderError and olderWarnings');
+    assert.ok(timelineButton(h, 'Load earlier messages'), 'Retry earlier messages button must reset to Load earlier messages');
+    assert.equal(timelineButton(h, 'Retry earlier messages'), undefined);
+  }
+});
+
+test('R10 C9 P2-3: hostNotification guards strippedReloadAt against backward wall-clock NTP steps', async () => {
+  let nowMs = 10_000;
+  const h = await live(harness('', { now: () => nowMs }));
+  const stripped = {
+    structuredContent: {
+      ...panel,
+      sessions: panel.sessions.filter(chat => chat.live),
+    },
+  };
+
+  // Initial stripped notification triggers a full reload and records strippedReloadAt = 10_000.
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: stripped });
+  await flush();
+  assert.equal(h.requests('bridge_panel').length, 1);
+  h.result(h.requests('bridge_panel').at(-1), launcher());
+  await flush();
+
+  // Within 2000ms forward window: throttled.
+  nowMs = 11_000;
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: stripped });
+  await flush();
+  assert.equal(h.requests('bridge_panel').length, 1, 'stripped reload must still throttle within 2000ms forward');
+
+  // Backward wall-clock NTP step (nowMs < strippedReloadAt): elapsed < 0 must allow reload immediately!
+  nowMs = 5_000;
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: stripped });
+  await flush();
+  assert.equal(h.requests('bridge_panel').length, 2, 'backward NTP clock step must bypass stale strippedReloadAt throttle');
+  h.result(h.requests('bridge_panel').at(-1), launcher());
+  await flush();
+
+  // After resetting strippedReloadAt to 5_000, normal forward throttling resumes.
+  nowMs = 6_000;
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: stripped });
+  await flush();
+  assert.equal(h.requests('bridge_panel').length, 2, 'forward throttling resumes cleanly after clock-step reset');
 });

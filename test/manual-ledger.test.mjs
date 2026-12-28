@@ -904,3 +904,77 @@ test('R7-6: readersForSnapshot uses a lazy retry budget after slow cold I/O > 1 
     assert.equal(visitedDeadline.length, 2);
   }
 });
+
+test('R10 C8-P1-2: visitManualRecords and readersForSnapshot fail closed on corrupt or key-mismatched overflow files when filtering by sessionId', async t => {
+  const cases = [
+    {
+      name: 'key-mismatched session_id (spoofed other session)',
+      mutate: (row, otherSession) => { row.session_id = otherSession; },
+    },
+    {
+      name: 'empty/whitespace session_id',
+      mutate: row => { row.session_id = '   '; },
+    },
+    {
+      name: 'non-string session_id',
+      mutate: row => { row.session_id = 42; },
+    },
+    {
+      name: 'oversized session_id (> 512 bytes)',
+      mutate: row => { row.session_id = 's'.repeat(513); },
+    },
+    {
+      name: 'non-string message_id',
+      mutate: row => { row.message_id = 999; },
+    },
+  ];
+
+  for (const tc of cases) {
+    await t.test(tc.name, async sub => {
+      const f = await setup(sub);
+      const otherSession = randomUUID();
+
+      // Seed one valid record for target sessionId and one valid overflow record for otherSession.
+      const own = f.row('own-msg', 'Own message');
+      fs.writeFileSync(f.overflow(keyFor(own)), asJson({ schemaVersion: 1, owner_thread_id: f.paths.threadId, record: own }));
+      const foreign = f.row('foreign-msg', 'Foreign message', otherSession);
+      fs.writeFileSync(f.overflow(keyFor(foreign)), asJson({ schemaVersion: 1, owner_thread_id: f.paths.threadId, record: foreign }));
+
+      // Sanity check: before adding corrupt overflow, both sync and async sessionId-filtered reads skip valid foreign overflow.
+      const cleanSync = f.read({ sessionId: f.sessionId });
+      assert.deepEqual(cleanSync.map(r => r.message_id), ['own-msg']);
+      const cleanAsync = await readManualCatalog({ stateDir: f.paths.state, threadId: f.paths.threadId, sessionId: f.sessionId });
+      assert.deepEqual(cleanAsync.records.map(r => r.message_id), ['own-msg']);
+
+      // Now add a corrupt / key-mismatched overflow file under a valid filename key.
+      const victim = f.row('corrupt-target', 'Corrupt overflow payload');
+      const victimKey = keyFor(victim);
+      tc.mutate(victim, otherSession);
+      fs.writeFileSync(f.overflow(victimKey), asJson({ schemaVersion: 1, owner_thread_id: f.paths.threadId, record: victim }));
+
+      // Sync path (readersForSnapshot -> readManualRecords with sessionId) MUST fail closed.
+      assert.throws(
+        () => f.read({ sessionId: f.sessionId }),
+        /invalid delivery entry/i,
+        'sync readersForSnapshot must fail closed on corrupt/key-mismatched overflow file',
+      );
+
+      // Async path (visitManualRecords -> readManualCatalog / readManualRecords with signal & sessionId) MUST fail closed.
+      await assert.rejects(
+        readManualCatalog({ stateDir: f.paths.state, threadId: f.paths.threadId, sessionId: f.sessionId }),
+        /invalid delivery entry/i,
+        'async visitManualRecords must fail closed on corrupt/key-mismatched overflow file',
+      );
+      await assert.rejects(
+        readManualRecords({
+          stateDir: f.paths.state,
+          threadId: f.paths.threadId,
+          sessionId: f.sessionId,
+          signal: new AbortController().signal,
+        }),
+        /invalid delivery entry/i,
+        'async readManualRecords with signal must fail closed on corrupt/key-mismatched overflow file',
+      );
+    });
+  }
+});

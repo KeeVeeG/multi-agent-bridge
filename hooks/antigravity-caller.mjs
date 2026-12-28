@@ -4,6 +4,7 @@
 // Fails open silently: PreToolUse emits empty stdout "" (so Antigravity never interprets
 // `{}` as an empty decision and denies the tool call), while SessionStart/PreInvocation emit `{}\n`.
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -153,13 +154,16 @@ function readMarkerTimestamp(filePath, stat) {
 
 function unlinkWithSharingRetry(targetPath, budgetMs = 250) {
   const until = performance.now() + budgetMs;
+  let attempts = 0;
   for (;;) {
+    attempts++;
     try {
       fs.unlinkSync(targetPath);
       return;
     } catch (error) {
       if (error.code === 'ENOENT') return;
-      if (waitForSharingRetry(error, until)) continue;
+      const retryUntil = attempts <= 2 ? Math.max(until, performance.now() + 25) : until;
+      if (waitForSharingRetry(error, retryUntil)) continue;
       throw error;
     }
   }
@@ -167,12 +171,31 @@ function unlinkWithSharingRetry(targetPath, budgetMs = 250) {
 
 function writeExclusiveWithSharingRetry(targetPath, payload, budgetMs = 250) {
   const until = performance.now() + budgetMs;
+  let attempts = 0;
   for (;;) {
+    attempts++;
     try {
       fs.writeFileSync(targetPath, payload, { flag: 'wx', mode: 0o600 });
       return;
     } catch (error) {
-      if (waitForSharingRetry(error, until)) continue;
+      const retryUntil = attempts <= 2 ? Math.max(until, performance.now() + 25) : until;
+      if (waitForSharingRetry(error, retryUntil)) continue;
+      throw error;
+    }
+  }
+}
+
+function renameWithSharingRetry(fromPath, toPath, budgetMs = 250) {
+  const until = performance.now() + budgetMs;
+  let attempts = 0;
+  for (;;) {
+    attempts++;
+    try {
+      fs.renameSync(fromPath, toPath);
+      return;
+    } catch (error) {
+      const retryUntil = attempts <= 2 ? Math.max(until, performance.now() + 25) : until;
+      if (waitForSharingRetry(error, retryUntil)) continue;
       throw error;
     }
   }
@@ -199,28 +222,49 @@ function removeExpiredAutoStartMarker(dir, name, now) {
   // Both takeover and cleanup must recheck after winning exclusive access.
   // Abandoned guards are pruned once stale here or with the hook's other temporary files.
   const guard = path.join(dir, '.tmp-' + name);
-  const acquireGuard = () => {
+  const guardToken = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  const isGuardStale = stat => stat.isFile() && !stat.isSymbolicLink() &&
+    (now - stat.mtimeMs > AUTOSTART_GUARD_STALE_MS || stat.mtimeMs - now > AUTOSTART_FUTURE_SKEW_MS);
+  const tryCreateGuard = () => {
     try {
-      writeExclusiveWithSharingRetry(guard, '', 250);
+      writeExclusiveWithSharingRetry(guard, guardToken, 250);
       return true;
     } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      let stat;
-      try {
-        stat = fs.lstatSync(guard);
-      } catch (statError) {
-        if (statError.code !== 'ENOENT') throw statError;
-        writeExclusiveWithSharingRetry(guard, '', 250);
-        return true;
-      }
-      if (!stat.isFile() || stat.isSymbolicLink()) return false;
-      if (now - stat.mtimeMs > AUTOSTART_GUARD_STALE_MS || stat.mtimeMs - now > AUTOSTART_FUTURE_SKEW_MS) {
-        unlinkWithSharingRetry(guard, 250);
-        writeExclusiveWithSharingRetry(guard, '', 250);
-        return true;
-      }
+      if (error.code === 'EEXIST') return false;
+      throw error;
+    }
+  };
+  const acquireGuard = () => {
+    if (tryCreateGuard()) return true;
+    let stat;
+    try {
+      stat = fs.lstatSync(guard);
+    } catch (statError) {
+      if (statError.code !== 'ENOENT') throw statError;
+      return tryCreateGuard();
+    }
+    if (!isGuardStale(stat)) return false;
+    const reclaimed = path.join(dir, `.tmp-reclaimed-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+    try {
+      renameWithSharingRetry(guard, reclaimed, 250);
+    } catch (renameError) {
+      if (renameError.code === 'ENOENT') return false;
+      throw renameError;
+    }
+    let reclaimedStat;
+    try {
+      reclaimedStat = fs.lstatSync(reclaimed);
+    } catch (statError) {
+      if (statError.code === 'ENOENT') return false;
+      throw statError;
+    }
+    if (!isGuardStale(reclaimedStat)) {
+      try { fs.linkSync(reclaimed, guard); } catch { /* ignore EEXIST or unsupported FS */ }
+      try { unlinkWithSharingRetry(reclaimed, 250); } catch { /* best effort */ }
       return false;
     }
+    try { unlinkWithSharingRetry(reclaimed, 250); } catch { /* best effort */ }
+    return tryCreateGuard();
   };
   if (!acquireGuard()) return false;
   try {
@@ -228,7 +272,14 @@ function removeExpiredAutoStartMarker(dir, name, now) {
     unlinkWithSharingRetry(file, 250);
     return true;
   } finally {
-    try { unlinkWithSharingRetry(guard, 250); } catch { /* best effort */ }
+    try {
+      const currentStat = fs.lstatSync(guard);
+      if (currentStat.isFile() && !currentStat.isSymbolicLink() && currentStat.size <= 128) {
+        if (fs.readFileSync(guard, 'utf8').trim() === guardToken) {
+          unlinkWithSharingRetry(guard, 250);
+        }
+      }
+    } catch { /* best effort */ }
   }
 }
 

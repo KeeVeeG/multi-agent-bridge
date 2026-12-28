@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import { isMainModule } from '../lib/entry-point.mjs';
+import { isMainModule, normalizeWindowsDevicePath } from '../lib/entry-point.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -110,6 +110,7 @@ const opencodeCopiedFiles = COMMON_RUNTIME_FILES.filter(relative => ![
 ].includes(relative));
 const opencodeRuntimeFiles = ['config/plugin-source.json', 'config/mcp-source.json', 'package.json', ...opencodeCopiedFiles];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const realpathCanonical = target => normalizeWindowsDevicePath((fs.realpathSync.native ?? fs.realpathSync)(target));
 const jsonText = value => `${JSON.stringify(value, null, 2)}\n`;
 const timestamp = () => new Date().toISOString().replace(/[-:.TZ]/g, '');
 
@@ -873,7 +874,7 @@ function removeStageInPlace(destination, destTree, retryOptions) {
 function removeTemporaryStage(temporary, retryOptions) {
   refuseLink(temporary);
   if (!path.basename(temporary).startsWith(`.${PLUGIN_NAME}.stage-`) ||
-      !contained(fs.realpathSync(path.dirname(temporary)), fs.realpathSync(temporary))) {
+      !contained(realpathCanonical(path.dirname(temporary)), realpathCanonical(temporary))) {
     throw new InstallerError('Refusing cleanup outside the staging directory.');
   }
   retryOnSharingError(() => fs.rmSync(temporary, { recursive: true, force: true }), retryOptions);
@@ -1241,7 +1242,7 @@ function refuseOpenCodeConfigLinks(homeDir, configDir, env = process.env) {
     const boundaries = [];
     const tmpDir = path.resolve(os.tmpdir());
     boundaries.push(tmpDir);
-    try { boundaries.push(fs.realpathSync(tmpDir)); } catch {}
+    try { boundaries.push(realpathCanonical(tmpDir)); } catch {}
     if (process.platform !== 'win32') boundaries.push('/tmp', '/var', '/etc');
     const containing = boundaries.filter(boundary => contained(boundary, resolvedConfig));
     const baseBoundary = containing.length
@@ -1422,7 +1423,10 @@ function privateBackupFolder(dir, temporary, original) {
     try {
       fs.writeFileSync(marker, markerText, { flag: 'wx', mode: 0o600 });
     } catch (error) {
-      try { fs.rmdirSync(dir); } catch { /* best-effort cleanup of unmarked backup dir */ }
+      if (error?.code !== 'EEXIST') {
+        try { refuseLink(marker); fs.unlinkSync(marker); } catch { /* best-effort cleanup of partial marker */ }
+      }
+      try { refuseLink(dir); fs.rmdirSync(dir); } catch { /* best-effort cleanup of unmarked backup dir */ }
       throw error;
     }
   } else if (readRawIfPresent(marker) !== markerText) {
@@ -2123,7 +2127,7 @@ function codexMarketplacePlan(filename, content = readRawIfPresent(filename)) {
 
 function checkedSource(root, relative) {
   const filename = path.join(root, relative);
-  if (!contained(root, filename) || !contained(root, fs.realpathSync(filename)) || !fs.lstatSync(filename).isFile()) {
+  if (!contained(root, filename) || !contained(root, realpathCanonical(filename)) || !fs.lstatSync(filename).isFile()) {
     throw new InstallerError('Runtime file must be a regular file inside the source tree.');
   }
   return filename;
@@ -2182,17 +2186,53 @@ function removeInstallerBackupDirIfEmpty(backupDir, retryOptions) {
           if (e.code !== 'ENOENT') throw e;
         }
       }, retryOptions);
+      const enabled = retryOptions?.enabled ?? (process.platform === 'win32');
+      const until = performance.now() + (retryOptions?.timeoutMs ?? 5000);
       try {
-        retryOnSharingError(() => {
-          refuseLink(backupDir);
-          try { fs.rmdirSync(backupDir); }
-          catch (e) { if (e.code !== 'ENOENT') throw e; }
-        }, retryOptions);
+        for (;;) {
+          try {
+            retryOptions?.checkParent?.();
+            refuseLink(backupDir);
+            try { fs.rmdirSync(backupDir); }
+            catch (e) { if (e.code !== 'ENOENT') throw e; }
+            break;
+          } catch (e) {
+            let retryable = isSharingLockError(e, enabled);
+            if (!retryable && enabled && e?.code === 'ENOTEMPTY') {
+              let remainingEntries;
+              try {
+                refuseLink(backupDir);
+                remainingEntries = fs.readdirSync(backupDir);
+              } catch (readErr) {
+                if (readErr instanceof InstallerError) throw readErr;
+                if (readErr.code === 'ENOENT') break;
+                if (isSharingLockError(readErr, enabled)) remainingEntries = [];
+                else throw e;
+              }
+              if (remainingEntries.length === 0 || (remainingEntries.length === 1 && remainingEntries[0] === stageMarker)) {
+                retryable = true;
+              }
+            }
+            if (!retryable) throw e;
+            const remaining = until - performance.now();
+            if (remaining <= 0) throw e;
+            Atomics.wait(sharingRetrySleep, 0, 0, Math.min(25, remaining));
+          }
+        }
       } catch (error) {
         if (markerUnlinked) {
           try {
-            refuseLink(backupDir);
-            fs.writeFileSync(backupMarkerPath, markerText, { flag: 'wx', mode: 0o600 });
+            retryOnSharingError(() => {
+              refuseLink(backupDir);
+              refuseLink(backupMarkerPath);
+              try {
+                fs.writeFileSync(backupMarkerPath, markerText, { flag: 'wx', mode: 0o600 });
+              } catch (writeErr) {
+                if (writeErr.code !== 'EEXIST') throw writeErr;
+                refuseLink(backupMarkerPath);
+                if (readRawIfPresent(backupMarkerPath) !== markerText) throw writeErr;
+              }
+            }, { ...retryOptions, timeoutMs: Math.min(retryOptions?.timeoutMs ?? 500, 500) });
           } catch { /* best-effort restore of ownership marker */ }
         }
         throw error;
@@ -2477,7 +2517,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
   const configBackupDirExisted = fs.existsSync(configBackupDir);
   const priorSkill = readRawIfPresent(skillPath);
 
-  if (!contained(configDir, ocDestination) || samePath(ocDestination, root) || (fs.existsSync(ocDestination) && contained(fs.realpathSync(ocDestination), root))) {
+  if (!contained(configDir, ocDestination) || samePath(ocDestination, root) || (fs.existsSync(ocDestination) && contained(realpathCanonical(ocDestination), root))) {
     throw new InstallerError('The OpenCode staging destination must be separate from the source repository.');
   }
 
@@ -2868,7 +2908,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
   const priorSidecarMarker = readRawIfPresent(sidecarMarkerPath);
   const sources = antigravityCopiedFiles.map(relative => ({ relative, filename: checkedSource(root, relative) }));
   const readmeSource = checkedSource(root, 'README.md');
-  if (!contained(agPluginsDir, agDestination) || samePath(agDestination, root) || (fs.existsSync(agDestination) && contained(fs.realpathSync(agDestination), root))) {
+  if (!contained(agPluginsDir, agDestination) || samePath(agDestination, root) || (fs.existsSync(agDestination) && contained(realpathCanonical(agDestination), root))) {
     throw new InstallerError('The Antigravity staging destination must be separate from the source repository.');
   }
   const stagePrefix = `.${PLUGIN_NAME}.stage-`;
@@ -3313,7 +3353,7 @@ function resolveInstallEnv({ bundle, homeDir, env, log = () => {} }) {
 export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.homedir(), env = process.env, codex = true, claude = true, antigravity = false, opencode = false, log = console.log, liveUpgrade } = {}) {
   checkEnvironment(env);
   if (!codex && !claude && !antigravity && !opencode) throw new InstallerError('Select Claude, Codex, Antigravity, OpenCode, or --all.');
-  const root = fs.realpathSync(sourceRoot);
+  const root = realpathCanonical(sourceRoot);
   const bundle = checkManifests(root, { checkNative: false, allowConfiguredSource: true });
   const { stateDir, baseEnv } = resolveInstallEnv({ bundle, homeDir, env, log });
   const publisherName = bundle.manifest.author?.name;
@@ -3333,10 +3373,13 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
     destination = path.join(pluginsDir, PLUGIN_NAME);
     const agentsDir = path.resolve(homeDir, '.agents');
     const agentsPluginsDir = path.join(agentsDir, 'plugins');
-    marketplacePath = path.join(agentsPluginsDir, 'marketplace.json');
-    if (codex) {
+    const checkAgentsParent = () => {
       refuseLink(agentsDir);
       refuseLink(agentsPluginsDir);
+    };
+    marketplacePath = path.join(agentsPluginsDir, 'marketplace.json');
+    if (codex) {
+      checkAgentsParent();
       refuseLink(marketplacePath);
     }
     if (claude) {
@@ -3353,7 +3396,7 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
     refuseLink(pluginsDir);
     refuseLink(destination);
     fs.mkdirSync(pluginsDir, { recursive: true });
-    if (!contained(pluginsDir, destination) || samePath(destination, root) || (fs.existsSync(destination) && contained(fs.realpathSync(destination), root))) {
+    if (!contained(pluginsDir, destination) || samePath(destination, root) || (fs.existsSync(destination) && contained(realpathCanonical(destination), root))) {
       throw new InstallerError('The staging destination must be separate from the source repository.');
     }
     // An interrupted swap or rollback leaves its prepared stage next to the moved predecessor. A backup alone can also
@@ -3403,13 +3446,13 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
         backupDirectory = path.join(pluginsDir, `.${PLUGIN_NAME}.backup-${build}-${randomUUID()}`);
         // Both move targets are resolved, fixed children of this installer-owned plugins directory.
         if (!contained(pluginsDir, backupDirectory)) throw new InstallerError('Invalid staging backup path.');
-        renameDirectoryWithRetry(destination, backupDirectory);
+        renameDirectoryWithRetry(destination, backupDirectory, { enabled: liveUpgradeOptions.enabled });
       }
-      try { renameDirectoryWithRetry(temporary, destination); } catch (error) {
+      try { renameDirectoryWithRetry(temporary, destination, { enabled: liveUpgradeOptions.enabled }); } catch (error) {
         if (backupDirectory) {
           try {
             if (fs.existsSync(destination)) throw new InstallerError('the installed path is occupied');
-            renameDirectoryWithRetry(backupDirectory, destination);
+            renameDirectoryWithRetry(backupDirectory, destination, { enabled: liveUpgradeOptions.enabled });
           } catch (restoreError) {
             preserveTemporary = true;
             throw new InstallerError(`Publishing the staged bridge failed. ${installerMessage(error)} Rollback could not finish (${installerMessage(restoreError)}). Inspect ${primaryStageLabel} and its preserved predecessor ${path.basename(backupDirectory)} before retrying.`);
@@ -3443,14 +3486,17 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
       let vacancyError = null;
       try { whileVacant?.(); } catch (error) { vacancyError = error; }
       if (fs.existsSync(destination)) throw new InstallerError(`${vacancyError ? installerMessage(vacancyError) : 'The installed path was occupied during rollback.'} This run's stage remains in ${path.basename(temporary)}${backupDirectory ? ` and the previous stage in ${path.basename(backupDirectory)}` : ''}.`);
-      try { if (backupDirectory) renameDirectoryWithRetry(backupDirectory, destination); } catch (e) { renameDirectoryWithRetry(temporary, destination); throw e; }
+      try { if (backupDirectory) renameDirectoryWithRetry(backupDirectory, destination, { enabled: liveUpgradeOptions.enabled }); } catch (e) { renameDirectoryWithRetry(temporary, destination, { enabled: liveUpgradeOptions.enabled }); throw e; }
       removeMoved();
       if (vacancyError) throw vacancyError;
     };
     // Compensate only what was committed: this run's whole catalog, or its exact row inside a later writer's catalog.
     const undoCatalog = () => {
       if (!published) return;
+      checkAgentsParent();
       withInstallerLock(lockDirectory, '~/.agents/plugins/marketplace.json', () => {
+        checkAgentsParent();
+        refuseLink(marketplacePath);
         const current = readRawIfPresent(marketplacePath);
         if (current === priorCatalog) return;
         if (current === jsonText(marketplace)) {
@@ -3459,20 +3505,23 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
               refuseLink(marketplacePath);
               try { fs.unlinkSync(marketplacePath); }
               catch (e) { if (e.code !== 'ENOENT') throw e; }
-            }, fileRetryOptions);
+            }, { ...fileRetryOptions, checkParent: checkAgentsParent });
           } else {
-            writeTextAtomic(marketplacePath, priorCatalog, { expectedPrevious: current, saveBackup: false, retryOptions: fileRetryOptions });
+            writeTextAtomic(marketplacePath, priorCatalog, { expectedPrevious: current, saveBackup: false, checkParent: checkAgentsParent, retryOptions: fileRetryOptions });
           }
         } else if (current === null) {
           if (priorCatalog !== null) throw new InstallerError('The prior marketplace was removed externally and could not be restored.');
         } else {
           const catalog = parseInstallerJson(current, 'the personal marketplace');
+          if (!object(catalog) || !Array.isArray(catalog.plugins)) {
+            throw new InstallerError('The bridge marketplace entry changed externally and was preserved.');
+          }
           const rows = catalog.plugins.filter(entry => entry?.name === PLUGIN_NAME);
           const before = priorCatalog && parseInstallerJson(priorCatalog, 'the previous personal marketplace').plugins.find(entry => entry?.name === PLUGIN_NAME);
           if (!rows.length && !before) return;
           if (rows.length !== 1 || !isDeepStrictEqual(rows[0], marketplace.plugins.find(entry => entry?.name === PLUGIN_NAME))) throw new InstallerError('The bridge marketplace entry changed externally and was preserved.');
           catalog.plugins = catalog.plugins.flatMap(entry => entry !== rows[0] ? [entry] : before ? [before] : []);
-          writeJsonAtomic(marketplacePath, catalog, { expectedPrevious: current, saveBackup: false, retryOptions: fileRetryOptions });
+          writeJsonAtomic(marketplacePath, catalog, { expectedPrevious: current, saveBackup: false, checkParent: checkAgentsParent, retryOptions: fileRetryOptions });
         }
       });
     };
@@ -3483,14 +3532,17 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
       combineRollbackErrors(failures);
     };
     try { if (codex) {
+      checkAgentsParent();
       withInstallerLock(lockDirectory, '~/.agents/plugins/marketplace.json', () => {
         // Staging may take time: merge into the latest catalog under a short lock.
         // The final comparison also detects changes from non-cooperating writers
         // before the replacement, rather than reusing the pre-staging snapshot.
+        checkAgentsParent();
+        refuseLink(marketplacePath);
         const expectedPrevious = readRawIfPresent(marketplacePath);
         priorCatalog = expectedPrevious;
         marketplace = codexMarketplacePlan(marketplacePath, expectedPrevious);
-        marketplaceBackup = writeJsonAtomic(marketplacePath, marketplace, { expectedPrevious, onPublished: () => { published = true; }, retryOptions: fileRetryOptions });
+        marketplaceBackup = writeJsonAtomic(marketplacePath, marketplace, { expectedPrevious, onPublished: () => { published = true; }, checkParent: checkAgentsParent, retryOptions: fileRetryOptions });
       });
     } } catch (error) {
       try { undoPrimary(); } catch {
@@ -3756,7 +3808,7 @@ function checkRegistrations({ homeDir, env, execute, selection }) {
 }
 
 export function installApplications(prepared, { homeDir = os.homedir(), env = process.env, execute = clientRunner(env),
-  log = console.log, grantPermission = grantClaudeSendPermission, undoNew = [], restorePrior = [] } = {}) {
+  log = console.log, grantPermission = grantClaudeSendPermission, undoNew = [], restorePrior = [], liveUpgrade } = {}) {
   if (prepared.codex) {
     const selector = `${PLUGIN_NAME}@${prepared.marketplaceName}`;
     const registered = () => codexConfig({ homeDir, env }).plugins.get(selector);
@@ -3843,7 +3895,7 @@ export function installApplications(prepared, { homeDir = os.homedir(), env = pr
     }
     if (!installed) undoNew.push(remove);
     log(`Claude plugin ${installed ? 'updated' : 'installed'}.`);
-    const granted = grantPermission({ homeDir, env });
+    const granted = grantPermission({ homeDir, env, liveUpgrade });
     if (granted.backup) prepared.settingsBackup = granted.backup;
     log(granted.added ? `Allowed Claude outbound bridge tool: ${CLAUDE_SEND_PERMISSION}` : `Claude outbound bridge tool was already allowed: ${CLAUDE_SEND_PERMISSION}`);
     if (granted.backup) log(`Previous Claude settings backup: ${backupFolder}/settings.json.previous`);
@@ -4092,7 +4144,7 @@ function installSelected(args, { homeDir, env, execute, log, selection, liveUpgr
     }
     if (prepared.claude || prepared.codex) {
       const undoNew = [], restorePrior = [];
-      try { installApplications(prepared, { homeDir, env, execute, log, undoNew, restorePrior }); }
+      try { installApplications(prepared, { homeDir, env, execute, log, undoNew, restorePrior, liveUpgrade }); }
       catch (error) {
         const failures = [], pending = new Set(restorePrior);
         for (const undo of undoNew.reverse()) { try { undo(); } catch (e) { failures.push(e); } }
@@ -4102,13 +4154,14 @@ function installSelected(args, { homeDir, env, execute, log, selection, liveUpgr
           if (!prior[app]?.files || !sameFiles(treeFiles(prepared.destination), prior[app].files)) return;
           try { refresh(); } catch (e) { failures.push(e); }
         };
+        const retryEnabled = resolveLiveUpgradeOptions(liveUpgrade).enabled;
         const serveRetained = () => {
           for (const holder of new Set(restorePrior.map(({ app }) => prior[app]?.holder))) {
             const group = restorePrior.filter(({ app }) => prior[app]?.holder === holder);
             if (!holder || holder === prepared.destination || !sameFiles(treeFiles(holder), prior[group[0].app].files)) continue;
-            renameDirectoryWithRetry(holder, prepared.destination);
+            renameDirectoryWithRetry(holder, prepared.destination, { enabled: retryEnabled });
             for (const restore of group) { pending.delete(restore); refreshFromStage(restore); }
-            try { renameDirectoryWithRetry(prepared.destination, holder); }
+            try { renameDirectoryWithRetry(prepared.destination, holder, { enabled: retryEnabled }); }
             catch (e) { throw new InstallerError(`The retained stage ${path.basename(holder)} could not return from ${primaryStageLabel} because the rename failed. ${installerMessage(e)}`); }
           }
         };

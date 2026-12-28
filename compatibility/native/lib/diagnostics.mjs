@@ -477,10 +477,12 @@ function setSegmentCacheEntry(key, value) {
 function pruneSegments(realDiag, nowMs, maxSegments, retentionDays, activeName) {
   try {
     const segments = listSegmentsInDir(realDiag);
-    const cutoffUtcMs = utcDayStartMs(nowMs) - retentionDays * MS_PER_DAY;
+    const todayUtcMs = utcDayStartMs(nowMs);
+    const cutoffUtcMs = todayUtcMs - retentionDays * MS_PER_DAY;
+    const futureCutoffUtcMs = todayUtcMs + MS_PER_DAY;
     const kept = [];
     for (const seg of segments) {
-      if (seg.name !== activeName && seg.dayUtcMs < cutoffUtcMs) {
+      if (seg.name !== activeName && (seg.dayUtcMs < cutoffUtcMs || seg.dayUtcMs > futureCutoffUtcMs)) {
         try {
           fs.unlinkSync(path.join(realDiag, seg.name));
         } catch {
@@ -626,9 +628,12 @@ function appendPayloadToFileSink(buf, {
     }
 
     // Full scan & zero-lock rollover.
-    const cutoffUtcMs = utcDayStartMs(nowMs) - retDays * MS_PER_DAY;
+    const todayUtcMs = utcDayStartMs(nowMs);
+    const cutoffUtcMs = todayUtcMs - retDays * MS_PER_DAY;
+    const futureCutoffUtcMs = todayUtcMs + MS_PER_DAY;
     let segments = listSegmentsInDir(realDiag);
-    let needsPrune = segments.length > countLimit || segments.some(s => s.dayUtcMs < cutoffUtcMs);
+    let needsPrune = segments.length > countLimit ||
+      segments.some(s => s.dayUtcMs < cutoffUtcMs || s.dayUtcMs > futureCutoffUtcMs);
 
     let todaySegments = segments.filter(s => s.dayKey === day);
     let candidateIndex = todaySegments.length > 0 ? todaySegments[todaySegments.length - 1].index : 0;
@@ -664,7 +669,8 @@ function appendPayloadToFileSink(buf, {
         if (rescans < 2) {
           rescans++;
           segments = listSegmentsInDir(realDiag);
-          needsPrune = needsPrune || segments.length > countLimit || segments.some(s => s.dayUtcMs < cutoffUtcMs);
+          needsPrune = needsPrune || segments.length > countLimit ||
+            segments.some(s => s.dayUtcMs < cutoffUtcMs || s.dayUtcMs > futureCutoffUtcMs);
           todaySegments = segments.filter(s => s.dayKey === day);
           existingSet = new Set(todaySegments.map(s => s.index));
           candidateIndex = todaySegments.length > 0 ? todaySegments[todaySegments.length - 1].index : 0;
@@ -1449,6 +1455,7 @@ export function readRecentDoctorDiagnostics({
     ? windowMs
     : 30 * 60_000;
   const minTs = now - effectiveWindow;
+  const maxTs = now + 5 * 60_000;
 
   const events = scanDiagnosticEvents({
     stateDir,
@@ -1456,7 +1463,8 @@ export function readRecentDoctorDiagnostics({
     limit,
     predicate(ev) {
       if (ev.op === 'bridge_doctor') return false;
-      if (Date.parse(ev.ts) < minTs) return false;
+      const tsMs = Date.parse(ev.ts);
+      if (tsMs < minTs || tsMs > maxTs) return false;
       if (ev.lvl === 'error' || ev.lvl === 'warn' || ev.ok === false) return true;
       if (ev.op === 'claude_mod_inbox') return false;
       return typeof ev.ms === 'number' && ev.ms >= 2000;

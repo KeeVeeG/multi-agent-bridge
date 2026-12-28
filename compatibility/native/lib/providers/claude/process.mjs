@@ -207,8 +207,13 @@ class WindowsProcessHelper {
       }
     }
     if (this.active) {
-      if (this.active.abandoned && !this.queue.length) this.child?.child.unref?.();
-      else this.child?.child.ref?.();
+      if (this.active.abandoned && !this.queue.length) {
+        this.child?.child.unref?.();
+        this.active.timer?.unref?.();
+      } else {
+        this.child?.child.ref?.();
+        this.active.timer?.ref?.();
+      }
       return;
     }
     if (!this.queue.length) {
@@ -295,13 +300,13 @@ export async function verifyClaudeProcess(record, { platform = process.platform,
       'identity_check_unavailable', { kind: 'unavailable' });
   }
   const expectedDomain = platform === 'win32' ? `win32:${hostName.toLowerCase()}` : 'darwin';
+  const format = platform === 'win32' ? FILETIME : PS_LSTART;
   if (!Number.isSafeInteger(record.pid) || record.pid <= 0 || record.pidDomain !== expectedDomain ||
       typeof record.procStart !== 'string' || !record.procStart ||
-      (platform === 'win32' && !FILETIME.test(record.procStart))) {
+      !format.test(record.procStart)) {
     throw Object.assign(new Error('The Claude Code registration is for another computer or has invalid creation metadata.'),
       { kind: 'invalid' });
   }
-  const format = platform === 'win32' ? FILETIME : PS_LSTART;
   let result;
   try {
     result = await inquire(async ({ signal: attempt }) => {

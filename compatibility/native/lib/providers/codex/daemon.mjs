@@ -61,6 +61,25 @@ const disabledValue = env => {
   return DISABLED.test(value) ? value : null;
 };
 
+function mergeChildEnv(base, override) {
+  if (process.platform !== 'win32') return { ...base, ...override };
+  const merged = {};
+  const keysByUpper = new Map();
+  const apply = source => {
+    if (!source || typeof source !== 'object') return;
+    for (const [key, value] of Object.entries(source)) {
+      const upper = key.toUpperCase();
+      const prev = keysByUpper.get(upper);
+      if (prev !== undefined && prev !== key) delete merged[prev];
+      keysByUpper.set(upper, key);
+      merged[key] = value;
+    }
+  };
+  apply(base);
+  if (override && override !== base) apply(override);
+  return merged;
+}
+
 // The injected command (tests) skips the kill switch and the .exe check.
 const denied = () => failure('Access to the Codex daemon was denied. Check authorization before retrying.', 'access_denied');
 const launchError = error => ['EPERM','EACCES'].includes(error?.code) ? denied() : new DaemonUnavailableError('The Codex executable could not be started.');
@@ -96,7 +115,7 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
     budget_ms: timeoutMs,
   }, async openSpan => {
     // The effective environment (for example CODEX_HOME) is the supplied one layered over the process's.
-    const rawEnv = { ...process.env, ...env };
+    const rawEnv = mergeChildEnv(process.env, env);
     const effective = scrubChildEnv(rawEnv);
     let executable;
     try {
@@ -140,6 +159,7 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
       let endGraceTimer = null;
       let killTimer = null;
       let childExited = false;
+      let exitedCode = null;
       let stderr = '';
 
       function clearKillTimer() {
@@ -242,13 +262,16 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
           ...(targetRef ? { target_ref: targetRef } : {}),
         }, async rpcSpan => {
           if (closed || stdoutEnded || child.stdin?.destroyed || child.stdin?.writableEnded) {
-            const err = closeCause ?? failure('The Codex daemon connection is closed.', 'route_unavailable');
+            const err = closeCause ?? (opened
+              ? failure('The Codex daemon connection is closed.', 'route_unavailable', { code: ABNORMAL_CLOSE })
+              : Object.assign(new DaemonUnavailableError('The Codex daemon connection is closed.'), { reason: 'route_unavailable' }));
             const reason = err?.reason
               ?? (err?.code === 'DAEMON_TIMEOUT' ? 'route_unverified'
                 : (!isCancelledError(err) && err?.code !== 'BRIDGE_DEADLINE' ? 'route_unavailable' : undefined));
             rpcSpan.annotate({
               wrote: false,
               ...(reason ? { reason } : {}),
+              ...(typeof err?.code === 'string' ? { err_code: err.code } : {}),
               detail: 'daemon_connection_closed',
             });
             throw err;
@@ -427,17 +450,26 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
         fail(new DaemonUnavailableError(detail));
       }
 
+      function failPostOpenClose(code) {
+        if (closed) return;
+        if (/permission denied|access is denied|os error (?:5|13)\b/i.test(stderr)) { fail(denied()); return; }
+        fail(code === 0
+          ? new DaemonUnavailableError('The Codex daemon proxy disconnected.')
+          : failure('The Codex daemon connection closed unexpectedly.', 'route_unavailable', { code: ABNORMAL_CLOSE }));
+      }
+
       function handleStdoutEnd() {
         if (closed) return;
         try { child.stdin.end(); } catch { /* closing */ }
         if (!endGraceTimer) {
           endGraceTimer = setTimeout(() => {
             endGraceTimer = null;
+            const code = child.exitCode ?? exitedCode ?? null;
             if (!opened) {
-              failPreOpenClose(null);
+              failPreOpenClose(code);
               return;
             }
-            fail(failure('The Codex daemon connection closed unexpectedly.', 'route_unavailable', { code: ABNORMAL_CLOSE }));
+            failPostOpenClose(code);
           }, 250);
           endGraceTimer.unref?.();
         }
@@ -475,11 +507,15 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
         } catch (error) { fail(error); }
       }
 
-      child.on('exit', () => {
+      child.on('exit', code => {
         childExited = true;
+        if (typeof code === 'number' && Number.isSafeInteger(code)) exitedCode = code;
         clearKillTimer();
+        if (!closed) handleStdoutEnd();
       });
       child.on('error', error => {
+        childExited = true;
+        clearKillTimer();
         const err = launchError(error);
         if (!opened && !closed) {
           openSpan.annotate({
@@ -520,8 +556,7 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
           failPreOpenClose(code);
           return;
         }
-        if (/permission denied|access is denied|os error (?:5|13)\b/i.test(stderr)) { fail(denied()); return; }
-        fail(code === 0 ? new DaemonUnavailableError('The Codex daemon proxy disconnected.') : failure('The Codex daemon connection closed unexpectedly.', 'route_unavailable', { code: ABNORMAL_CLOSE }));
+        failPostOpenClose(code);
       });
       child.stdout.on('data', chunk => {
         if (closed) return;
@@ -588,15 +623,20 @@ export function normalizeCodexThreadId(threadId) {
 
 const THREAD_STATUSES = ['idle', 'active', 'notLoaded', 'systemError'];
 
-const summarize = thread => ({
-  thread_id: normalizeCodexThreadId(thread.id),
-  title: sanitizeSingleLine(String(thread.name || thread.preview || ''), 200, ''),
-  status: thread.status.type,
-  cwd: sanitizeSingleLine(thread.cwd ?? '', 4096, '', { collapseSpaces: false }),
-  host_id: 'local',
-  // Discovery transport, not the current client: originator records creation only.
-  source: 'terminal',
-});
+const summarize = thread => {
+  const rawTitle = typeof thread.name === 'string' && thread.name.trim()
+    ? thread.name
+    : (typeof thread.preview === 'string' ? thread.preview : '');
+  return {
+    thread_id: normalizeCodexThreadId(thread.id),
+    title: sanitizeSingleLine(rawTitle, 200, ''),
+    status: thread.status.type,
+    cwd: sanitizeSingleLine(thread.cwd ?? '', 4096, '', { collapseSpaces: false }),
+    host_id: 'local',
+    // Discovery transport, not the current client: originator records creation only.
+    source: 'terminal',
+  };
+};
 
 export async function listTerminalThreads(connection, { limit = 30, signal, timeoutMs, budgetMs = 5000 } = {}) {
   const found = Object.assign([], { damaged: 0 });
@@ -741,7 +781,7 @@ export function queueToTerminalThread({ threadId, text, env = process.env, signa
   const refusal = target ? failure(target, 'invalid_argument') : queueRefusal(text);
   if (refusal) return Promise.reject(refusal);
   threadId = normalizeCodexThreadId(threadId);
-  const rawEnv = { ...process.env, ...env };
+  const rawEnv = mergeChildEnv(process.env, env);
   const effective = scrubChildEnv(rawEnv);
   let executable;
   try { executable = resolveExecutable({ effective, rawEnv, command }); } catch (error) { return Promise.reject(error); }
@@ -865,7 +905,7 @@ export function queueToTerminalThread({ threadId, text, env = process.env, signa
  * Class (b): a diagnostic read whose failure is only a warning; doctor passes a smaller budget. */
 export function readDaemonVersions({ env = process.env, command, args, signal, timeoutMs = 5000 } = {}) {
   if (signal?.aborted || remainingMs(signal) <= 0) return Promise.resolve(null);
-  const rawEnv = { ...process.env, ...env };
+  const rawEnv = mergeChildEnv(process.env, env);
   const effective = scrubChildEnv(rawEnv);
   let executable;
   try { executable = resolveExecutable({ effective, rawEnv, command }); } catch { return Promise.resolve(null); }

@@ -535,7 +535,15 @@ function writeAtomicWithRetry(target, data) {
     }
   } finally {
     if (!existedBefore) {
-      try { fs.unlinkSync(temporary); } catch {}
+      const until = performance.now() + 500;
+      for (;;) {
+        try {
+          fs.unlinkSync(temporary);
+          break;
+        } catch (error) {
+          if (error.code === 'ENOENT' || !waitForSharingRetry(error, until)) break;
+        }
+      }
     }
   }
 }

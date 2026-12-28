@@ -38,6 +38,12 @@ export function manualRecordKey(app, sessionId, messageId) {
     : hash(JSON.stringify([app, sessionId, messageId]));
 }
 
+const validOverflowRoute = (paths, key, record) =>
+  typeof record.session_id === 'string' && Boolean(record.session_id.trim()) &&
+  Buffer.byteLength(record.session_id) <= 512 &&
+  typeof record.message_id === 'string' &&
+  manualRecordKey(paths.app, record.session_id, record.message_id) === key;
+
 class SnapshotCache {
   entries = new Map();
   weight = 0;
@@ -514,7 +520,7 @@ export async function visitManualRecords(paths, {
       const { value: metadata, stat: verifiedStat } = metaEntry;
       overflowKeys.add(key);
       const { record, embedded } = metadata;
-      if (sessionId !== undefined && record.session_id !== sessionId) return undefined;
+      if (sessionId !== undefined && validOverflowRoute(paths, key, record) && record.session_id !== sessionId) return undefined;
       const legacy = records[key];
       return [key, record, legacy, bodyProbe => {
         if (embedded) {
@@ -579,7 +585,7 @@ function* readersForSnapshot(paths, directories, records, sessionId, names) {
       const { value: metadata, stat: verifiedStat } = metaEntry;
       overflowKeys.add(key);
       const { record, embedded } = metadata;
-      if (sessionId !== undefined && record.session_id !== sessionId) return;
+      if (sessionId !== undefined && validOverflowRoute(paths, key, record) && record.session_id !== sessionId) return;
       const legacy = records[key];
       return [key, record, legacy, (bodyProbe = bulk) => {
         if (embedded) {

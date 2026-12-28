@@ -126,6 +126,7 @@ async function receive($, run, state) {
     await finishClaim($, run);
     return 100;
   }
+  run.unsubmittedId = null;
   run.awaitingTake = true;
   const item = await callInbox($, run, { action: "take" });
   run.awaitingTake = false;
@@ -179,7 +180,7 @@ function schedule($, run, state, delay) {
     try { wait = await receive($, run, state); }
     catch (error) {
       if (run.legacyClaim || (run.disposition && ["invalid_argument", "delivery_unconfirmed", "access_denied"].includes(error?.reason))) {
-        await closeInbox($, run);
+        await closeInbox($, run, { action: "hand_off" });
       } else run.reconnect = true;
     }
     schedule($, run, state, wait);

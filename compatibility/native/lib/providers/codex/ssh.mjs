@@ -77,11 +77,17 @@ class SshRpc {
         this.openDetail = 'ssh_spawn_error';
         throw failure('SSH proxy streams are unavailable.', 'route_unavailable');
       }
+      const clearKillTimer = () => {
+        if (this.killTimer) { clearTimeout(this.killTimer); this.killTimer = null; }
+      };
       this.child.on('error', () => {
+        this.childExited = true;
+        clearKillTimer();
         if (!this.upgraded) this.openDetail = 'ssh_spawn_error';
         this.fail(failure('Could not start the configured SSH proxy.', 'route_unavailable'));
       });
       let diagnostic = '';
+      let exitedCode = null;
       this.child.stderr.setEncoding('utf8');
       this.child.stderr.on('data', chunk => {
         if (this.closed) return;
@@ -103,13 +109,26 @@ class SshRpc {
         this.fail(problem ? failure(`${problem[0]} ${problem[1]}`, problem[2], { nextAction: problem[1] })
           : failure('The configured SSH proxy closed before replying. Check connectivity to the configured host.', 'route_unavailable'));
       };
-      this.child.on('exit', () => {
+      const scheduleEndGrace = () => {
+        if (this.closed) return;
+        try { this.child.stdin.end(); } catch { /* closing */ }
+        if (!this.endGraceTimer) {
+          this.endGraceTimer = setTimeout(() => {
+            this.endGraceTimer = null;
+            if (!this.closed) failClose(this.child?.exitCode ?? exitedCode ?? null);
+          }, 250);
+          this.endGraceTimer.unref?.();
+        }
+      };
+      this.child.on('exit', code => {
         this.childExited = true;
-        if (this.killTimer) { clearTimeout(this.killTimer); this.killTimer = null; }
+        if (typeof code === 'number' && Number.isSafeInteger(code)) exitedCode = code;
+        clearKillTimer();
+        if (!this.closed) scheduleEndGrace();
       });
       this.child.on('close', code => {
         this.childExited = true;
-        if (this.killTimer) { clearTimeout(this.killTimer); this.killTimer = null; }
+        clearKillTimer();
         failClose(code);
       });
       this.child.stdin.on('error', () => {
@@ -123,14 +142,7 @@ class SshRpc {
           this.fail(failure('The configured SSH proxy closed before replying.', 'route_unavailable'));
           return;
         }
-        try { this.child.stdin.end(); } catch { /* closing */ }
-        if (!this.endGraceTimer) {
-          this.endGraceTimer = setTimeout(() => {
-            this.endGraceTimer = null;
-            if (!this.closed) failClose(null);
-          }, 250);
-          this.endGraceTimer.unref?.();
-        }
+        scheduleEndGrace();
       });
       this.child.stdout.on('data', chunk => { try { this.receive(chunk); } catch (error) { this.fail(error); } });
       // Drain stderr without exposing login banners, diagnostics, or credentials.
@@ -164,7 +176,7 @@ class SshRpc {
       const end = this.pending.indexOf('\r\n\r\n', Math.max(0, previous - 3));
       if (end < 0) { if (this.pending.length > MAX_HEADER) throw failure('Codex SSH handshake exceeds the transport limit.', 'protocol_incompatible'); return; }
       if (end > MAX_HEADER) throw failure('Codex SSH handshake exceeds the transport limit.', 'protocol_incompatible');
-      const head = this.pending.subarray(0, end).toString('ascii');
+      const head = this.pending.subarray(0, end).toString('latin1');
       // A login-shell banner ends its lines with LF or CRLF before the proxy's status line (W08).
       if (!head.startsWith('HTTP/') && /\nHTTP\/1\.1 /.test(head)) {
         this.openDetail = 'ssh_banner_before_handshake';

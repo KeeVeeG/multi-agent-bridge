@@ -1216,3 +1216,65 @@ test('R9 C10 P1-4 & P2-5: CI integration jobs serialize with --test-concurrency=
   assert.equal(recorded.opts?.maxRetries, 15);
   assert.equal(recorded.opts?.retryDelay, 200);
 });
+
+test('R10 C10 P2-1: writeAtomicWithRetry retries transient Windows sharing locks on finally temporary unlink without masking original error', t => {
+  // 1. Failed renameSync triggers finally unlink retry on transient Windows EBUSY, leaving zero .tmp-* files behind.
+  {
+    const { source } = copySource(t);
+    const nativePkgPath = path.join(source, 'compatibility/native/package.json');
+    const origRename = fs.renameSync;
+    const origUnlink = fs.unlinkSync;
+    let unlinkAttempts = 0;
+
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (path.resolve(String(to)) === path.resolve(nativePkgPath)) {
+        throw Object.assign(new Error('simulated rename EIO'), { code: 'EIO' });
+      }
+      return origRename(from, to);
+    });
+    t.mock.method(fs, 'unlinkSync', file => {
+      if (path.basename(String(file)).startsWith('package.json.tmp-') && path.resolve(path.dirname(String(file))) === path.resolve(path.dirname(nativePkgPath))) {
+        unlinkAttempts++;
+        if (process.platform === 'win32' && unlinkAttempts <= 2) {
+          throw Object.assign(new Error('transient AV lock on .tmp-'), { code: 'EBUSY' });
+        }
+      }
+      return origUnlink(file);
+    });
+
+    assert.throws(() => syncManifests(source), err => err?.code === 'EIO' && err.message === 'simulated rename EIO');
+    if (process.platform === 'win32') assert.equal(unlinkAttempts, 3, 'finally unlink must retry transient Windows sharing locks');
+    else assert.equal(unlinkAttempts, 1);
+    assert.equal(
+      fs.readdirSync(path.dirname(nativePkgPath)).some(name => name.includes('.tmp-')),
+      false,
+      'no .tmp- file may remain stranded inside compatibility/native',
+    );
+  }
+
+  // 2. Persistent unlink EBUSY in finally must NOT mask the original write/rename error.
+  {
+    const { source } = copySource(t);
+    const pkgPath = path.join(source, 'package.json');
+    const origRename = fs.renameSync;
+    const origUnlink = fs.unlinkSync;
+    let persisted = false;
+
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (path.resolve(String(to)) === path.resolve(pkgPath)) {
+        throw Object.assign(new Error('original publish EIO'), { code: 'EIO' });
+      }
+      return origRename(from, to);
+    });
+    t.mock.method(fs, 'unlinkSync', file => {
+      if (path.basename(String(file)).startsWith('package.json.tmp-')) {
+        persisted = true;
+        throw Object.assign(new Error('persistent cleanup EBUSY'), { code: 'EBUSY' });
+      }
+      return origUnlink(file);
+    });
+
+    assert.throws(() => syncManifests(source), err => err?.code === 'EIO' && err.message === 'original publish EIO');
+    assert.equal(persisted, true);
+  }
+});

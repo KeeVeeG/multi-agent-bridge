@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { beforeWrite, remainingMs, startCall, throwIfStopped } from '../../call-time.mjs';
+import { isLocalAbsolutePath } from '../../child-env.mjs';
 import { diagSpan, hashRef } from '../../diagnostics.mjs';
 import { failure } from '../../outcome.mjs';
 import { codexPeerContent, formatSenderLabel, quoted, sanitizeSingleLine } from '../../peer-framing.mjs';
@@ -79,17 +80,33 @@ function parseEpochMsOrNull(value) {
   return null;
 }
 
+function readEnvLast(env, name, platform = process.platform) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (platform !== 'win32') return Object.hasOwn(env, name) ? env[name] : undefined;
+  const upper = name.toUpperCase();
+  const match = Object.keys(env).findLast(key => key.toUpperCase() === upper);
+  return match !== undefined ? env[match] : undefined;
+}
+
 export async function isRelevant(config, { who, application, signal } = {}) {
+  const platform = config.platform ?? process.platform;
   if (who?.kind === 'antigravity' || application === 'antigravity' ||
-      Boolean(config.env.ANTIGRAVITY_LS_ADDRESS) ||
-      Boolean(config.env.ANTIGRAVITY_CONVERSATION_ID) ||
-      config.env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity' ||
+      Boolean(readEnvLast(config.env, 'ANTIGRAVITY_LS_ADDRESS', platform)) ||
+      Boolean(readEnvLast(config.env, 'ANTIGRAVITY_CONVERSATION_ID', platform)) ||
+      readEnvLast(config.env, 'MULTI_AGENT_BRIDGE_CLIENT', platform) === 'antigravity' ||
       Boolean(config.antigravity)) {
     return true;
   }
   const stateDir = path.resolve(config.stateDir);
   // Live (alive PID) or malformed antigravity-host.json (ignore dead-PID leftovers after uninstall).
-  if (fs.existsSync(path.join(stateDir, 'antigravity-host.json'))) {
+  const hostFile = path.join(stateDir, 'antigravity-host.json');
+  let hostEntryPresent = true;
+  try {
+    fs.lstatSync(hostFile);
+  } catch (error) {
+    if (error?.code === 'ENOENT') hostEntryPresent = false;
+  }
+  if (hostEntryPresent) {
     try {
       const liveHosts = await getAntigravityHosts({ stateDir, signal });
       if (liveHosts.length > 0) return true;
@@ -101,8 +118,14 @@ export async function isRelevant(config, { who, application, signal } = {}) {
   // Fresh (or malformed/unreadable) antigravity-callers/ entries (ignore expired leftovers after uninstall).
   if (hasFreshAntigravityCaller({ stateDir, signal })) return true;
   // Staged Antigravity plugin in the configured profile home (only when HOME/USERPROFILE is present in config.env).
-  const profileHome = config.env.USERPROFILE || config.env.HOME;
-  if (typeof profileHome === 'string' && profileHome.trim()) {
+  const readTrimmedEnv = name => {
+    const value = readEnvLast(config.env, name, platform);
+    return typeof value === 'string' ? value.trim() : '';
+  };
+  const profileHome = platform === 'win32'
+    ? (readTrimmedEnv('USERPROFILE') || readTrimmedEnv('HOME'))
+    : (readTrimmedEnv('HOME') || readTrimmedEnv('USERPROFILE'));
+  if (profileHome && isLocalAbsolutePath(profileHome, platform)) {
     try {
       const pluginManifest = path.join(profileHome, '.gemini', 'config', 'plugins', 'multi-agent-bridge', 'plugin.json');
       const stat = fs.lstatSync(pluginManifest);
@@ -121,6 +144,7 @@ export async function list(args, context, config) {
     limit,
     signal: context.signal,
     antigravity: config.antigravity,
+    platform: config.platform,
   });
   const issues = Array.isArray(res.issues) ? res.issues : [];
   const conversations = (res.conversations ?? []).map(({ conversation_id, title = '', status = 'unknown', project_id = '', updated_at = '' }) => ({
@@ -137,10 +161,12 @@ export async function list(args, context, config) {
 
 export async function listPanelCatalog({ config, exchange, signal }) {
   throwIfStopped(signal);
+  const platform = config.platform ?? process.platform;
   const warnings = new Set();
   const conversations = new Map();
   const hasDirect = Boolean(config.antigravity) ||
-    (Boolean(config.env.ANTIGRAVITY_LS_ADDRESS) && Boolean(config.env.ANTIGRAVITY_CSRF_TOKEN));
+    (Boolean(readEnvLast(config.env, 'ANTIGRAVITY_LS_ADDRESS', platform)) &&
+     Boolean(readEnvLast(config.env, 'ANTIGRAVITY_CSRF_TOKEN', platform)));
   let shouldQueryLive = hasDirect;
   if (!shouldQueryLive) {
     try {
@@ -160,6 +186,7 @@ export async function listPanelCatalog({ config, exchange, signal }) {
         limit: maxListLimit,
         signal: sub.signal,
         antigravity: config.antigravity,
+        platform,
       });
       for (const warning of res.warnings ?? []) {
         if (SAFE_ANTIGRAVITY_CATALOG_WARNINGS.has(warning)) warnings.add(warning);
@@ -255,6 +282,7 @@ export async function deliver({ route, messageId, message, who, context, config,
     conversationId: route.to.id,
     signal,
     antigravity: config.antigravity,
+    platform: config.platform,
   }));
   if (resolved.target?.isSubagent) {
     throw failure(
@@ -276,6 +304,7 @@ export async function deliver({ route, messageId, message, who, context, config,
       preferredHost: resolved.host,
       preferredDirect: resolved.host === null && !config.antigravity?.get,
       targetStatus: resolved.target?.status,
+      platform: config.platform,
     });
     const targetStatus = sent?.targetStatus ?? resolved.target?.status ?? 'unknown';
     return {
@@ -290,7 +319,7 @@ export async function doctor(context, config, state = {}) {
   const { who, signal = context.signal } = state;
   const checks = [];
   const add = (name, status, detail, reason) => checks.push({ name, status, detail, ...(status === 'pass' ? {} : { reason }) });
-  const probe = await probeAntigravityHost({ stateDir: config.stateDir, env: config.env, signal, antigravity: config.antigravity });
+  const probe = await probeAntigravityHost({ stateDir: config.stateDir, env: config.env, signal, antigravity: config.antigravity, platform: config.platform });
   const agCaller = who?.kind === 'antigravity';
   const hostReason = probe.reason ?? 'route_unavailable';
   const hostStatus = probe.reachable ? 'pass'
@@ -327,13 +356,15 @@ export async function doctor(context, config, state = {}) {
     'route_unavailable');
   let diagnosis;
   if (!probe.reachable) {
-    const isLsUnreachable = hostReason !== 'route_unverified' && hostReason !== 'protocol_incompatible' && hostReason !== 'access_denied' && (probe.hostState === 'ls_unreachable' || probe.hostAlive === true);
+    const isLsUnreachable = hostReason !== 'route_unverified' && hostReason !== 'protocol_incompatible' && hostReason !== 'access_denied' && hostReason !== 'invalid_argument' && (probe.hostState === 'ls_unreachable' || probe.hostAlive === true);
     const isExitedHost = probe.hostState === 'exited' || (Number.isInteger(probe.deadHostCount) && probe.deadHostCount > 0);
     let next_action;
     if (hostReason === 'state_unavailable') {
       next_action = 'Check the shared state directory and its saved Antigravity host records.';
     } else if (hostReason === 'state_busy') {
       next_action = 'Retry the same call.';
+    } else if (hostReason === 'invalid_argument') {
+      next_action = 'Set ANTIGRAVITY_LS_ADDRESS to a loopback host:port (localhost, 127.0.0.1, or [::1] without an http:// or https:// scheme) and verify ANTIGRAVITY_CSRF_TOKEN contains a valid token without whitespace or control characters, then retry bridge_doctor.';
     } else if (hostReason === 'route_unverified') {
       next_action = probe.hostState === 'non_loopback'
         ? 'Check your hosts file or local DNS settings so localhost resolves strictly to 127.0.0.1 or ::1 (or configure ANTIGRAVITY_LS_ADDRESS with 127.0.0.1 directly), then retry bridge_doctor.'

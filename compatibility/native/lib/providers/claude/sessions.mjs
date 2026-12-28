@@ -180,7 +180,7 @@ function readRegularJson(file, maxBytes, { retry = true, budgetMs = REGISTRY_RET
               retried = true;
               continue;
             }
-          } else if (!snapshot.unsafe && snapshot.mtimeMs !== null && (Date.now() - snapshot.mtimeMs) <= REGISTRY_JSON_STALE_MTIME_MS) {
+          } else if (!snapshot.unsafe && snapshot.mtimeMs !== null && Math.abs(Date.now() - snapshot.mtimeMs) <= REGISTRY_JSON_STALE_MTIME_MS) {
             const nowMs = performance.now();
             if (!sameRegistrySnapshot(lastJsonSnapshot, snapshot)) {
               lastJsonSnapshot = snapshot;
@@ -624,7 +624,7 @@ function createVerifyScope(signal) {
   const parentDeadline = deadlineOf(signal);
   if (Number.isFinite(parentDeadline)) {
     const startedAt = monotonicNow();
-    return startCall({ cancelSignal: signal, startedAt, deadlineMs: Math.max(0, parentDeadline - startedAt) });
+    return startCall({ cancelSignal: signal, startedAt, deadlineMs: Math.max(0, parentDeadline - startedAt) + 1 });
   }
   const controller = new AbortController();
   const onParent = () => controller.abort(signal.reason ?? cancelledError());

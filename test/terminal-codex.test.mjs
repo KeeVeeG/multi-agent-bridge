@@ -1482,3 +1482,119 @@ test('R9 C3-P2-4: resolveTerminalTarget clears stale held.connection across retr
   assert.equal(spawnedChildren.length, 1);
   assert.equal(spawnedChildren[0].closed, true, 'kept proxy must be closed even on terminalPlan abort race');
 });
+
+test('R10 C3-P2-4 & C3-P2-6: terminalPlan closes pending activeKept before starting attempt 2 and validateSend rejects invalid local transports early', async t => {
+  // 1. C3-P2-6: validateSend rejects invalid local transports early before routing/ledger work.
+  for (const bad of ['bogus', 'ws', '']) {
+    assert.throws(
+      () => codexProvider.validateSend({ target_id: 'thread-1', transport: bad }, {}, { platform: 'win32', env: {} }),
+      err => err.reason === 'invalid_argument' && err.message === 'Invalid Codex transport. Choose auto, desktop, or terminal.',
+      `transport=${JSON.stringify(bad)}`,
+    );
+  }
+  assert.throws(
+    () => codexProvider.validateSend({ target_id: 'thread-1', transport: 'ssh' }, {}, { platform: 'win32', env: {} }),
+    err => err.reason === 'invalid_argument' && /MULTI_AGENT_BRIDGE_SSH_HOST/.test(err.message),
+  );
+  for (const valid of [undefined, 'auto', 'desktop', 'terminal']) {
+    const validated = codexProvider.validateSend({ target_id: 'thread-1', transport: valid }, {}, { platform: 'win32', env: {} });
+    assert.equal(validated.transport, valid ?? 'auto');
+  }
+
+  // 2. C3-P2-4: When terminalPlan attempt 1 times out while kept read is still pending, attempt 2 closes activeKept BEFORE opening the fresh proxy.
+  const fixture = await nativeFixture(t);
+  const threadId = randomUUID();
+
+  function wsTextFrame(obj) {
+    const b = Buffer.from(JSON.stringify(obj));
+    const h = b.length < 126 ? Buffer.from([0x81, b.length]) : Buffer.from([0x81, 126, b.length >> 8, b.length & 255]);
+    return Buffer.concat([h, b]);
+  }
+
+  const events = [];
+  const children = [];
+  let readCount = 0;
+  const origSpawn = childProcess.spawn;
+  const mockSpawn = t.mock.method(childProcess, 'spawn', (cmd, args, opts) => {
+    if (cmd !== 'mock-r10-active-kept') return origSpawn(cmd, args, opts);
+    const idx = children.length + 1;
+    events.push(`spawn-${idx}`);
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.closed = false;
+    child.kill = () => {
+      if (!child.closed) {
+        child.closed = true;
+        events.push(`kill-${idx}`);
+      }
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      queueMicrotask(() => child.emit('close', 0, 'SIGTERM'));
+      return true;
+    };
+    children.push(child);
+    const decoder = new FrameDecoder({ upgraded: true, clientFrames: true });
+    let buf = Buffer.alloc(0);
+    let upgraded = false;
+    child.stdin.on('data', chunk => {
+      let data = chunk;
+      if (!upgraded) {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        upgraded = true;
+        const key = /Sec-WebSocket-Key: (.+)\r\n/i.exec(buf.subarray(0, end).toString('latin1'))[1].trim();
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+        data = buf.subarray(end + 4);
+        if (!data.length) return;
+      }
+      for (const ev of decoder.push(data)) {
+        if (ev.type !== 'text') continue;
+        const req = JSON.parse(ev.text);
+        if (req.method === 'initialize') {
+          child.stdout.write(wsTextFrame({ id: req.id, result: { userAgent: 'r10-kept' } }));
+        } else if (req.method === 'thread/read') {
+          readCount++;
+          if (readCount === 1) {
+            // resolveTerminalTarget: return loaded so child 1 is kept.
+            child.stdout.write(wsTextFrame({ id: req.id, result: { thread: { id: threadId, status: { type: 'idle' } } } }));
+          } else if (readCount === 2) {
+            // terminalPlan attempt 1 on kept proxy: hang silently until inquire times out attempt 1.
+          } else {
+            // terminalPlan attempt 2 on fresh proxy: succeed immediately.
+            child.stdout.write(wsTextFrame({ id: req.id, result: { thread: { id: threadId, status: { type: 'idle' } } } }));
+          }
+        } else if (req.method === 'turn/start') {
+          child.stdout.write(wsTextFrame({ id: req.id, result: { turn: { id: 'turn-r10' } } }));
+        }
+      }
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mockSpawn.mock.restore(); syncBuiltinESMExports(); });
+
+  const delivered = await codexProvider.deliver({
+    target: { transport: 'auto' },
+    route: { from: { kind: 'opencode', id: 'sender' }, to: { id: threadId } },
+    who: { kind: 'opencode' },
+    messageId: 'm-r10-active-kept',
+    message: 'hello',
+    config: {
+      stateDir: fixture.stateDir,
+      env: { MULTI_AGENT_BRIDGE_DAEMON: '' },
+      daemon: { command: 'mock-r10-active-kept', args: [], timeoutMs: 80 },
+    },
+  });
+  assert.equal(delivered.turn_id, 'turn-r10');
+  assert.equal(children.length, 2);
+  assert.equal(children[0].closed, true);
+  assert.equal(children[1].closed, true);
+  const kill1 = events.indexOf('kill-1');
+  const spawn2 = events.indexOf('spawn-2');
+  assert.ok(kill1 >= 0 && spawn2 > kill1, `attempt 1 activeKept must be closed before attempt 2 spawns fresh proxy; events=${JSON.stringify(events)}`);
+});

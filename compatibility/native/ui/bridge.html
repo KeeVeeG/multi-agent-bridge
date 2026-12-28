@@ -458,7 +458,8 @@
         if (!hasFullMeta && (state.seenFullCatalog || result.data.sessions.every(chat => chat?.live === true))) {
           if (state.catalogLoading) return;
           const page = catalogOf(result);
-          if (!rpcStrippedMeta && Date.now() - strippedReloadAt >= 2000) {
+          const elapsed = Date.now() - strippedReloadAt;
+          if (!rpcStrippedMeta && (elapsed < 0 || elapsed >= 2000)) {
             strippedReloadAt = Date.now();
             loadCatalog({ quiet: state.ready && state.seenFullCatalog }).catch(error => {
               if (!state.stopped && !state.ownerChanged && !state.ready) showConnectionError(error.message);
@@ -1048,15 +1049,18 @@
   }
   // Receipt facts survive confirming pages; permission to post a copy is a separate,
   // current claim check. Never use a read started before the latest write to grant it.
-  function confirmReceipts(key, page, readVersion) {
+  function confirmReceipts(key, page, readVersion, { hasMore = false } = {}) {
     let changed = false;
     const chatOutbox = state.outbox.get(key);
     if (!chatOutbox) return false;
+    const seen = new Set();
     for (const saved of page) {
       const rowKey = keyOf(saved);
+      seen.add(rowKey);
       const row = chatOutbox.get(rowKey);
       if (!row || row.message !== saved.message || row.version > readVersion || state.noticeRetries.has(`${key}\0${row.id}`)) continue;
       row.confirmed = true;
+      row.agedOut = false;
       const before = signatureOf(row);
       if (saved.accepted_into_queue) row.accepted_into_queue = true;
       if (saved.notice_status === 'submitted') {
@@ -1079,6 +1083,19 @@
           && row.notice_note !== 'settlement_failed' && row.primary_note !== 'settlement_failed'
           && (!row.accepted_into_queue || saved.accepted_into_queue)) {
         chatOutbox.delete(rowKey);
+      }
+    }
+    if (hasMore && page.length) {
+      const oldestPageTime = timestamp(page[0].created_at);
+      if (oldestPageTime) {
+        for (const [rowKey, row] of chatOutbox) {
+          if (seen.has(rowKey) || row.confirmed || row.agedOut || row.version > readVersion
+              || row.primary_note === 'settlement_failed' || state.noticeRetries.has(`${key}\0${row.id}`)) continue;
+          if (timestamp(row.created_at) < oldestPageTime) {
+            row.agedOut = true;
+            changed = true;
+          }
+        }
       }
     }
     if (!chatOutbox.size) state.outbox.delete(key);
@@ -1115,15 +1132,17 @@
         if (first > 0 && !cache.olderLoading && ((quiet && !cache.expanded && atBottom) || merged.length > MAX_HISTORY_ROWS)) {
           changed = setRows(cache, page) || cache.cursor !== next || !cache.hasMore;
           cache.cursor = next; cache.hasMore = true; cache.generation++; cache.expanded = false; replaced = true;
-          cache.olderError = ''; cache.olderWarnings = [];
         } else {
           changed = setRows(cache, merged);
         }
       }
       if (cache.newestPrefix.length) { cache.newestPrefix = []; changed = true; }
-      if (replaced && cache.olderPrefix.length) { cache.olderPrefix = []; changed = true; }
-      if (cache.restart) { cache.restart = false; cache.olderError = ''; cache.olderWarnings = []; changed = true; }
-      changed = confirmReceipts(chat.key, page, readVersion) || changed;
+      if (replaced) {
+        if (cache.olderPrefix.length) { cache.olderPrefix = []; changed = true; }
+        if (cache.olderError || cache.olderWarnings.length) { cache.olderError = ''; cache.olderWarnings = []; changed = true; }
+      }
+      if (cache.restart) { cache.restart = false; changed = true; }
+      changed = confirmReceipts(chat.key, page, readVersion, { hasMore: more }) || changed;
       // Only a row in this response is evidence; retained pages may predate the send.
       changed = settleFromHistory(chat, inspecting, page) || changed;
       if (replaced) pruneCacheNodes(chat.key, cache);
@@ -1487,10 +1506,8 @@
       if (!row || row.message !== saved.message) return saved;
       return row;
     });
-    const oldestShown = cache.hasMore && cache.rows.length ? timestamp(cache.rows[0].created_at) : 0;
     for (const [rowKey, row] of overlays ?? []) {
-      if (cache.index.has(rowKey) || row.confirmed === true) continue;
-      if (oldestShown && timestamp(row.created_at) < oldestShown) continue;
+      if (cache.index.has(rowKey) || row.confirmed === true || row.agedOut === true) continue;
       extra.push(row);
     }
     for (const refusal of state.refusals.get(key)?.values() ?? []) {
@@ -1571,9 +1588,27 @@
     for (const k of [...cache.nodes.keys()]) if (!used.has(k)) cache.nodes.delete(k);
     if (!rows.length) {
       const empty = element('div', 'timeline-empty');
-      empty.append(element('strong', '', cache.loading && !cache.loaded ? 'Loading history…' : cache.error ? 'History unavailable' : cache.incomplete ? 'History incomplete' : 'No bridge messages yet'),
-        element('span', '', cache.error || cache.incomplete ? 'Retry to load it again.' : cache.loading && !cache.loaded ? 'Messages will appear here.'
-          : `Messages you write below go to this ${p.display_name} conversation${state.ownerCopy ? ', with a copy in this Codex chat' : ''}. Its bridge replies appear here too.`));
+      let emptyTitle, emptyDetail;
+      if (!cache.loaded && state.stopped) {
+        emptyTitle = 'Panel disconnected';
+        emptyDetail = 'Reopen Multi-Agent Bridge from Codex Desktop to view history.';
+      } else if (!cache.loaded && state.ownerChanged) {
+        emptyTitle = 'Codex chat changed';
+        emptyDetail = 'Reopen Multi-Agent Bridge in the original Codex chat to view history.';
+      } else if (cache.loading && !cache.loaded) {
+        emptyTitle = 'Loading history…';
+        emptyDetail = 'Messages will appear here.';
+      } else if (cache.error) {
+        emptyTitle = 'History unavailable';
+        emptyDetail = 'Retry to load it again.';
+      } else if (cache.incomplete) {
+        emptyTitle = 'History incomplete';
+        emptyDetail = 'Retry to load it again.';
+      } else {
+        emptyTitle = 'No bridge messages yet';
+        emptyDetail = `Messages you write below go to this ${p.display_name} conversation${state.ownerCopy ? ', with a copy in this Codex chat' : ''}. Its bridge replies appear here too.`;
+      }
+      empty.append(element('strong', '', emptyTitle), element('span', '', emptyDetail));
       nodes.push(empty);
     }
     const beforeHeight = pane.scrollHeight;

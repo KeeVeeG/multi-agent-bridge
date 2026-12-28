@@ -5695,3 +5695,476 @@ test('R9 C2 P1-5 & P2-1 & P2-2: caller retry floors & state_busy preservation, h
     assert.equal(lookupAntigravityCaller({ stateDir: fixture.stateDir })?.conversationId, 'ag-close-only');
   }
 });
+
+test('R10 C1 P2-3 / P2-4 & C2 P1-2 / P2-1 / P2-2 / P2-3: dangling host symlink relevance, case/profileHome env rules, future-mtime pruning, ptu-only ses isolation, min-2 sharing retries, and tokenized autostart guard takeover', async t => {
+  // 1. C1 P2-3: isRelevant probes antigravity-host.json via lstatSync (non-ENOENT treated as present, including dangling symlinks).
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+    const origLstat = fs.lstatSync;
+    let lstatHit = 0;
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      if (path.resolve(String(target)) === path.resolve(hostFile)) {
+        lstatHit++;
+        return {
+          isFile: () => false,
+          isDirectory: () => false,
+          isSymbolicLink: () => true,
+          size: 0n,
+        };
+      }
+      return origLstat(target, opts);
+    });
+    try {
+      const relevant = await antigravityProvider.isRelevant({ stateDir: fixture.stateDir, env: {} });
+      assert.equal(relevant, true, 'dangling symlink at antigravity-host.json must remain relevant so bridge_doctor diagnoses it');
+      assert.ok(lstatHit >= 1);
+    } finally {
+      t.mock.restoreAll();
+    }
+
+    // Non-ENOENT lstat error (e.g. EACCES) is also treated as present -> relevant: true.
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      if (path.resolve(String(target)) === path.resolve(hostFile)) {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }
+      return origLstat(target, opts);
+    });
+    try {
+      const relevant = await antigravityProvider.isRelevant({ stateDir: fixture.stateDir, env: {} });
+      assert.equal(relevant, true, 'non-ENOENT lstatSync error on antigravity-host.json must remain relevant');
+    } finally {
+      t.mock.restoreAll();
+    }
+  }
+
+  // 2. C1 P2-4: isRelevant & listPanelCatalog case-insensitive last-key env + platform-ordered profileHome with isLocalAbsolutePath.
+  {
+    const fixture = await nativeFixture(t);
+    assert.equal(
+      await antigravityProvider.isRelevant({
+        stateDir: fixture.stateDir,
+        platform: 'win32',
+        env: { antigravity_ls_address: '127.0.0.1:12345' },
+      }),
+      true,
+    );
+    assert.equal(
+      await antigravityProvider.isRelevant({
+        stateDir: fixture.stateDir,
+        platform: 'win32',
+        env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:12345', antigravity_ls_address: '' },
+      }),
+      false,
+      'cleared last-key antigravity_ls_address on win32 must not mark relevant',
+    );
+
+    // profileHome priority: win32 prefers USERPROFILE || HOME; POSIX prefers HOME || USERPROFILE; relative/UNC rejected.
+    const stagedHome = path.join(fixture.root, 'r10-staged-home');
+    const emptyHome = path.join(fixture.root, 'r10-empty-home');
+    fs.mkdirSync(path.join(stagedHome, '.gemini', 'config', 'plugins', 'multi-agent-bridge'), { recursive: true });
+    fs.writeFileSync(path.join(stagedHome, '.gemini', 'config', 'plugins', 'multi-agent-bridge', 'plugin.json'), '{}');
+    fs.mkdirSync(emptyHome, { recursive: true });
+
+    if (process.platform === 'win32') {
+      assert.equal(
+        await antigravityProvider.isRelevant({
+          stateDir: fixture.stateDir,
+          platform: 'win32',
+          env: { USERPROFILE: `  ${stagedHome}  `, HOME: emptyHome },
+        }),
+        true,
+        'win32 must trim USERPROFILE and prefer it over HOME',
+      );
+      assert.equal(
+        await antigravityProvider.isRelevant({
+          stateDir: fixture.stateDir,
+          platform: 'win32',
+          env: { USERPROFILE: emptyHome, HOME: stagedHome },
+        }),
+        false,
+        'win32 must prefer non-empty USERPROFILE over HOME',
+      );
+    } else {
+      assert.equal(
+        await antigravityProvider.isRelevant({
+          stateDir: fixture.stateDir,
+          platform: 'darwin',
+          env: { HOME: `  ${stagedHome}  `, USERPROFILE: emptyHome },
+        }),
+        true,
+        'POSIX must trim HOME and prefer it over USERPROFILE',
+      );
+      assert.equal(
+        await antigravityProvider.isRelevant({
+          stateDir: fixture.stateDir,
+          platform: 'darwin',
+          env: { HOME: emptyHome, USERPROFILE: stagedHome },
+        }),
+        false,
+        'POSIX must prefer non-empty HOME over USERPROFILE',
+      );
+    }
+    // Relative or UNC profileHome must never be probed as a local plugin dir.
+    assert.equal(
+      await antigravityProvider.isRelevant({
+        stateDir: fixture.stateDir,
+        platform: 'win32',
+        env: { USERPROFILE: '\\\\evil\\share\\home' },
+      }),
+      false,
+    );
+    assert.equal(
+      await antigravityProvider.isRelevant({
+        stateDir: fixture.stateDir,
+        platform: 'darwin',
+        env: { HOME: 'relative/home' },
+      }),
+      false,
+    );
+
+    // listPanelCatalog honors case-insensitive last-key direct env on win32.
+    const csrfToken = `csrf-r10-panel-${crypto.randomUUID()}`;
+    const ls = await mockLsServer(t, {
+      csrfToken,
+      conversations: new Map([
+        ['ag-panel-case', { conversationId: 'ag-panel-case', annotations: { title: 'Panel Case' }, state: { runState: 'RUN_STATE_IDLE' } }],
+      ]),
+    });
+    const catalog = await antigravityProvider.listPanelCatalog({
+      config: {
+        stateDir: fixture.stateDir,
+        platform: 'win32',
+        env: {
+          ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
+          antigravity_ls_address: ls.lsAddress,
+          antigravity_csrf_token: csrfToken,
+        },
+      },
+      exchange: null,
+      signal: undefined,
+    });
+    assert.deepEqual(catalog.sessions.map(s => s.session_id), ['ag-panel-case']);
+  }
+
+  // 3. C2 P1-2: pruneCallersDir prunes future-mtime (> CALLER_TTL_MS ahead) temp & corrupt denied/ptu/ses files after backward NTP jump!
+  {
+    const fixture = await nativeFixture(t);
+    const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+    fs.mkdirSync(callersDir, { recursive: true, mode: 0o700 });
+    const now = Date.now();
+    const farFutureSec = (now + CALLER_TTL_MS + 15_000) / 1000;
+    const slightFutureSec = (now + 1_000) / 1000;
+
+    const farFiles = [
+      path.join(callersDir, '.tmp-far-future'),
+      path.join(callersDir, 'denied-1700000000000-abcdef123456.json'),
+      path.join(callersDir, 'ptu-1700000000000-abcdef123456.json'),
+      path.join(callersDir, 'ses-abcdef1234567890.json'),
+    ];
+    for (const file of farFiles) {
+      fs.writeFileSync(file, '{corrupt');
+      fs.utimesSync(file, farFutureSec, farFutureSec);
+    }
+    const slightTemp = path.join(callersDir, '.tmp-slight-future');
+    fs.writeFileSync(slightTemp, 'in-flight');
+    fs.utimesSync(slightTemp, slightFutureSec, slightFutureSec);
+
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'ag-r10-prune-trigger',
+      event: 'SessionStart',
+      now,
+    });
+    for (const file of farFiles) {
+      assert.equal(fs.existsSync(file), false, `far-future corrupt/temp file must be pruned: ${path.basename(file)}`);
+    }
+    assert.equal(fs.existsSync(slightTemp), true, 'slightly-future temp file within CALLER_TTL_MS must be preserved');
+  }
+
+  // 4. C2 P2-1: mode='ptu' skips ses-*.json so corrupt ses-*.json does not break ptu-only lookups/verification/reconciliation/denials!
+  {
+    const fixture = await nativeFixture(t);
+    const now = Date.now();
+    const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+    fs.mkdirSync(callersDir, { recursive: true, mode: 0o700 });
+    const corruptSes = path.join(callersDir, 'ses-0123456789abcdef.json');
+    fs.writeFileSync(corruptSes, '{broken-ses-json');
+
+    const args = { app: 'claude', target_id: 'c1', message: 'hi' };
+    const argsHash = hashAntigravityArgs(args);
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'ag-r10-ptu-only',
+      event: 'PreToolUse',
+      toolName: 'send',
+      toolCallId: 'tc-r10-ptu-1',
+      argsHash,
+      now,
+    });
+
+    // allowSessionFallback: false skips corrupt ses-*.json and matches ptu cleanly!
+    const directLookup = lookupAntigravityCaller({
+      stateDir: fixture.stateDir,
+      toolCallId: 'tc-r10-ptu-1',
+      toolName: 'send',
+      argsHash,
+      now,
+      allowSessionFallback: false,
+      consume: false,
+    });
+    assert.equal(directLookup?.conversationId, 'ag-r10-ptu-only');
+
+    // resolveAntigravityCaller with meta + toolCallId (verifyMetaExactToolCall) succeeds despite corrupt ses-*.json!
+    const metaResolved = await resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: { 'com.google.antigravity/conversationId': 'ag-r10-ptu-only', toolCallId: 'tc-r10-ptu-1' },
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      toolName: 'send',
+      args,
+      now,
+    });
+    assert.equal(metaResolved.conversationId, 'ag-r10-ptu-only');
+
+    // resolveAntigravityCaller with hook store (exact toolCallId + toolArgs + reconcileMetaHookEntry + consumeMatchingDeniedCall) ignores corrupt ses-*.json!
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'ag-r10-ptu-only',
+      event: 'PreToolUse',
+      toolName: 'send',
+      argsHash,
+      now,
+    });
+    const hookResolved = await resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: {},
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      toolName: 'send',
+      args,
+      now,
+    });
+    assert.equal(hookResolved.conversationId, 'ag-r10-ptu-only');
+
+    // Subagent denial collision check (consumeMatchingDeniedCall) also skips corrupt ses-*.json!
+    recordDeniedAntigravityCall({
+      stateDir: fixture.stateDir,
+      toolName: 'send',
+      argsHash,
+      now,
+    });
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: {},
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+        toolName: 'send',
+        args,
+        now,
+      }),
+      err => err?.reason === 'access_denied' && err?.subagent === true,
+    );
+
+    // Meanwhile allowSessionFallback: true STILL reads ses-*.json and fails closed on corrupt ses-*.json!
+    assert.throws(
+      () => lookupAntigravityCaller({ stateDir: fixture.stateDir, now, allowSessionFallback: true }),
+      err => err?.reason === 'state_unavailable',
+    );
+  }
+
+  // 5. C2 P2-2: writeEventFileAtomic min-2 sharing retry floor + no extra unlink after rename + never masks error on cleanup failure.
+  if (process.platform === 'win32') {
+    const fixture = await nativeFixture(t);
+    const origRename = fs.renameSync;
+    const origUnlink = fs.unlinkSync;
+    let renameBusy = 0;
+    let perfCalls = 0;
+    let tmpUnlinksOnSuccess = 0;
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (path.basename(String(from)).startsWith('.tmp-') && renameBusy < 2) {
+        renameBusy++;
+        throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+      }
+      return origRename(from, to);
+    });
+    t.mock.method(fs, 'unlinkSync', target => {
+      if (path.basename(String(target)).startsWith('.tmp-')) tmpUnlinksOnSuccess++;
+      return origUnlink(target);
+    });
+    t.mock.method(performance, 'now', () => {
+      perfCalls++;
+      return perfCalls === 1 ? 1000 : 1000 + 5000;
+    });
+    try {
+      recordAntigravityCaller({
+        stateDir: fixture.stateDir,
+        conversationId: 'ag-r10-atomic-retry',
+        event: 'SessionStart',
+      });
+      assert.equal(renameBusy, 2, 'writeEventFileAtomic must enforce min-2 sharing retry floor');
+      assert.equal(tmpUnlinksOnSuccess, 0, 'successful rename must not unlink tmpPath in finally');
+    } finally {
+      t.mock.restoreAll();
+    }
+
+    // Permanent rename error must NOT be masked even if tmp cleanup fails!
+    const origRename2 = fs.renameSync;
+    const origUnlink2 = fs.unlinkSync;
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (path.basename(String(from)).startsWith('.tmp-')) {
+        throw Object.assign(new Error('original-rename-fail'), { code: 'EIO' });
+      }
+      return origRename2(from, to);
+    });
+    t.mock.method(fs, 'unlinkSync', target => {
+      if (path.basename(String(target)).startsWith('.tmp-')) {
+        throw Object.assign(new Error('cleanup-unlink-fail'), { code: 'EPERM' });
+      }
+      return origUnlink2(target);
+    });
+    try {
+      assert.throws(
+        () => recordAntigravityCaller({
+          stateDir: fixture.stateDir,
+          conversationId: 'ag-r10-atomic-fail',
+          event: 'SessionStart',
+        }),
+        err => err?.code === 'EIO' && err?.message === 'original-rename-fail',
+        'failed tmpPath cleanup in finally must never mask the original write/rename error',
+      );
+    } finally {
+      t.mock.restoreAll();
+    }
+  }
+
+  // 6. C2 P2-3: removeExpiredAutoStartMarker writes unique guard token, verifies token before unlinking in finally,
+  //    and on stale takeover atomically renames guard -> reclaimed and verifies reclaimed mtimeMs is actually stale!
+  {
+    const fixture = await nativeFixture(t);
+    const lsAddress = '127.0.0.1:49994';
+    const csrfToken = 'csrf-r10-guard';
+    const lsKey = computeLsKey(lsAddress, csrfToken);
+    const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+    fs.mkdirSync(callersDir, { recursive: true, mode: 0o700 });
+    const markerPath = path.join(callersDir, `autostart-${lsKey}.lock`);
+    const guardPath = path.join(callersDir, `.tmp-autostart-${lsKey}.lock`);
+    const env = {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    };
+    const now = Date.now();
+
+    // 6a. Guard token verification in finally: if another process replaced guard with a new token while we ran,
+    //     our finally block must NOT unlink the other process's guard!
+    fs.writeFileSync(markerPath, `${now - 45_000}\n`);
+    const origUnlink = fs.unlinkSync;
+    let observedGuardToken = '';
+    let replacedGuard = false;
+    t.mock.method(fs, 'unlinkSync', target => {
+      if (path.resolve(String(target)) === path.resolve(markerPath) && !replacedGuard) {
+        replacedGuard = true;
+        observedGuardToken = fs.readFileSync(guardPath, 'utf8').trim();
+        fs.writeFileSync(guardPath, 'other-pid-deadbeef1234');
+      }
+      return origUnlink(target);
+    });
+    let spawned = 0;
+    try {
+      await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r10-guard-token' }, env, [], {
+        now,
+        spawnImpl: () => { spawned++; return { on() {}, unref() {} }; },
+      });
+    } finally {
+      t.mock.restoreAll();
+    }
+    assert.match(observedGuardToken, /^\d+-[0-9a-f]{12}$/, 'guard must contain unique pid-hex token');
+    assert.equal(fs.existsSync(guardPath), true, 'finally must NOT unlink guard when its token no longer matches ours');
+    assert.equal(fs.readFileSync(guardPath, 'utf8').trim(), 'other-pid-deadbeef1234');
+    fs.unlinkSync(guardPath);
+
+    // 6b. Stale takeover race: guard looked stale on initial lstat, but before renameSync a concurrent process replaced it
+    //     with a fresh guard -> post-rename lstatSync(reclaimed) detects it is NOT stale, restores/fails closed cleanly, 0 extra spawns!
+    fs.writeFileSync(markerPath, `${now - 45_000}\n`);
+    const staleSec = (now - 10_000) / 1000;
+    const freshSec = (now - 500) / 1000;
+
+    const origWriteRace = fs.writeFileSync;
+    const origRename = fs.renameSync;
+    let plantedStaleGuard = false;
+    let racedFresh = false;
+    t.mock.method(fs, 'writeFileSync', (target, data, opts, ...rest) => {
+      if (path.resolve(String(target)) === path.resolve(markerPath) && opts?.flag === 'wx' && !plantedStaleGuard) {
+        plantedStaleGuard = true;
+        origWriteRace(guardPath, 'old-stale-token');
+        fs.utimesSync(guardPath, staleSec, staleSec);
+      }
+      return origWriteRace(target, data, opts, ...rest);
+    });
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(guardPath) && !racedFresh) {
+        racedFresh = true;
+        origWriteRace(guardPath, 'concurrent-fresh-owner');
+        fs.utimesSync(guardPath, freshSec, freshSec);
+      }
+      return origRename(from, to);
+    });
+    const spawnsBeforeRace = spawned;
+    try {
+      await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r10-guard-race' }, env, [], {
+        now,
+        spawnImpl: () => { spawned++; return { on() {}, unref() {} }; },
+      });
+    } finally {
+      t.mock.restoreAll();
+    }
+    assert.equal(plantedStaleGuard, true);
+    assert.equal(racedFresh, true);
+    assert.equal(spawned, spawnsBeforeRace, 'stale takeover that raced with a fresh guard must fail closed with 0 duplicate spawns');
+    assert.equal(fs.existsSync(guardPath), true, 'fresh guard moved during race must be safely restored');
+    assert.equal(fs.readFileSync(guardPath, 'utf8').trim(), 'concurrent-fresh-owner');
+    const strayReclaimed = fs.readdirSync(callersDir).filter(n => n.startsWith('.tmp-reclaimed-'));
+    assert.deepEqual(strayReclaimed, [], 'reclaimed temp path must be cleaned up');
+    fs.unlinkSync(guardPath);
+
+    // 6c. Min-2 sharing retry floor on hooks/antigravity-caller.mjs unlinkWithSharingRetry & writeExclusiveWithSharingRetry
+    //     even when an AV/GC stall advances performance.now() past the 250ms budget!
+    if (process.platform === 'win32') {
+      fs.writeFileSync(markerPath, `${now - 45_000}\n`);
+      const origUnlinkFloor = fs.unlinkSync;
+      const origWriteFloor = fs.writeFileSync;
+      let unlinkBusyFloor = 0;
+      let wxBusyFloor = 0;
+      let fakeClock = 1_000;
+      t.mock.method(performance, 'now', () => fakeClock);
+      t.mock.method(fs, 'unlinkSync', (target, ...rest) => {
+        if (path.resolve(String(target)) === path.resolve(markerPath) && unlinkBusyFloor < 2) {
+          unlinkBusyFloor++;
+          fakeClock += 5_000;
+          throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+        }
+        return origUnlinkFloor(target, ...rest);
+      });
+      t.mock.method(fs, 'writeFileSync', (target, data, opts, ...rest) => {
+        if (path.resolve(String(target)) === path.resolve(markerPath) && opts?.flag === 'wx' && unlinkBusyFloor >= 2 && wxBusyFloor < 2) {
+          wxBusyFloor++;
+          fakeClock += 5_000;
+          throw Object.assign(new Error('locked'), { code: 'EPERM' });
+        }
+        return origWriteFloor(target, data, opts, ...rest);
+      });
+      const spawnsBeforeFloor = spawned;
+      try {
+        await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r10-hook-floor' }, env, [], {
+          now,
+          spawnImpl: () => { spawned++; return { on() {}, unref() {} }; },
+        });
+        assert.equal(unlinkBusyFloor, 2, 'hook unlinkWithSharingRetry must enforce min-2 retry floor');
+        assert.equal(wxBusyFloor, 2, 'hook writeExclusiveWithSharingRetry must enforce min-2 retry floor');
+        assert.equal(spawned, spawnsBeforeFloor + 1);
+      } finally {
+        t.mock.restoreAll();
+      }
+    }
+  }
+});

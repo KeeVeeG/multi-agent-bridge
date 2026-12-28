@@ -1726,3 +1726,257 @@ test('R9 C10 P1-2, P2-1, P2-2: privateBackupFolder marker failure cleanup, write
     assert.equal(rmBlocked, true, 'finally must attempt removeTemporaryStage without masking staging failure');
   }
 });
+
+test('R10 C10 P1-2: privateBackupFolder unlinks partial 0-byte marker before rmdirSync on ENOSPC/EIO and preserves competing marker on EEXIST', t => {
+  // 1. Partial 0-byte marker created before ENOSPC is unlinked so rmdirSync removes the backup dir and retries succeed.
+  {
+    const { homeDir } = fixture(t);
+    const target = path.join(homeDir, 'partial-marker-enospc', 'settings.json');
+    const backupDir = path.join(path.dirname(target), '.multi-agent-bridge-backups');
+    const markerPath = path.join(backupDir, '.bridge-installed');
+    const origWrite = fs.writeFileSync;
+    let failedOnce = false;
+
+    fs.writeFileSync = (file, ...args) => {
+      if (!failedOnce && path.resolve(String(file)) === path.resolve(markerPath)) {
+        failedOnce = true;
+        origWrite(file, '', { flag: 'wx', mode: 0o600 });
+        throw Object.assign(new Error('simulated marker write ENOSPC'), { code: 'ENOSPC' });
+      }
+      return origWrite(file, ...args);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { ok: true }, { expectedPrevious: null }),
+        err => err?.code === 'ENOSPC',
+      );
+    } finally {
+      fs.writeFileSync = origWrite;
+    }
+    assert.equal(failedOnce, true);
+    assert.equal(fs.existsSync(markerPath), false, 'partial 0-byte marker must be unlinked before rmdirSync');
+    assert.equal(fs.existsSync(backupDir), false, 'newly created backup dir must be removed after unlinking partial marker');
+    writeJsonAtomic(target, { ok: true }, { expectedPrevious: null });
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { ok: true });
+  }
+
+  // 2. EEXIST from a competing writer creating the marker right after mkdirSync preserves the competing marker untouched.
+  {
+    const { homeDir } = fixture(t);
+    const target = path.join(homeDir, 'competing-marker-eexist', 'settings.json');
+    const backupDir = path.join(path.dirname(target), '.multi-agent-bridge-backups');
+    const markerPath = path.join(backupDir, '.bridge-installed');
+    const origWrite = fs.writeFileSync;
+    let raced = false;
+
+    fs.writeFileSync = (file, ...args) => {
+      if (!raced && path.resolve(String(file)) === path.resolve(markerPath)) {
+        raced = true;
+        origWrite(file, 'competing-marker\n', { flag: 'wx', mode: 0o600 });
+        throw Object.assign(new Error('simulated competing EEXIST'), { code: 'EEXIST' });
+      }
+      return origWrite(file, ...args);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { ok: true }, { expectedPrevious: null }),
+        err => err?.code === 'EEXIST',
+      );
+    } finally {
+      fs.writeFileSync = origWrite;
+    }
+    assert.equal(raced, true);
+    assert.equal(fs.readFileSync(markerPath, 'utf8'), 'competing-marker\n', 'EEXIST must not unlink a competing writer marker');
+  }
+});
+
+test('R10 C10 P2-2: prepareInstallation and installApplications propagate liveUpgrade to primary renameDirectoryWithRetry and grantPermission', async t => {
+  // 1. installApplications forwards liveUpgrade to grantPermission.
+  {
+    const { homeDir } = fixture(t);
+    const prepared = prepareInstallation({ sourceRoot: root, homeDir, env: {}, codex: false, claude: true, log() {} });
+    const received = [];
+    const customLiveUpgrade = { enabled: false, dirTimeoutMs: 12, fileTimeoutMs: 34 };
+    installApplications(prepared, {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { return '[]'; },
+      liveUpgrade: customLiveUpgrade,
+      grantPermission(opts) {
+        received.push(opts);
+        return { added: false, rule: CLAUDE_SEND_PERMISSION, backup: null };
+      },
+    });
+    assert.equal(received.length, 1);
+    assert.deepEqual(received[0].liveUpgrade, customLiveUpgrade);
+  }
+
+  // 2. prepareInstallation honors liveUpgrade: { enabled: false } on primary stage renames (fails on attempt 1 without spinning).
+  {
+    const { homeDir } = fixture(t);
+    const first = prepareInstallation({ sourceRoot: root, homeDir, env: {}, codex: false, claude: true, log() {} });
+    const origRename = fs.renameSync;
+    let backupAttempts = 0;
+    fs.renameSync = (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(first.destination)) {
+        backupAttempts++;
+        throw Object.assign(new Error('primary rename EBUSY'), { code: 'EBUSY' });
+      }
+      return origRename(from, to);
+    };
+    try {
+      assert.throws(
+        () => prepareInstallation({
+          sourceRoot: root,
+          homeDir,
+          env: {},
+          codex: false,
+          claude: true,
+          log() {},
+          liveUpgrade: { enabled: false },
+        }),
+        err => err?.code === 'EBUSY',
+      );
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(backupAttempts, 1, 'liveUpgrade.enabled=false must not retry primary destination->backup rename');
+  }
+
+  // 3. prepareInstallation retries primary temporary->destination and undoStage backup->destination when liveUpgrade: { enabled: true }.
+  {
+    const { homeDir } = fixture(t);
+    const first = prepareInstallation({ sourceRoot: root, homeDir, env: {}, codex: false, claude: true, log() {} });
+    const origRename = fs.renameSync;
+    let publishAttempts = 0;
+    let restoreAttempts = 0;
+    fs.renameSync = (from, to) => {
+      const fromBase = path.basename(String(from));
+      if (fromBase.startsWith(`.${PLUGIN_NAME}.stage-`) && path.resolve(String(to)) === path.resolve(first.destination)) {
+        publishAttempts++;
+        if (publishAttempts === 1) throw Object.assign(new Error('transient publish EBUSY'), { code: 'EBUSY' });
+      } else if (fromBase.startsWith(`.${PLUGIN_NAME}.backup-`) && path.resolve(String(to)) === path.resolve(first.destination)) {
+        restoreAttempts++;
+        if (restoreAttempts === 1) throw Object.assign(new Error('transient restore EBUSY'), { code: 'EBUSY' });
+      }
+      return origRename(from, to);
+    };
+    try {
+      const second = prepareInstallation({
+        sourceRoot: root,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: true,
+        log() {},
+        liveUpgrade: { enabled: true },
+      });
+      second.undo();
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(publishAttempts, 2, 'liveUpgrade.enabled=true must retry primary temporary->destination rename');
+    assert.equal(restoreAttempts, 2, 'liveUpgrade.enabled=true must retry primary undo backup->destination rename');
+  }
+});
+
+test('R10 C10 P2-3: primary staging checks use realpathCanonical (normalizing Windows device prefixes and 8.3 short paths)', t => {
+  const { homeDir } = fixture(t);
+  const pluginsDir = path.join(homeDir, 'plugins');
+  const destination = path.join(pluginsDir, PLUGIN_NAME);
+  fs.mkdirSync(destination, { recursive: true });
+  const origNative = fs.realpathSync.native;
+  const origRealpath = fs.realpathSync;
+  const destResolved = path.resolve(destination);
+  const canonicalRepo = origNative(root);
+  fs.realpathSync.native = target => {
+    if (path.resolve(String(target)) === destResolved) return `\\\\?\\${path.dirname(canonicalRepo)}`;
+    return origNative(target);
+  };
+  fs.realpathSync = Object.assign(target => {
+    // Simulate JS realpathSync failing to expand an 8.3 alias like 7496~1 while realpathSync.native expands it.
+    if (path.resolve(String(target)) === destResolved) {
+      return path.join(path.dirname(destResolved), '7496~1', PLUGIN_NAME);
+    }
+    return origRealpath(target);
+  }, { native: fs.realpathSync.native });
+  try {
+    assert.throws(
+      () => prepareInstallation({ sourceRoot: root, homeDir, env: {}, codex: false, claude: true, log() {} }),
+      /The staging destination must be separate from the source repository\./,
+    );
+  } finally {
+    fs.realpathSync = origRealpath;
+    fs.realpathSync.native = origNative;
+  }
+});
+
+test('R10 C10 P2-4: undoCatalog and marketplacePath write guard non-object/missing-plugins edits and check .agents/.agents/plugins parent links', t => {
+  // 1. External edit replacing marketplace.json with valid JSON lacking a plugins array throws InstallerError (not TypeError) and preserves the file.
+  for (const foreign of ['[]\n', 'null\n', '{"plugins":"not-an-array"}\n']) {
+    const { homeDir, marketplacePath } = fixture(t);
+    const prepared = prepareInstallation({ sourceRoot: root, homeDir, env: {}, codex: true, claude: false, log() {} });
+    fs.writeFileSync(marketplacePath, foreign);
+    assert.throws(
+      () => prepared.undo(),
+      /The bridge marketplace entry changed externally and was preserved\./,
+      `undoCatalog must preserve external JSON ${foreign.trim()}`,
+    );
+    assert.equal(fs.readFileSync(marketplacePath, 'utf8'), foreign);
+  }
+
+  // 2. Swapping .agents/plugins to a symlink before undoCatalog refuses via checkAgentsParent without unlinking through the link.
+  {
+    const { homeDir, marketplacePath } = fixture(t);
+    const prepared = prepareInstallation({ sourceRoot: root, homeDir, env: {}, codex: true, claude: false, log() {} });
+    const agentsPluginsDir = path.dirname(marketplacePath);
+    const outsideDir = path.join(homeDir, 'outside-agents-plugins');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const outsideCatalog = path.join(outsideDir, 'marketplace.json');
+    fs.writeFileSync(outsideCatalog, fs.readFileSync(marketplacePath, 'utf8'));
+    fs.rmSync(agentsPluginsDir, { recursive: true, force: true });
+    fs.symlinkSync(outsideDir, agentsPluginsDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+    assert.throws(() => prepared.undo(), /Refusing to replace a symbolic link\./);
+    assert.equal(fs.existsSync(outsideCatalog), true, 'must not unlink marketplace.json through a symlinked .agents/plugins parent');
+  }
+
+  // 3. Swapping .agents/plugins to a symlink during an undoCatalog unlink retry is caught by checkAgentsParent on retry.
+  {
+    const { homeDir, marketplacePath } = fixture(t);
+    const prepared = prepareInstallation({
+      sourceRoot: root,
+      homeDir,
+      env: {},
+      codex: true,
+      claude: false,
+      log() {},
+      liveUpgrade: { enabled: true, fileTimeoutMs: 500 },
+    });
+    const agentsPluginsDir = path.dirname(marketplacePath);
+    const outsideDir = path.join(homeDir, 'outside-retry-plugins');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const outsideCatalog = path.join(outsideDir, 'marketplace.json');
+    fs.writeFileSync(outsideCatalog, 'keep-me');
+    const origUnlink = fs.unlinkSync;
+    let swapped = false;
+    fs.unlinkSync = target => {
+      if (!swapped && path.resolve(String(target)) === path.resolve(marketplacePath)) {
+        swapped = true;
+        const relocated = path.join(homeDir, 'relocated-agents-plugins');
+        fs.renameSync(agentsPluginsDir, relocated);
+        fs.symlinkSync(outsideDir, agentsPluginsDir, process.platform === 'win32' ? 'junction' : 'dir');
+        throw Object.assign(new Error('transient unlink EBUSY'), { code: 'EBUSY' });
+      }
+      return origUnlink(target);
+    };
+    try {
+      assert.throws(() => prepared.undo(), /Refusing to replace a symbolic link\./);
+    } finally {
+      fs.unlinkSync = origUnlink;
+    }
+    assert.equal(swapped, true);
+    assert.equal(fs.readFileSync(outsideCatalog, 'utf8'), 'keep-me');
+  }
+});

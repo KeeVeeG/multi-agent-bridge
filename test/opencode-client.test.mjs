@@ -13,6 +13,7 @@ import {
   deterministicPromptId,
   getOpenCodeSession,
   listOpenCodeSessions,
+  OPENCODE_REGISTRATION_ISSUES_WARNING,
   sendOpenCodePrompt,
 } from '../lib/providers/opencode/client.mjs';
 import { basicAuthHeader } from '../lib/providers/opencode/service.mjs';
@@ -1610,4 +1611,179 @@ test('R9 [C7 P1-2]: Transfer-Encoding: identity (and non-final chunked) 409 + TC
       mock.mock.restore();
     }
   }
+});
+
+test('R10 [C6 P1-1]: vanished channel pagination uses service-${channel}.json sort keys so prefix-sharing and mixed-case channels never drop or duplicate', async t => {
+  // 1. Hyphenated & dotted prefix-sharing channels: service-dev-1.json < service-dev.json and service-v2.1.json < service-v2.json
+  {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r10-prefix-'));
+    t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+    const writeCh = (name, port) => fs.writeFileSync(
+      path.join(stateDir, name),
+      JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid, version: '2.6.0' }),
+    );
+    writeCh('service-dev-1.json', 4401);
+    writeCh('service-dev.json', 4402);
+    writeCh('service-v2.1.json', 4403);
+    writeCh('service-v2.json', 4404);
+
+    const visited = [];
+    const opencode = {
+      stateDir,
+      fetch: async url => {
+        const { port, pathname } = new URL(url);
+        if (pathname === '/api/info') return Response.json({ pid: process.pid, version: '2.6.0' });
+        if (pathname === '/api/session/active') return Response.json({});
+        visited.push(port);
+        return Response.json({ data: [{ id: `ses_${port}` }], cursor: { next: null } });
+      },
+    };
+
+    // Page 1 visits dev-1 (first on disk: '-' < '.')
+    const p1 = await listOpenCodeSessions({ env: {}, opencode });
+    assert.deepEqual(p1.conversations.map(c => c.id), ['ses_4401']);
+    assert.ok(p1.nextCursor);
+
+    // Delete dev-1 before page 2 -> must advance to dev (NOT drop dev!)
+    fs.unlinkSync(path.join(stateDir, 'service-dev-1.json'));
+    const p2 = await listOpenCodeSessions({ env: {}, opencode, cursor: p1.nextCursor });
+    assert.deepEqual(p2.conversations.map(c => c.id), ['ses_4402']);
+    assert.ok(p2.nextCursor);
+
+    // Delete dev AND re-add dev-1 before page 3 -> must skip dev-1 (NO duplicate!) and advance to v2.1
+    fs.unlinkSync(path.join(stateDir, 'service-dev.json'));
+    writeCh('service-dev-1.json', 4401);
+    const p3 = await listOpenCodeSessions({ env: {}, opencode, cursor: p2.nextCursor });
+    assert.deepEqual(p3.conversations.map(c => c.id), ['ses_4403']);
+    assert.ok(p3.nextCursor);
+
+    // Delete v2.1 before page 4 -> must advance to v2 (NOT drop v2!)
+    fs.unlinkSync(path.join(stateDir, 'service-v2.1.json'));
+    const p4 = await listOpenCodeSessions({ env: {}, opencode, cursor: p3.nextCursor });
+    assert.deepEqual(p4.conversations.map(c => c.id), ['ses_4404']);
+    assert.equal(p4.nextCursor, null);
+    assert.deepEqual(visited, ['4401', '4402', '4403', '4404']);
+
+    // Delete v2 AND re-add v2.1 -> re-using p3.nextCursor from vanished v2.1 should fail stale if v2 is gone,
+    // and transition cursor from v2 (if another existed) would never revisit v2.1.
+    fs.unlinkSync(path.join(stateDir, 'service-v2.json'));
+    writeCh('service-v2.1.json', 4403);
+    await assert.rejects(
+      listOpenCodeSessions({ env: {}, opencode, cursor: p3.nextCursor }),
+      err => err.reason === 'invalid_argument',
+    );
+  }
+
+  // 2. Mixed-case Windows SERVICE-*.json filenames align between disk ordering and vanished-channel pagination
+  {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r10-case-'));
+    t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+    const files = new Map([
+      ['SERVICE-alpha.JSON', JSON.stringify({ url: 'http://127.0.0.1:4411', pid: process.pid, version: '2.6.0' })],
+      ['service-Beta.json', JSON.stringify({ url: 'http://127.0.0.1:4412', pid: process.pid, version: '2.6.0' })],
+      ['SERVICE-gamma.json', JSON.stringify({ url: 'http://127.0.0.1:4413', pid: process.pid, version: '2.6.0' })],
+    ]);
+    for (const [name, content] of files) {
+      fs.writeFileSync(path.join(stateDir, name), content);
+    }
+
+    const visited = [];
+    const opencode = {
+      stateDir,
+      fetch: async url => {
+        const { port, pathname } = new URL(url);
+        if (pathname === '/api/info') return Response.json({ pid: process.pid, version: '2.6.0' });
+        if (pathname === '/api/session/active') return Response.json({});
+        visited.push(port);
+        return Response.json({ data: [{ id: `ses_${port}` }], cursor: { next: null } });
+      },
+    };
+
+    const p1 = await listOpenCodeSessions({ env: {}, opencode, platform: 'win32' });
+    assert.deepEqual(p1.conversations.map(c => c.id), ['ses_4411']);
+    assert.ok(p1.nextCursor);
+
+    // Remove SERVICE-alpha.JSON -> must advance to service-Beta.json (NOT drop mixed-case Beta!)
+    fs.unlinkSync(path.join(stateDir, 'SERVICE-alpha.JSON'));
+    const p2 = await listOpenCodeSessions({ env: {}, opencode, platform: 'win32', cursor: p1.nextCursor });
+    assert.deepEqual(p2.conversations.map(c => c.id), ['ses_4412']);
+    assert.ok(p2.nextCursor);
+
+    // Remove service-Beta.json and restore SERVICE-alpha.JSON -> must skip alpha and advance to SERVICE-gamma.json
+    fs.unlinkSync(path.join(stateDir, 'service-Beta.json'));
+    fs.writeFileSync(path.join(stateDir, 'SERVICE-alpha.JSON'), files.get('SERVICE-alpha.JSON'));
+    const p3 = await listOpenCodeSessions({ env: {}, opencode, platform: 'win32', cursor: p2.nextCursor });
+    assert.deepEqual(p3.conversations.map(c => c.id), ['ses_4413']);
+    assert.equal(p3.nextCursor, null);
+    assert.deepEqual(visited, ['4411', '4412', '4413']);
+  }
+});
+
+test('R10 [C6 P2-1]: initial paginated listing warns when sibling registrations are damaged and listPanelCatalog forwards only allowlisted warnings', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r10-issues-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ocDir = path.join(root, 'opencode');
+  fs.mkdirSync(ocDir, { recursive: true });
+  fs.writeFileSync(path.join(ocDir, 'service.json'), JSON.stringify({
+    url: 'http://127.0.0.1:4421', pid: process.pid, version: '2.6.0',
+  }));
+  fs.writeFileSync(path.join(ocDir, 'service-beta.json'), JSON.stringify({
+    url: 'http://127.0.0.1:4422', pid: process.pid, version: '2.6.0',
+  }));
+  fs.writeFileSync(path.join(ocDir, 'service-corrupt.json'), '{not-valid-json');
+
+  const fetch = async url => {
+    const { port, pathname } = new URL(url);
+    if (pathname === '/api/info') return Response.json({ pid: process.pid, version: '2.6.0' });
+    if (pathname === '/api/session/active') return Response.json({});
+    return Response.json({ data: [{ id: `ses_${port}` }], cursor: { next: null } });
+  };
+
+  // 1. listOpenCodeSessions warns on initial page (!page && discovered.issues.length > 0), not on page 2.
+  const page1 = await listOpenCodeSessions({ env: {}, opencode: { stateDir: ocDir, fetch } });
+  assert.deepEqual(page1.conversations.map(c => c.id), ['ses_4421']);
+  assert.ok(page1.nextCursor);
+  assert.deepEqual(page1.warnings, [OPENCODE_REGISTRATION_ISSUES_WARNING]);
+
+  const page2 = await listOpenCodeSessions({ env: {}, opencode: { stateDir: ocDir, fetch }, cursor: page1.nextCursor });
+  assert.deepEqual(page2.conversations.map(c => c.id), ['ses_4422']);
+  assert.equal(page2.nextCursor, null);
+  assert.deepEqual(page2.warnings, []);
+
+  // 2. listPanelCatalog forwards the allowlisted registration warning into warnings & publicWarnings on page 1,
+  //    and strips non-allowlisted raw warnings from custom seams.
+  const panelPage1 = await listPanelCatalog({
+    config: { env: {}, opencode: { stateDir: ocDir, fetch } },
+    exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+  });
+  assert.deepEqual(panelPage1.sessions.map(s => s.session_id), ['ses_4421']);
+  assert.ok(panelPage1.next_cursor);
+  assert.deepEqual(panelPage1.warnings, [OPENCODE_REGISTRATION_ISSUES_WARNING]);
+  assert.deepEqual(panelPage1.publicWarnings, [OPENCODE_REGISTRATION_ISSUES_WARNING]);
+
+  const panelPage2 = await listPanelCatalog({
+    config: { env: {}, opencode: { stateDir: ocDir, fetch } },
+    exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+    cursor: panelPage1.next_cursor,
+  });
+  assert.deepEqual(panelPage2.sessions.map(s => s.session_id), ['ses_4422']);
+  assert.deepEqual(panelPage2.warnings, []);
+  assert.deepEqual(panelPage2.publicWarnings, []);
+
+  const seamPanel = await listPanelCatalog({
+    config: {
+      env: {},
+      opencode: {
+        async list() {
+          return {
+            conversations: [{ id: 'ses_seam_1', title: 'Seam' }],
+            warnings: [OPENCODE_REGISTRATION_ISSUES_WARNING, 'UNSAFE RAW /secret/path warning'],
+          };
+        },
+      },
+    },
+    exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+  });
+  assert.deepEqual(seamPanel.warnings, [OPENCODE_REGISTRATION_ISSUES_WARNING]);
+  assert.deepEqual(seamPanel.publicWarnings, [OPENCODE_REGISTRATION_ISSUES_WARNING]);
 });

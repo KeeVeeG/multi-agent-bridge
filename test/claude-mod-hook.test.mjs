@@ -482,12 +482,12 @@ test('R9 [C9 P1-1]: definitive claim refusal during disposition closes inbox and
       await timer.callback();
     };
 
-    await tick(); // take -> submit -> settle throws refusalReason -> closeInbox(discard) -> rotates instance!
+    await tick(); // take -> submit -> settle throws refusalReason -> closeInbox(hand_off) -> rotates instance!
     await tick(); // takes 'recovered' on new instance and settles cleanly!
     assert.deepEqual(
       calls.map(c => [c.action, c.id]),
-      [['take', undefined], ['settle', 'stuck'], ['discard', undefined], ['take', undefined], ['settle', 'recovered']],
-      `reason=${refusalReason} must close inbox and recover instead of retrying rejected settle forever`,
+      [['take', undefined], ['settle', 'stuck'], ['hand_off', undefined], ['take', undefined], ['settle', 'recovered']],
+      `reason=${refusalReason} must hand off inbox and recover instead of retrying rejected settle forever`,
     );
     assert.notEqual(calls[3].instance, calls[0].instance, 'instance must rotate after closeInbox');
     assert.deepEqual(prompts.map(p => p.text), ['first prompt', 'second prompt']);
@@ -584,4 +584,159 @@ test('R9 [C9 P2-2]: renewWhileSubmitting never re-arms 8s renewal timers after s
   releaseSubmit();
   await submitting;
   assert.ok(h.timers.every(t => t.cancelled), 'no active timers may remain after stopped submission unwinds');
+});
+
+test('R10 [C5 P1-1]: definitive claim refusal hands off untaken 202-accepted followers in FIFO order without replaying the submitted claim', async () => {
+  const hooks = new Map(), timers = [], calls = [], prompts = [], forwarded = [];
+  const queue = [
+    { id: 'first', text: 'submitted once', queued: true, taken: false },
+    { id: 'second', text: 'follower one', queued: true, taken: false },
+    { id: 'third', text: 'follower two', queued: true, taken: false },
+  ];
+  let openCount = 0;
+  const receiver = claudeModReceiver({
+    resolve: async () => ({ sessionId: 'sess-r10-p1', entrypoint: 'cli' }),
+    open: () => {
+      const generation = ++openCount;
+      return {
+        take() {
+          if (generation > 1) return null;
+          const head = queue.find(item => !item.taken);
+          if (!head) return null;
+          head.taken = true;
+          return { id: head.id, text: head.text, queued: head.queued };
+        },
+        renew() {},
+        settle() { return false; }, // Triggers delivery_unconfirmed on receiver.
+        async close(pass) {
+          if (!pass?.forward) return;
+          for (const item of queue.splice(0)) {
+            if (item.taken && (pass.exposedId === undefined || pass.exposedId === item.id)) continue;
+            await pass.forward({ text: item.text });
+          }
+        },
+      };
+    },
+    forward: async (_target, item) => { forwarded.push(item.text); },
+  });
+  const $ = {
+    plugin: { name: 'multi-agent-bridge' },
+    session: { id: async () => 'sess-r10-p1' },
+    env: { get: async () => 'cli' },
+    settings: { read: async () => undefined },
+    clock: {
+      after(ms, callback) {
+        const timer = { ms, callback, cancelled: false, cancel() { this.cancelled = true; } };
+        timers.push(timer);
+        return timer;
+      },
+    },
+    mcp: {
+      connect: async () => ({ isConnected: true, server: 'own-bridge' }),
+      call: async (_server, _tool, args) => {
+        calls.push(args);
+        try {
+          const result = await receiver.call(args, {
+            callerSessionId: 'sess-r10-p1',
+            metadata: { 'claudecode/toolUseId': 'toolu_plugin_test' },
+          });
+          return { structuredContent: result };
+        } catch (error) {
+          return {
+            isError: true,
+            _meta: { 'multi-agent-bridge/outcome': { outcome: { reason: error.reason } } },
+            content: [{ type: 'text', text: error.message }],
+          };
+        }
+      },
+    },
+    prompt: {
+      submit: async args => {
+        prompts.push(args.text);
+        return { text: args.text };
+      },
+    },
+  };
+  try {
+    register((name, fn) => hooks.set(name, fn));
+    await hooks.get('session.start')($, { isInteractive: true, surface: null }, async () => ({}));
+    const tick = async () => {
+      const timer = timers.find(t => !t.cancelled);
+      assert.ok(timer);
+      timer.cancel();
+      await timer.callback();
+    };
+    await tick(); // take('first') -> submit -> settle fails delivery_unconfirmed -> hand_off -> forwards followers!
+    await new Promise(setImmediate);
+    await tick(); // Fresh instance polls cleanly.
+    assert.deepEqual(prompts, ['submitted once']);
+    assert.deepEqual(forwarded, ['follower one', 'follower two'], 'untaken followers must be handed off in FIFO order without replaying submitted head');
+    assert.deepEqual(calls.map(c => [c.action, c.id]), [
+      ['take', undefined],
+      ['settle', 'first'],
+      ['hand_off', undefined],
+      ['take', undefined],
+    ]);
+    assert.notEqual(calls[3].instance, calls[0].instance);
+  } finally {
+    await receiver.close();
+  }
+});
+
+test('R10 [C5 P1-2]: clearing stale unsubmittedId before awaitingTake lets policy hand_off forward a newly claimed item whose take reply was lost', async () => {
+  const h = runtime();
+  const queue = [
+    { id: 'fresh', text: 'newly claimed message', queued: true },
+    { id: 'follower', text: 'queued behind fresh', queued: true },
+  ];
+  const forwarded = [];
+  let taken = false;
+  const receiver = claudeModReceiver({
+    resolve: async () => ({ sessionId: h.id, entrypoint: 'cli' }),
+    open: () => ({
+      take() { taken = true; return queue[0]; },
+      release(id) { assert.equal(id, 'fresh'); taken = false; return true; },
+      async close(pass) { for (const item of queue.slice(taken ? 1 : 0)) await pass.forward(item); },
+    }),
+    forward: async (_target, item) => { forwarded.push(item.text); },
+  });
+
+  let takeCount = 0;
+  let failPostTakeSettings = true;
+  h.readSetting = source => {
+    // On cycle 1 after take returned 'stale', simulate a transient settings read failure while settings still accept.
+    if (takeCount === 1 && failPostTakeSettings && source === 'local') {
+      failPostTakeSettings = false;
+      throw new Error('transient settings failure');
+    }
+    return h.settings[source ?? 'merged'];
+  };
+  h.dispatch = async args => {
+    if (args.action === 'take') {
+      takeCount++;
+      if (takeCount === 1) {
+        return { id: 'stale', text: 'prior cycle item', recoverable: true, nativeHandoff: true };
+      }
+      // Cycle 2: server claims 'fresh' and exposes it, but the reply is lost and policy tightens to hold.
+      await receiver.call(args, { callerSessionId: h.id, metadata: { 'claudecode/toolUseId': 'toolu_plugin_test' } });
+      h.settings.local = 'hold';
+      throw new Error('lost second take reply');
+    }
+    return receiver.call(args, { callerSessionId: h.id, metadata: { 'claudecode/toolUseId': 'toolu_plugin_test' } });
+  };
+  try {
+    await h.start();
+    await h.tick(); // Cycle 1: takes 'stale' (sets run.unsubmittedId = 'stale'), then post-take permitsInbox throws.
+    await h.tick(); // Cycle 2: permitsInbox passes -> clears stale unsubmittedId before awaitingTake -> take claims 'fresh', loses reply.
+    await h.tick(); // Cycle 3: policy is 'hold' -> must send { action: 'hand_off', unsubmitted: true }, NOT { action: 'hand_off', id: 'stale' }!
+    await receiver.close();
+    assert.deepEqual(h.prompts, []);
+    const handOffCall = h.calls.find(c => c.action === 'hand_off');
+    assert.ok(handOffCall, 'expected a hand_off call');
+    assert.equal(handOffCall.id, undefined, 'stale unsubmittedId must not mask awaitingTake');
+    assert.equal(handOffCall.unsubmitted, true, 'policyHandOff must send unsubmitted: true for lost take reply');
+    assert.deepEqual(forwarded, ['newly claimed message', 'queued behind fresh']);
+  } finally {
+    await receiver.close();
+  }
 });

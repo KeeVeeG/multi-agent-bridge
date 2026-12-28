@@ -2623,10 +2623,11 @@ test('R7-6: Windows .bat/.cmd shims allow metachar parent dirs, unquoted %~dp0, 
     assert.deepEqual(resolved, expected, `expected shim to resolve cleanly: ${JSON.stringify(content)}`);
   }
 
-  // Metacharacters or % authored inside %~dp0 relative rest, unquoted targets, or forbidden chars in quoted targets remain rejected!
+  // Metacharacters or % authored inside unquoted %~dp0 relative rest, unquoted targets, or forbidden chars in quoted targets remain rejected!
   for (const badContent of [
     '@echo off\r\n"%~dp0\\%EVIL%\\agy.exe" agentapi %*\r\n',
-    '@echo off\r\n"%~dp0\\sub&evil\\agy.exe" agentapi %*\r\n',
+    '@echo off\r\n%~dp0\\sub&evil\\agy.exe agentapi %*\r\n',
+    '@echo off\r\n"%~dp0\\sub|evil\\agy.exe" agentapi %*\r\n',
     '@echo off\r\nC:\\Users\\R&D\\agy.exe agentapi %*\r\n',
     '@echo off\r\n"C:\\%LOCALAPPDATA%\\agy.exe" agentapi %*\r\n',
   ]) {
@@ -3152,11 +3153,23 @@ test('R9 C2 P1-1 & P1-2: executeCli treats MAXBUFFER as delivery_unconfirmed, cl
     assert.ok(stdinErrorListenerCount >= 1, 'executeCli must attach error listener on child.stdin before end()');
   }
 
-  // 3. C2 P1-2b: Wall-clock timer fires even WITHOUT a caller signal, terminates child + invokes Windows taskkill.exe /T /F /PID,
-  //    and rejects with delivery_unconfirmed (deliveryUnknown: true).
+  // 3. C2 P1-2b & R10 C2 P1-1: Wall-clock timer fires even WITHOUT a caller signal, spawns Windows
+  //    taskkill.exe /T /F /PID FIRST (without calling child.kill() upfront!), omits signal from execFileImpl,
+  //    terminates on MAXBUFFER, skips already-exited children, and triggers child.kill() fallback ONLY on
+  //    taskkill nonzero exit / error / throw / falsy / 1.5s fallback timer!
   {
+    // 3a. Happy win32 taskkill exit 0: taskkill /T /F runs BEFORE any child.kill(); child exits -> child.kill() never called!
     let killed = 0;
+    let capturedOpts = null;
     const taskkillCalls = [];
+    const childWinOk = Object.assign(new EventEmitter(), {
+      pid: 42424,
+      exitCode: null,
+      signalCode: null,
+      kill() { killed++; },
+      stdin: Object.assign(new EventEmitter(), { end() {} }),
+    });
+    let killerWinOk = null;
     await assert.rejects(
       sendAntigravityMessageDirect({
         lsAddress: server.lsAddress,
@@ -3166,23 +3179,23 @@ test('R9 C2 P1-1 & P1-2: executeCli treats MAXBUFFER as delivery_unconfirmed, cl
         binary: fakeBinary,
         cliTimeoutMs: 80,
         platform: 'win32',
-        execFileImpl: () => ({
-          pid: 42424,
-          exitCode: null,
-          signalCode: null,
-          kill() { killed++; },
-          stdin: Object.assign(new EventEmitter(), { end() {} }),
-        }),
+        execFileImpl: (_cmd, _args, opts) => {
+          capturedOpts = opts;
+          return childWinOk;
+        },
         spawnImpl: (cmd, args, opts) => {
           let unrefd = false;
-          taskkillCalls.push({ cmd, args, opts, markUnref: () => { unrefd = true; }, wasUnrefd: () => unrefd });
-          return Object.assign(new EventEmitter(), { unref() { unrefd = true; } });
+          assert.equal(killed, 0, 'win32 taskkill must run BEFORE any child.kill() call');
+          taskkillCalls.push({ cmd, args, opts, wasUnrefd: () => unrefd });
+          killerWinOk = Object.assign(new EventEmitter(), { unref() { unrefd = true; } });
+          return killerWinOk;
         },
       }),
       err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true,
       'hung CLI without caller signal must time out via executeCli timer as delivery_unconfirmed',
     );
-    assert.equal(killed, 1, 'timeout must call child.kill()');
+    assert.equal('signal' in (capturedOpts ?? {}), false, 'executeCli must omit signal from execFileImpl options');
+    assert.equal(killed, 0, 'win32 terminateChild must NOT call child.kill() upfront before taskkill completes');
     assert.equal(taskkillCalls.length, 1, 'win32 terminateChild must spawn taskkill.exe for positive integer pid');
     assert.match(taskkillCalls[0].cmd, /\\System32\\taskkill\.exe$/i);
     assert.deepEqual(taskkillCalls[0].args, ['/T', '/F', '/PID', '42424']);
@@ -3190,6 +3203,162 @@ test('R9 C2 P1-1 & P1-2: executeCli treats MAXBUFFER as delivery_unconfirmed, cl
     assert.equal(taskkillCalls[0].opts.stdio, 'ignore');
     assert.equal(taskkillCalls[0].opts.windowsHide, true);
     assert.equal(taskkillCalls[0].wasUnrefd(), true);
+    killerWinOk.emit('exit', 0, null);
+    childWinOk.exitCode = 1;
+    childWinOk.emit('exit', 1, null);
+    assert.equal(killed, 0, 'taskkill exit 0 + child exit must never trigger child.kill() fallback');
+
+    // 3b. taskkill nonzero exit (e.g. 128) triggers child.kill() fallback once.
+    let killedNonZero = 0;
+    let killerNonZero = null;
+    const childNonZero = Object.assign(new EventEmitter(), {
+      pid: 42425,
+      exitCode: null,
+      signalCode: null,
+      kill() { killedNonZero++; },
+      stdin: Object.assign(new EventEmitter(), { end() {} }),
+    });
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress: server.lsAddress,
+        csrfToken: 'csrf-r9-cli',
+        conversationId: 'conv-r10-tk-nonzero',
+        text: 'nonzero taskkill',
+        binary: fakeBinary,
+        cliTimeoutMs: 40,
+        platform: 'win32',
+        execFileImpl: () => childNonZero,
+        spawnImpl: () => {
+          assert.equal(killedNonZero, 0);
+          killerNonZero = Object.assign(new EventEmitter(), { unref() {} });
+          return killerNonZero;
+        },
+      }),
+      err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true,
+    );
+    assert.equal(killedNonZero, 0);
+    killerNonZero.emit('exit', 128, null);
+    assert.equal(killedNonZero, 1, 'nonzero taskkill exit must trigger child.kill() fallback');
+
+    // 3c. taskkill 'error' event triggers child.kill() fallback once.
+    let killedErr = 0;
+    let killerErr = null;
+    const childErr = Object.assign(new EventEmitter(), {
+      pid: 42426,
+      exitCode: null,
+      signalCode: null,
+      kill() { killedErr++; },
+      stdin: Object.assign(new EventEmitter(), { end() {} }),
+    });
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress: server.lsAddress,
+        csrfToken: 'csrf-r9-cli',
+        conversationId: 'conv-r10-tk-err',
+        text: 'error taskkill',
+        binary: fakeBinary,
+        cliTimeoutMs: 40,
+        platform: 'win32',
+        execFileImpl: () => childErr,
+        spawnImpl: () => {
+          killerErr = Object.assign(new EventEmitter(), { unref() {} });
+          return killerErr;
+        },
+      }),
+      err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true,
+    );
+    killerErr.emit('error', Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+    killerErr.emit('exit', 1, null);
+    assert.equal(killedErr, 1, 'taskkill error must trigger child.kill() fallback once');
+
+    // 3d. spawnImpl throwing or returning null triggers child.kill() fallback immediately.
+    for (const badSpawn of [() => { throw new Error('spawn failed'); }, () => null]) {
+      let killedBad = 0;
+      const childBad = Object.assign(new EventEmitter(), {
+        pid: 42427,
+        exitCode: null,
+        signalCode: null,
+        kill() { killedBad++; },
+        stdin: Object.assign(new EventEmitter(), { end() {} }),
+      });
+      await assert.rejects(
+        sendAntigravityMessageDirect({
+          lsAddress: server.lsAddress,
+          csrfToken: 'csrf-r9-cli',
+          conversationId: 'conv-r10-tk-bad',
+          text: 'bad spawn',
+          binary: fakeBinary,
+          cliTimeoutMs: 40,
+          platform: 'win32',
+          execFileImpl: () => childBad,
+          spawnImpl: badSpawn,
+        }),
+        err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true,
+      );
+      assert.equal(killedBad, 1, 'failed/falsy taskkill spawn must fall back to child.kill()');
+    }
+
+    // 3e. Already-exited child calls NEITHER child.kill() NOR taskkill.exe.
+    let killedExited = 0;
+    let spawnedExited = 0;
+    const acExited = new AbortController();
+    const pExited = sendAntigravityMessageDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'csrf-r9-cli',
+      conversationId: 'conv-r10-already-exited',
+      text: 'already exited',
+      binary: fakeBinary,
+      signal: acExited.signal,
+      platform: 'win32',
+      execFileImpl: () => Object.assign(new EventEmitter(), {
+        pid: 42428,
+        exitCode: 0,
+        signalCode: null,
+        kill() { killedExited++; },
+        stdin: Object.assign(new EventEmitter(), { end() {} }),
+      }),
+      spawnImpl: () => { spawnedExited++; return Object.assign(new EventEmitter(), { unref() {} }); },
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    acExited.abort(new DOMException('cancelled', 'AbortError'));
+    await assert.rejects(pExited, err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true);
+    assert.equal(killedExited, 0, 'already-exited child must not call child.kill()');
+    assert.equal(spawnedExited, 0, 'already-exited child must not spawn taskkill');
+
+    // 3f. ERR_CHILD_PROCESS_STDIO_MAXBUFFER calls terminateChild (spawning taskkill on win32)!
+    let maxBufTaskkill = 0;
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress: server.lsAddress,
+        csrfToken: 'csrf-r9-cli',
+        conversationId: 'conv-r10-maxbuf-kill',
+        text: 'maxbuffer kill',
+        binary: fakeBinary,
+        platform: 'win32',
+        execFileImpl: (_cmd, _args, _opts, cb) => {
+          const childMax = Object.assign(new EventEmitter(), {
+            pid: 42429,
+            exitCode: null,
+            signalCode: null,
+            kill() {},
+            stdin: Object.assign(new EventEmitter(), { end() {} }),
+          });
+          queueMicrotask(() => cb(Object.assign(new Error('stdout maxBuffer length exceeded'), {
+            code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+          }), 'partial', ''));
+          return childMax;
+        },
+        spawnImpl: (_cmd, args) => {
+          maxBufTaskkill++;
+          assert.deepEqual(args, ['/T', '/F', '/PID', '42429']);
+          const k = Object.assign(new EventEmitter(), { unref() {} });
+          queueMicrotask(() => k.emit('exit', 0, null));
+          return k;
+        },
+      }),
+      err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true,
+    );
+    assert.equal(maxBufTaskkill, 1, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER must invoke terminateChild');
   }
 
   // 4. C2 P1-2c: POSIX terminateChild on abort escalates to SIGKILL after 1.5s unless child emits 'exit' first.
@@ -3398,7 +3567,9 @@ test('R9 C2 P1-3 & P1-4: recency knownRootMtimes eviction, olderRootCache, stopT
     assert.equal(fallbackRes.conversations[0].conversation_id, allIds[207]);
     assert.deepEqual(fallbackRes.warnings, []);
 
-    // Touch an olderRootCache file (allIds[0]) to a newer mtime -> olderRootCache invalidates and promotes it into knownRootIds!
+    // Touch an olderRootCache file (allIds[0]) to a newer mtime -> backfill recovers the 4 freed slots (since 4 roots were archived,
+    // dropping knownRootIds from 200 to 196) including allIds[0], then stops skipping once knownRootIds refills to 200!
+    assert.equal(listState.knownRootIds.size, 196);
     const revivedFile = path.join(convDir, `${allIds[0]}.db`);
     fs.utimesSync(revivedFile, baseSec + 400, baseSec + 400);
     probed.length = 0;
@@ -3409,9 +3580,24 @@ test('R9 C2 P1-3 & P1-4: recency knownRootMtimes eviction, olderRootCache, stopT
       maxProbes: 50,
       yieldMs: 0,
     });
-    assert.equal(bf3.scanned, 1);
-    assert.deepEqual(probed, [allIds[0]]);
+    assert.equal(bf3.scanned, 4, 'backfill must recover 4 olderRootCache entries to refill knownRootIds from 196 to 200');
+    assert.equal(listState.knownRootIds.size, 200);
     assert.equal(listState.knownRootIds.has(allIds[0]), true, 'modified olderRootCache file must invalidate and promote into knownRootIds');
+
+    // Now that knownRootIds is full (200), touching another olderRootCache file (allIds[1]) scans ONLY that 1 invalidated entry!
+    const revivedFile2 = path.join(convDir, `${allIds[1]}.db`);
+    fs.utimesSync(revivedFile2, baseSec + 401, baseSec + 401);
+    probed.length = 0;
+    const bf4 = await backfillAntigravityDiskIndex({
+      lsAddress: server.lsAddress,
+      csrfToken: 'csrf-r9-p1-3',
+      listState,
+      maxProbes: 50,
+      yieldMs: 0,
+    });
+    assert.equal(bf4.scanned, 1);
+    assert.deepEqual(probed, [allIds[1]]);
+    assert.equal(listState.knownRootIds.has(allIds[1]), true);
   }
 
   // 3. C2 P1-4: hasMoreUncached excludes backedOffCount while partial preserves stale snapshot;
@@ -3523,5 +3709,90 @@ test('R9 C2 P1-3 & P1-4: recency knownRootMtimes eviction, olderRootCache, stopT
     } finally {
       mockReaddir.mock.restore();
     }
+  }
+});
+
+test('R10 C2 P2-4: hasRecoverableOlderRoots marks partial + hasMoreUncached when archived known roots drop below stopTarget, and backfill recovers olderRootCache entries', async t => {
+  const fixture = await nativeFixture(t);
+  const appData = path.join(fixture.root, 'r10-recoverable-older');
+  const convDir = path.join(appData, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const baseSec = Math.floor(Date.now() / 1000) - 500;
+
+  // 10 known roots (all will become archived during foreground scan) + 4 older roots cached in olderRootCache.
+  const knownIds = [];
+  const olderIds = [];
+  const mtimeById = new Map();
+  for (let i = 1; i <= 4; i++) {
+    const id = `96000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+    olderIds.push(id);
+    const file = path.join(convDir, `${id}.db`);
+    fs.writeFileSync(file, '');
+    fs.utimesSync(file, baseSec + i, baseSec + i);
+    mtimeById.set(id, fs.lstatSync(file).mtimeMs);
+  }
+  for (let i = 1; i <= 10; i++) {
+    const id = `97000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+    knownIds.push(id);
+    const file = path.join(convDir, `${id}.db`);
+    fs.writeFileSync(file, '');
+    fs.utimesSync(file, baseSec + 100 + i, baseSec + 100 + i);
+    mtimeById.set(id, fs.lstatSync(file).mtimeMs);
+  }
+
+  const archivedSet = new Set(knownIds.slice(2)); // 8 of 10 known roots archived -> knownRootIds drops to 2 (< stopTarget=10)
+  const server = await mockConnectServer(t, ({ url, json }, _req, res) => {
+    if (url === '/product.v1.ConversationService/GetConversation') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        conversation: {
+          id: json.conversationId,
+          annotations: { title: `Conv ${json.conversationId.slice(-2)}`, archived: archivedSet.has(json.conversationId) },
+          state: { runState: 'RUN_STATE_IDLE', updateTime: new Date((baseSec + 200) * 1000).toISOString() },
+        },
+      }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ conversations: [] }));
+  });
+
+  const listState = createAntigravityListState();
+  listState.boundConversationsDir = convDir;
+  listState.preferDiskIndexUntil = performance.now() + 60_000;
+  for (const id of knownIds) listState.recordKnownRoot(id, mtimeById.get(id));
+  for (const id of olderIds) {
+    listState.olderRootCache.set(id, { mtimeMs: mtimeById.get(id), checkedAt: performance.now() });
+  }
+
+  // Foreground scan with limit=5 (stopTarget=10) initially skips all 4 olderRootCache entries because knownRootIds.size===10 >= 10,
+  // then archives 8 known roots so knownRootIds.size drops to 2 < 10 -> must report partial:true & hasMoreUncached:true!
+  let metrics = null;
+  const res = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'csrf-r10-older',
+    limit: 5,
+    env: { ANTIGRAVITY_APP_DATA_DIR: appData },
+    listState,
+    concurrency: 1,
+    onMetrics: m => { metrics = m; },
+  });
+  assert.equal(listState.knownRootIds.size, 2);
+  assert.equal(metrics?.hasMoreUncached, true, 'hasRecoverableOlderRoots must set hasMoreUncached: true');
+  assert.equal(metrics?.partial, true, 'hasRecoverableOlderRoots must set partial: true');
+  assert.deepEqual(res.warnings, [ANTIGRAVITY_PARTIAL_LIST_WARNING]);
+
+  // Backfill recovers all 4 olderRootCache roots because knownRootIds.size < MAX_KNOWN_ROOT_IDS!
+  const bf = await backfillAntigravityDiskIndex({
+    lsAddress: server.lsAddress,
+    csrfToken: 'csrf-r10-older',
+    listState,
+    maxProbes: 20,
+    yieldMs: 0,
+  });
+  assert.equal(bf.scanned, 4);
+  assert.equal(listState.knownRootIds.size, 6);
+  for (const id of olderIds) {
+    assert.equal(listState.knownRootIds.has(id), true, `older root ${id} must be promoted back into knownRootIds`);
   }
 });

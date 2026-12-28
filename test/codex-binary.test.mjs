@@ -372,3 +372,57 @@ test('R2-3: Windows %~dp0 and %dp0% shims without a redundant backslash resolve 
     junctionExe,
   );
 });
+
+test('R10 C4-P2-3: LAUNCHER rejects drive-relative and NUL-containing shim paths while accepting rooted drive paths', () => {
+  const dir = 'C:\\shims';
+  const relRoot = path.win32.resolve('C:custom', 'node_modules', '@openai', 'codex');
+  const relExe = path.win32.join(relRoot, 'node_modules', '@openai', 'codex-win32-x64', 'vendor', X64[1], 'bin', 'codex.exe');
+  // Drive-relative "C:custom\...\codex.js" (missing slash after C:) must NOT be matched by LAUNCHER.
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: dir },
+      exists: filesOnly([path.win32.join(dir, 'codex.cmd'), relExe]),
+      read: () => pnpmShim('C:custom\\node_modules\\@openai\\codex\\bin\\codex.js'),
+      realpath: p => p,
+      arch: 'x64',
+      platform: 'win32',
+    }),
+    null,
+  );
+
+  // Path containing a NUL byte must NOT be matched by LAUNCHER.
+  const nulRoot = 'C:\\custom\0bad\\node_modules\\@openai\\codex';
+  const nulExe = path.win32.join(nulRoot, 'node_modules', '@openai', 'codex-win32-x64', 'vendor', X64[1], 'bin', 'codex.exe');
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: dir },
+      exists: filesOnly([path.win32.join(dir, 'codex.cmd'), nulExe]),
+      read: () => pnpmShim('C:\\custom\0bad\\node_modules\\@openai\\codex\\bin\\codex.js'),
+      realpath: p => p,
+      arch: 'x64',
+      platform: 'win32',
+    }),
+    null,
+  );
+
+  // Properly rooted drive paths (both backslash and forward slash) continue to resolve.
+  const rootedPkg = path.win32.join('D:\\tools', 'node_modules', '@openai', 'codex');
+  const rootedExe = path.win32.join(rootedPkg, 'node_modules', '@openai', 'codex-win32-x64', 'vendor', X64[1], 'bin', 'codex.exe');
+  for (const target of [
+    'D:\\tools\\node_modules\\@openai\\codex\\bin\\codex.js',
+    'D:/tools/node_modules/@openai/codex/bin/codex.js',
+  ]) {
+    assert.equal(
+      resolveCodexExecutable({
+        env: { PATH: dir },
+        exists: filesOnly([path.win32.join(dir, 'codex.cmd'), rootedExe]),
+        read: () => pnpmShim(target),
+        realpath: p => p,
+        arch: 'x64',
+        platform: 'win32',
+      }),
+      rootedExe,
+      target,
+    );
+  }
+});

@@ -871,3 +871,159 @@ test('R9 C4-P1-2, P1-3 & P1-4: SSH close destroys all streams with SIGKILL escal
   const chats = await listCodexChats({ sshHostAlias: 'codex-test-host', spawnImpl: wrappedSpawn, timeoutMs: 3000 });
   assert.equal(chats.length, 1);
 });
+
+test('R10 C4-P1-2, C4-P2-2 & C4-P2-4: SSH exit-with-open-stdio grace timer, latin1 handshake decoding, and spawn-error killTimer guard', async t => {
+  // 1. C4-P1-2: Pre-upgrade child 'exit' (code 127) with open stdio (no stdout.end or close) ends stdin and settles via 250 ms grace timer with ssh_executable_missing.
+  let preStdinEnded = false;
+  const preExitSpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.kill = () => true;
+    child.unref = () => {};
+    child.stdin.on('finish', () => { preStdinEnded = true; });
+    child.stdin.once('data', () => {
+      child.stderr.write('sh: codex: command not found\n');
+      child.exitCode = 127;
+      child.emit('exit', 127, null);
+    });
+    return child;
+  };
+  const tPre = performance.now();
+  await assert.rejects(
+    sendToCodex({
+      sshHostAlias: 'codex-test-host',
+      threadId: 'target-thread',
+      messageId: 'r10-ssh-pre-exit',
+      message: 'hello',
+      spawnImpl: preExitSpawn,
+      timeoutMs: 5000,
+    }),
+    err => err.reason === 'ssh_executable_missing',
+  );
+  assert.ok(performance.now() - tPre < 1500, 'pre-upgrade exit with open stdio must settle via 250 ms grace timer');
+  assert.equal(preStdinEnded, true, 'scheduleEndGrace must end child.stdin');
+
+  // 2. C4-P1-2: Post-upgrade child 'exit' with open stdio settles via 250 ms grace timer instead of waiting for timeoutMs.
+  const postExitSpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.kill = () => true;
+    child.unref = () => {};
+    let pending = Buffer.alloc(0);
+    let upgraded = false;
+    child.stdin.on('data', chunk => {
+      if (upgraded) return;
+      pending = Buffer.concat([pending, chunk]);
+      const end = pending.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      upgraded = true;
+      const headers = pending.subarray(0, end).toString('latin1');
+      const key = /Sec-WebSocket-Key: ([^\r]+)/i.exec(headers)[1];
+      const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+      child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      // Child exits after upgrade while stdio remains open (descendant holds FDs).
+      setImmediate(() => {
+        child.exitCode = 1;
+        child.emit('exit', 1, null);
+      });
+    });
+    return child;
+  };
+  const tPost = performance.now();
+  await assert.rejects(
+    listCodexChats({ sshHostAlias: 'codex-test-host', spawnImpl: postExitSpawn, timeoutMs: 5000 }),
+    err => err.reason === 'route_unavailable',
+  );
+  assert.ok(performance.now() - tPost < 1500, 'post-upgrade exit with open stdio must settle via 250 ms grace timer');
+
+  // 3. C4-P2-2: Handshake decoding uses latin1 (not ascii), so high-bit bytes cannot spoof HTTP/1.1 401 or a matching Sec-WebSocket-Accept.
+  const makeHandshakeSpawn = buildHead => () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => true;
+    let pending = Buffer.alloc(0);
+    let replied = false;
+    child.stdin.on('data', chunk => {
+      if (replied) return;
+      pending = Buffer.concat([pending, chunk]);
+      const end = pending.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      replied = true;
+      const key = /Sec-WebSocket-Key: ([^\r]+)/i.exec(pending.subarray(0, end).toString('latin1'))[1];
+      const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+      child.stdout.write(buildHead(accept));
+    });
+    return child;
+  };
+  // 3a. High-bit-corrupted Sec-WebSocket-Accept would pass under 'ascii' bit-stripping, must fail under 'latin1'.
+  await assert.rejects(
+    listCodexChats({
+      sshHostAlias: 'codex-test-host',
+      spawnImpl: makeHandshakeSpawn(accept => {
+        const prefix = Buffer.from('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ', 'latin1');
+        const corrupted = Buffer.from(accept, 'latin1');
+        corrupted[0] |= 0x80;
+        return Buffer.concat([prefix, corrupted, Buffer.from('\r\n\r\n', 'latin1')]);
+      }),
+      timeoutMs: 2000,
+    }),
+    err => err.reason === 'protocol_incompatible' && /handshake/i.test(err.message),
+  );
+  // 3b. High-bit-aliased "HTTP/1.1 401" must NOT classify as access_denied.
+  await assert.rejects(
+    listCodexChats({
+      sshHostAlias: 'codex-test-host',
+      spawnImpl: makeHandshakeSpawn(() => {
+        const spoofed = Buffer.from('HTTP/1.1 401 Unauthorized', 'latin1');
+        for (let i = 0; i < spoofed.length; i++) spoofed[i] |= 0x80;
+        return Buffer.concat([spoofed, Buffer.from('\r\n\r\n', 'latin1')]);
+      }),
+      timeoutMs: 2000,
+    }),
+    err => err.reason === 'protocol_incompatible' && /handshake/i.test(err.message),
+  );
+
+  // 4. C4-P2-4: child 'error' sets childExited = true and never arms the 1500 ms SIGKILL timer.
+  await t.test('child error never arms SIGKILL escalation timer', async sub => {
+    const scheduled = [];
+    const realSetTimeout = globalThis.setTimeout;
+    sub.mock.method(globalThis, 'setTimeout', (fn, ms, ...rest) => {
+      scheduled.push(ms);
+      return realSetTimeout(fn, ms, ...rest);
+    });
+    const spawnErrImpl = () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.exitCode = null;
+      child.signalCode = null;
+      child.kill = () => true;
+      child.unref = () => {};
+      queueMicrotask(() => child.emit('error', Object.assign(new Error('spawn /usr/bin/ssh ENOENT'), { code: 'ENOENT' })));
+      return child;
+    };
+    await assert.rejects(
+      sendToCodex({
+        sshHostAlias: 'codex-test-host',
+        threadId: 'target-thread',
+        messageId: 'r10-ssh-spawn-err',
+        message: 'hello',
+        spawnImpl: spawnErrImpl,
+        timeoutMs: 5000,
+      }),
+      err => err.reason === 'route_unavailable',
+    );
+    assert.equal(scheduled.includes(1500), false, `spawn error must not arm 1500 ms SIGKILL timer; saw ${JSON.stringify(scheduled)}`);
+  });
+});

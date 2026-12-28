@@ -323,6 +323,77 @@ test('security H4: resolveOpenCodeCaller fails closed on degraded live service (
   });
 });
 
+test('OpenCode caller cannot become standalone when an enumerated registration disappears', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-caller-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stateDir = path.join(root, 'opencode');
+  fs.mkdirSync(stateDir);
+  const readdir = fs.readdirSync;
+  let first = true;
+  t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+    if (dir === stateDir && first) {
+      first = false;
+      return ['service.json'];
+    }
+    return readdir(dir, ...args);
+  });
+  await assert.rejects(resolveOpenCodeCaller({
+    env: { XDG_STATE_HOME: root },
+    metadata: { [OPENCODE_META_KEY]: 'ses_child' },
+    opencodeClient: true,
+  }), error => error.reason === 'caller_unverified');
+});
+
+test('OpenCode exact session lookup follows only a 404 and pins delivery to the verified channel', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-channels-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  for (const [file, port] of [['service.json', '4096'], ['service-beta.json', '4097']]) {
+    fs.writeFileSync(path.join(stateDir, file), JSON.stringify({
+      url: 'http://127.0.0.1:' + port, pid: process.pid, password: port,
+    }));
+  }
+  const sessionId = 'ses_beta';
+  const requests = [];
+  let defaultStatus = 404;
+  let child = false;
+  const opencode = {
+    stateDir,
+    async fetch(url, { method, headers, body }) {
+      const { port, pathname } = new URL(url);
+      if (headers.Authorization !== basicAuthHeader('opencode', port)) return new Response(null, { status: 401 });
+      if (pathname === '/api/info') return Response.json({ pid: process.pid, version: '2.6.0' });
+      requests.push(method + ' ' + port);
+      if (method === 'POST') return Response.json({ id: JSON.parse(body).id, sessionID: sessionId });
+      if (port === '4096') return new Response(null, { status: defaultStatus });
+      return Response.json({ id: sessionId, ...(child ? { parentID: 'ses_main' } : {}) });
+    },
+  };
+  const route = { from: { kind: 'claude', id: 'sender' }, to: { kind: 'opencode', id: sessionId } };
+  const deliver = commit => opencodeProvider.deliver({
+    route, messageId: 'message', message: 'test', who: route.from, config: { env: {}, opencode }, commit,
+  });
+  assert.equal((await deliver()).acknowledged, true);
+  assert.deepEqual(requests.splice(0), ['GET 4096', 'GET 4097', 'POST 4097']);
+
+  const caller = () => resolveOpenCodeCaller({
+    env: {}, opencode, opencodeClient: true, metadata: { [OPENCODE_META_KEY]: sessionId },
+  });
+  child = true;
+  await assert.rejects(caller(), error => error.reason === 'access_denied');
+  assert.deepEqual(requests.splice(0), ['GET 4096', 'GET 4097']);
+  child = false;
+  defaultStatus = 403;
+  await assert.rejects(caller(), error => error.reason === 'caller_unverified');
+  assert.deepEqual(requests.splice(0), ['GET 4096']);
+
+  defaultStatus = 404;
+  await assert.rejects(deliver(dispatch => {
+    fs.unlinkSync(path.join(stateDir, 'service-beta.json'));
+    return dispatch();
+  }), error => error.reason === 'route_unverified' && error.deliveryUnknown === false);
+  assert.deepEqual(requests, ['GET 4096', 'GET 4097']);
+});
+
 test('OpenCode async discovery hot paths (isRelevant, listPanelCatalog, resolveOpenCodeCaller) respect abort signal without Atomics.wait blocking', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-async-disc-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

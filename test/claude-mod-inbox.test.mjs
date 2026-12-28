@@ -46,7 +46,7 @@ test('authenticated queue receipts precede polling and a renewing busy mod can o
   assert.deepEqual(await f.send({ message: 'A second sender', verify: async () => { verified++; } }), first);
   assert.deepEqual(await f.send({ message: 'Third' }), first);
   now += 90_000;
-  assert.equal(await f.send({ message: 'Unread' }), null, 'without renewal pending work does not keep intake open');
+  await assert.rejects(f.send({ message: 'Unread' }), { reason: 'target_busy' });
   assert.equal(verified, 2);
   assert.equal(inbox.settle(randomUUID(), true), false);
   assert.equal(inbox.settle(item.id, true), true);
@@ -83,6 +83,34 @@ test('repeated polls for a lost claim keep the same FIFO open past the initial l
     await receiver.call({ ...args, action: 'settle', id: first.id, accepted: true }, context);
     assert.equal((await receiver.call(args, context)).text, 'follower');
   } finally { await receiver.close(); }
+});
+
+test('a slow final caller proof cannot let a sender bypass the queue after lease expiry', async t => {
+  const f = fixture(t), inbox = f.open();
+  let now = performance.now(), enter, resume, proofs = 0;
+  t.mock.method(performance, 'now', () => now);
+  const waiting = new Promise(resolve => { enter = resolve; });
+  const held = new Promise(resolve => { resume = resolve; });
+  const receiver = claudeModReceiver({ open: () => inbox, resolve: async () => {
+    if (++proofs === 2) { enter(); await held; }
+    return { ...f.endpoint, entrypoint: 'cli' };
+  } });
+  const args = { action: 'take', instance: randomUUID(), session_id: f.endpoint.sessionId };
+  const context = { callerSessionId: args.session_id, metadata: { 'claudecode/toolUseId': 'toolu_plugin_test' } };
+  await inbox.ready();
+  await f.send({ message: 'head' });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const taking = receiver.call(args, context);
+  try {
+    await waiting;
+    now += 41_000;
+    t.mock.timers.tick(41_000);
+    await assert.rejects(f.send({ message: 'later' }), { reason: 'target_busy' });
+    resume();
+    assert.equal((await taking).text, 'head');
+    await receiver.call({ ...args, action: 'renew' }, context);
+    assert.equal((await f.send({ message: 'later' })).status, 'queued');
+  } finally { resume(); await taking; await receiver.close(); }
 });
 
 test('a later sender can finish uploading first while consumption stays in admission order', async t => {
@@ -231,6 +259,65 @@ test('a released message keeps its place; a hand-off forwards in order what Clau
   assert.deepEqual(forwarded.map(item => item.from), ['Codex task released Ж', 'Codex task queued Ж', undefined, undefined]);
   assert.equal(fs.existsSync(f.registration), false);
   assert.equal(await f.send({ message: 'after' }), null, 'later messages use the native inbox');
+});
+
+test('a blocked hand-off holds the FIFO head through pre-write retries and rejects new intake', async t => {
+  const f = fixture(t), inbox = f.open(), attempts = [];
+  await inbox.ready();
+  for (const message of ['A', 'B']) await f.send({ message });
+  const controller = new AbortController();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const closing = inbox.close({ signal: controller.signal, forward: async ({ text }) => {
+    attempts.push(text);
+    const reason = ['target_busy', 'target_unverified'][attempts.length - 1];
+    if (reason) throw Object.assign(new Error(), { reason, deliveryUnknown: false });
+  } });
+  try {
+    await new Promise(setImmediate);
+    assert.deepEqual(attempts, ['A']);
+    await assert.rejects(f.send({ message: 'C' }), { reason: 'target_busy' });
+    t.mock.timers.tick(250);
+    await new Promise(setImmediate);
+    assert.deepEqual(attempts, ['A', 'A']);
+    t.mock.timers.tick(1_000);
+    await new Promise(setImmediate);
+    assert.deepEqual(attempts, ['A', 'A', 'A', 'B']);
+  } finally { controller.abort(); await closing; }
+});
+
+test('a hand-off bounds pre-write retries and never repeats ambiguous or permanent failures', async t => {
+  const f = fixture(t), inbox = f.open(), attempts = [];
+  await inbox.ready();
+  for (const message of ['busy', 'uncertain', 'changed', 'last']) await f.send({ message });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const closing = inbox.close({ forward: async ({ text }) => {
+    attempts.push(text);
+    if (text !== 'last') throw Object.assign(new Error(), {
+      reason: text === 'changed' ? 'target_changed' : 'target_busy', deliveryUnknown: text === 'uncertain',
+    });
+  } });
+  for (const ms of [250, 1_000]) { await new Promise(setImmediate); t.mock.timers.tick(ms); }
+  await closing;
+  assert.deepEqual(attempts, ['busy', 'busy', 'busy', 'uncertain', 'changed', 'last']);
+});
+
+test('server shutdown stops admission even when a policy hand-off is already in progress', async t => {
+  for (const policy of [false, true]) {
+    const f = fixture(t), inbox = f.open();
+    await inbox.ready();
+    for (const message of ['claimed', 'waiting']) await f.send({ message });
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    const receiver = claudeModReceiver({ resolve: async () => ({ ...f.endpoint, entrypoint: 'cli' }),
+      open: () => inbox, forward: () => held });
+    const args = { action: 'take', instance: randomUUID(), session_id: f.endpoint.sessionId };
+    const context = { callerSessionId: args.session_id, metadata: { 'claudecode/toolUseId': 'toolu_plugin_test' } };
+    await receiver.call(args, context);
+    if (policy) await receiver.call({ ...args, action: 'hand_off' }, context);
+    const closing = receiver.close();
+    try { await assert.rejects(f.send({ message: 'too late' }), { reason: 'target_busy' }); }
+    finally { release(); await closing; }
+  }
 });
 
 test('a hand-off drops a claim Claude may have seen; a released claim tells an older sender no turn took it', async t => {

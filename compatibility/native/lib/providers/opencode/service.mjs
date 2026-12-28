@@ -168,8 +168,10 @@ function checkPosixSafety(stat, label, platform) {
   }
 }
 
-function isTransientServiceReadError(error, platform) {
+function isTransientServiceReadError(error, platform, source) {
   const code = error?.code;
+  // An enumerated file can disappear briefly during a rewrite. A persistent gap is a damaged registration.
+  if (code === 'ENOENT' && source === 'disk') return true;
   if (code === 'SERVICE_FILE_CHANGED' || code === 'EBUSY') return true;
   return platform === 'win32' && (code === 'EPERM' || code === 'EACCES');
 }
@@ -440,7 +442,7 @@ function readServiceRegistrationFile(filePath, { source = 'disk', channel = 'def
         }
         throw failure('OpenCode service registration file is malformed or unreadable.', 'state_unavailable');
       }
-      if (isTransientServiceReadError(error, platform) && waitForServiceRetry(until)) {
+      if (isTransientServiceReadError(error, platform, source) && waitForServiceRetry(until)) {
         continue;
       }
       if (error?.code === 'SERVICE_FILE_CHANGED') {
@@ -471,7 +473,7 @@ async function readServiceRegistrationFileAsync(filePath, { source = 'disk', cha
         }
         throw failure('OpenCode service registration file is malformed or unreadable.', 'state_unavailable');
       }
-      if (isTransientServiceReadError(error, platform) && await waitForServiceRetryAsync(until, signal)) {
+      if (isTransientServiceReadError(error, platform, source) && await waitForServiceRetryAsync(until, signal)) {
         continue;
       }
       if (error?.code === 'SERVICE_FILE_CHANGED') {
@@ -535,9 +537,13 @@ function listStateDirEntries(stateDir, { platform = process.platform, fsImpl = f
   }
 
   const ordered = [];
-  if (names.includes('service.json')) ordered.push({ name: 'service.json', channel: 'default' });
-  const siblings = names.filter(name => CHANNEL_FILE_RE.test(name)).sort();
-  for (const name of siblings) {
+  const siblings = [];
+  for (const name of names) {
+    const key = platform === 'win32' ? name.toLowerCase() : name;
+    if (key === 'service.json') ordered.push({ name, channel: 'default' });
+    else if (CHANNEL_FILE_RE.test(key)) siblings.push(name);
+  }
+  for (const name of siblings.sort()) {
     ordered.push({ name, channel: name.slice('service-'.length, -'.json'.length) });
   }
   return { ordered };
@@ -559,7 +565,6 @@ function discoverFromStateDir(stateDir, { platform = process.platform, fsImpl = 
         fsImpl,
       }));
     } catch (error) {
-      if (error?.code === 'ENOENT') continue;
       issues.push(error?.reason ? error : failure('OpenCode service registration file is malformed or unreadable.', 'state_unavailable'));
     }
   }
@@ -590,7 +595,6 @@ async function discoverFromStateDirAsync(stateDir, { platform = process.platform
       }));
     } catch (error) {
       throwIfStopped(signal);
-      if (error?.code === 'ENOENT') continue;
       issues.push(error?.reason ? error : failure('OpenCode service registration file is malformed or unreadable.', 'state_unavailable'));
     }
   }
@@ -1046,6 +1050,13 @@ export async function requestBounded(url, {
         if (error) {
           try { activeRes?.destroy(); } catch {}
           try { req?.destroy(); } catch {}
+          // With agent:false a pending connect, including DNS, cannot have sent the buffered POST.
+          if (isMutating && !connected && error.deliveryUnknown !== false) {
+            return reject(failure('OpenCode local service could not be reached.', 'route_unavailable', {
+              deliveryUnknown: false,
+              ...(error.code === 'OPENCODE_TIMEOUT' ? { code: error.code } : {}),
+            }));
+          }
           reject(error);
         } else {
           resolve(value);
@@ -1373,11 +1384,11 @@ async function probeOneRegistration(reg, {
   }
 
   // Some OpenCode builds report "unknown". Refuse a positively identified legacy server.
-  if (/^v?1(?:\.|$)/i.test(info.version.trim())) {
+  if (/^v?[01](?:[.+-]|$)/i.test(info.version.trim())) {
     return {
       reachable: false,
       reason: 'protocol_incompatible',
-      detail: 'OpenCode v1 responded on this address. Upgrade to OpenCode v2 (@opencode/cli >= 2.0).',
+      detail: 'An older OpenCode server responded on this address. Upgrade to OpenCode v2 (@opencode/cli >= 2.0).',
       liveServiceError: true,
     };
   }
@@ -1511,11 +1522,14 @@ export async function probeOpenCodeService({
 /**
  * Resolve a live, verified OpenCode v2 service endpoint for internal HTTP requests.
  * Returns internal connection credentials (authHeader) that callers must never log or expose.
+ * With readSession, return its result from the first verified service that has the exact session.
  */
 export async function resolveLiveOpenCodeService({
   env = process.env,
   signal,
   opencode,
+  readSession,
+  expectedService,
   homeDir,
   platform = process.platform,
   fetchImpl,
@@ -1550,7 +1564,10 @@ export async function resolveLiveOpenCodeService({
       detail: err?.message ?? 'OpenCode service registration file is invalid.',
     }));
 
+    let sessionMiss;
     for (const reg of discovered.registrations) {
+      // Recheck the endpoint chosen before ledger reservation. Never dispatch to a fallback.
+      if (expectedService && reg.origin !== expectedService.origin) continue;
       const result = await probeOneRegistration(reg, {
         signal,
         timeoutMs,
@@ -1560,7 +1577,8 @@ export async function resolveLiveOpenCodeService({
         isAlive: effectiveIsAlive,
       });
       if (result.reachable) {
-        return {
+        if (expectedService && (result.pid !== expectedService.pid || result.version !== expectedService.version)) continue;
+        const service = {
           origin: reg.origin,
           authHeader: reg.authHeader,
           version: result.version,
@@ -1570,6 +1588,14 @@ export async function resolveLiveOpenCodeService({
           fetchImpl: effectiveFetch,
           lookupImpl: effectiveLookup,
         };
+        if (!readSession) return service;
+        try {
+          return await readSession(service);
+        } catch (error) {
+          if (error?.reason !== 'target_unavailable') throw error;
+          sessionMiss = error;
+          continue;
+        }
       }
       failures.push({
         reason: result.reason,
@@ -1580,6 +1606,7 @@ export async function resolveLiveOpenCodeService({
       });
     }
 
+    if (sessionMiss) throw sessionMiss;
     if (failures.length > 0) {
       const worst = selectWorstFailure(failures);
       if (worst.diagDetail) span.annotate({ detail: worst.diagDetail });
@@ -1590,6 +1617,10 @@ export async function resolveLiveOpenCodeService({
       });
     }
 
+    if (expectedService) {
+      throw failure('The OpenCode service changed after session verification. Retry with the same message ID.',
+        'route_unverified', { deliveryUnknown: false });
+    }
     span.annotate({ detail: 'opencode_service_missing' });
     throw failure(
       'No OpenCode v2 local service registration was found. Start OpenCode v2 (without --standalone).',

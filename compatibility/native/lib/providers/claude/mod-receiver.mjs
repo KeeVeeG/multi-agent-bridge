@@ -37,7 +37,7 @@ export function claudeModReceiver({ resolve, open, forward }) {
     }
     if (handOff && current.claim && !current.exposedId) current.inbox.release(current.claim.id);
     const pass = handOff && forward ? { forward: item => forward(current.endpoint, item, shutdown.signal),
-      signal: shutdown.signal, exposedId: current.exposedId ?? null } : undefined;
+      signal: shutdown.signal, isStopping: () => stopped, exposedId: current.exposedId ?? null } : undefined;
     const closing = Promise.resolve(current.inbox.close(pass)).catch(() => { /* A later publication can replace the record. */ });
     handing.set(closing, current.endpoint);
     closing.finally(() => handing.delete(closing));

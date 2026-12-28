@@ -245,11 +245,20 @@ export async function inquire(step, { signal, attempts = INQUIRY_ATTEMPTS, attem
       if (now() >= deadlineOf(controller.signal)) throw new AttemptTimeoutError();
       return result;
     } catch (error) {
-      if (error.reason === 'access_denied') throw error;
+      if (error?.reason === 'access_denied') throw error;
       throwIfStopped(signal);
       const timedOut = now() >= deadlineOf(controller.signal) || controller.signal.reason?.code === 'ATTEMPT_TIMEOUT';
-      const hasTransportContext = Boolean(error && (error.code === 'DESKTOP_TIMEOUT' || typeof error.wrote === 'boolean'));
-      last = timedOut && !hasTransportContext ? new AttemptTimeoutError() : error;
+      // Some read adapters reject with an unclassified AbortError as soon
+      // as their attempt signal fires. Keep explicit transport decisions.
+      last = error;
+      if (timedOut && error?.wrote === true && error.transient !== true) {
+        error.inconclusive = true;
+        throw error;
+      }
+      if (timedOut && typeof error?.transient !== 'boolean') {
+        last = new AttemptTimeoutError();
+        if (typeof error?.wrote === 'boolean') last.wrote = error.wrote;
+      }
       if (last?.transient === false) {
         if (timedOut || last.code === 'DESKTOP_TIMEOUT' || last.code === 'ATTEMPT_TIMEOUT') {
           last.inconclusive = true;

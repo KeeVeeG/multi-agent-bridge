@@ -21,6 +21,70 @@ function fixture(t) {
 }
 const mutations = calls => calls.filter(([, command, action, verb]) => command === 'plugin' && (action === 'marketplace' ? verb !== 'list' : action !== 'list'));
 
+test('Installer privacy keeps unknown arguments out of CLI stderr and main errors', async t => {
+  const f = fixture(t), option = '--unknown=PRIVATE\nextra line';
+  const result = spawnSync(process.execPath, [path.join(root, 'scripts/install.mjs'), option], {
+    cwd: f.homeDir, env: { HOME: f.homeDir, USERPROFILE: f.homeDir }, encoding: 'utf8', windowsHide: true,
+  });
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /^Installation failed: Unknown option\..*--help[^\r\n]*\r?\n$/);
+  assert.doesNotMatch(result.stderr, /PRIVATE/);
+  await assert.rejects(main([option], f.options), error => /Unknown option/.test(error.message) && !error.message.includes('PRIVATE'));
+  assert.deepEqual(f.calls, []);
+});
+
+test('Installer privacy reports file errors without native exception text or profile paths', async t => {
+  const f = fixture(t), target = path.join(f.homeDir, 'PRIVATE', 'opencode.json');
+  const readFile = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === target) throw Object.assign(new Error(`access denied: ${file}`), { code: 'EACCES', path: file });
+    return readFile(file, ...args);
+  });
+  await assert.rejects(main(['--opencode'], { ...f.options, env: { OPENCODE_CONFIG_DIR: path.dirname(target) } }),
+    error => /EACCES.*permissions/.test(error.message) && !error.message.includes('PRIVATE') && !error.path);
+  assert.deepEqual(f.logs, []);
+});
+
+test('Installer privacy keeps client errors private during installation and rollback', async t => {
+  const f = fixture(t);
+  await assert.rejects(main(['--claude'], { ...f.options, execute(app, args) {
+    if (args[1] === 'install' || args[2] === 'remove') throw new Error(`PRIVATE ${f.homeDir}\nclient stderr`);
+    return '[]';
+  } }), error => /claude plugin install failed.*Rollback could not finish.*claude plugin marketplace remove failed/.test(error.message)
+      && !/PRIVATE|client stderr/.test(error.message) && !error.message.includes(f.homeDir));
+  assert.ok(f.logs.some(line => line.includes('Prepared')));
+  assert.ok(f.logs.every(line => !line.includes(f.homeDir) && !line.includes('PRIVATE')));
+  assert.equal(fs.existsSync(f.stage), false);
+});
+
+test('Installer privacy keeps failed legacy cleanup separate from successful installation', async t => {
+  const f = fixture(t);
+  let versionChecks = 0;
+  const result = await main(['--claude'], { ...f.options, execute(app, args) {
+    if (args[0] === '--version' && ++versionChecks === 2) throw new Error(`PRIVATE ${f.homeDir}\nclient stderr`);
+    return '[]';
+  } });
+  assert.equal(result.cleanupPending, true);
+  assert.ok(f.logs.some(line => /legacy cleanup is incomplete.*claude --version failed/.test(line)));
+  assert.ok(f.logs.every(line => !line.includes(f.homeDir) && !/PRIVATE|client stderr/.test(line)));
+  assert.equal(result.destination, f.stage);
+});
+
+test('OpenCode rejects a junction above the parent of an explicit external configuration directory', async t => {
+  const f = fixture(t), junction = path.join(path.parse(f.homeDir).root, `bridge-junction-${randomUUID()}`);
+  const config = path.join(junction, 'PRIVATE', 'opencode'), stat = fs.lstatSync;
+  t.mock.method(fs, 'lstatSync', (file, ...args) => {
+    if (file === junction) return { isSymbolicLink: () => true };
+    // Keep even the regression case read-only. A missed junction reaches the directory check.
+    if (file === config || file === path.dirname(config)) return { isSymbolicLink: () => false, isDirectory: () => false };
+    return stat(file, ...args);
+  });
+  await assert.rejects(main(['--opencode'], { ...f.options, env: { OPENCODE_CONFIG_DIR: config } }),
+    error => /symbolic link/.test(error.message) && !error.message.includes(junction));
+  assert.deepEqual(f.calls, []);
+});
+
 test('Installer privacy protects malformed configuration and CLI output from JSON error excerpts', async t => {
   const f = fixture(t), sample = 'PRIVATE';
   const rejected = async (args, options) => {
@@ -141,7 +205,7 @@ test('A02: a second app refusal restores previous stage, catalog and new registr
     if (app === 'claude' && action === 'marketplace') { if (id === 'add') registered.add('local-market'); if (id === 'remove') registered.delete('local-market'); }
     if (app === 'claude' && action === 'install') throw new Error('App refused fixture');
     return '[]';
-  } }), /App refused fixture/);
+  } }), /claude plugin install failed/);
   assert.equal(registered.size, 0); assert.equal(read(path.join(f.stage, 'package.json')), original); assert.equal(read(f.catalog), catalog);
   assert.equal(mutations(calls).some(call => call.some(arg => String(arg).includes(legacy))), false);
 });
@@ -329,7 +393,7 @@ for (const failed of ['marketplace', 'plugin']) test(`rollback inspects a Claude
     else if (args[1] === 'install') { plugin = true; throw Error('refusal after mutation'); }
     else if (args[1] === 'uninstall') plugin = false;
     return '{}';
-  } }), /refusal after mutation/);
+  } }), failed === 'marketplace' ? /claude plugin marketplace add failed/ : /claude plugin install failed/);
   assert.deepEqual([market, plugin], [false, false]); assert.equal(fs.existsSync(f.stage), false);
 });
 
@@ -338,7 +402,7 @@ test('rollback removes only its own catalog row after another writer adds an unr
   await assert.rejects(main([], { ...f.options, execute(app, args) {
     if (app === 'claude' && args[1] === 'install') { const catalog = JSON.parse(read(f.catalog)); catalog.plugins.push(keep); json(f.catalog, catalog); throw Error('refusal'); }
     return '[]';
-  } }), /refusal/);
+  } }), /claude plugin install failed/);
   assert.deepEqual(JSON.parse(read(f.catalog)).plugins, [keep]); assert.equal(fs.existsSync(f.stage), false);
 });
 

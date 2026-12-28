@@ -113,10 +113,9 @@ export function parseDiagnosticsArgs(argv) {
     switch (flag) {
       case '--tail': {
         const rawTail = takeValue().trim();
-        if (!/^\d+$/.test(rawTail)) throw new Error(`Invalid --tail value "${rawTail}". Expected a positive integer (1..${MAX_TAIL}).`);
-        const parsed = Number(rawTail);
+        const parsed = /^\d+$/.test(rawTail) ? Number(rawTail) : NaN;
         if (!Number.isSafeInteger(parsed) || parsed < 1) {
-          throw new Error(`Invalid --tail value "${rawTail}". Expected a positive integer (1..${MAX_TAIL}).`);
+          throw new Error(`Invalid --tail value. Expected a positive integer (1..${MAX_TAIL}).`);
         }
         options.tail = Math.min(MAX_TAIL, parsed);
         break;
@@ -124,7 +123,7 @@ export function parseDiagnosticsArgs(argv) {
       case '--trace': {
         const rawTrace = takeValue().trim().toLowerCase();
         if (!TRACE_RE.test(rawTrace)) {
-          throw new Error(`Invalid --trace value "${rawTrace}". Expected a 16-character hex trace ID.`);
+          throw new Error('Invalid --trace value. Expected a 16-character hex trace ID.');
         }
         options.trace = rawTrace;
         break;
@@ -132,7 +131,7 @@ export function parseDiagnosticsArgs(argv) {
       case '--app': {
         const rawApp = takeValue().trim();
         if (!APP_SET.has(rawApp)) {
-          throw new Error(`Invalid --app value "${rawApp}". Allowed: ${ALLOWED_APPS.join(', ')}.`);
+          throw new Error(`Invalid --app value. Allowed: ${ALLOWED_APPS.join(', ')}.`);
         }
         options.app = rawApp;
         break;
@@ -140,7 +139,7 @@ export function parseDiagnosticsArgs(argv) {
       case '--op': {
         const rawOp = takeValue().trim();
         if (!OP_SET.has(rawOp)) {
-          throw new Error(`Invalid --op value "${rawOp}". Allowed: ${ALLOWED_OPS.join(', ')}.`);
+          throw new Error(`Invalid --op value. Allowed: ${ALLOWED_OPS.join(', ')}.`);
         }
         options.op = rawOp;
         break;
@@ -149,7 +148,7 @@ export function parseDiagnosticsArgs(argv) {
         const rawSince = takeValue().trim();
         const ms = parseDurationMs(rawSince);
         if (ms === null) {
-          throw new Error(`Invalid --since duration "${rawSince}". Use forms like 45s, 30m, 2h, or 7d.`);
+          throw new Error('Invalid --since duration. Use forms like 45s, 30m, 2h, or 7d.');
         }
         options.sinceMs = ms;
         break;
@@ -161,7 +160,7 @@ export function parseDiagnosticsArgs(argv) {
         break;
       }
       default:
-        throw new Error(`Unknown option "${raw}". Run with --help for usage.`);
+        throw new Error('Unknown option. Run with --help for usage.');
     }
   }
 

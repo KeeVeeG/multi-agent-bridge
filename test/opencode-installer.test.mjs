@@ -32,11 +32,10 @@ async function probeMcpStartup(command, args, { cwd, env }) {
   const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   return await new Promise((resolve, reject) => {
     let buffer = '';
-    let stderr = '';
     let initialize = null;
     let tools = null;
     let settled = false;
-    const timer = setTimeout(() => finish(new Error(`Staged OpenCode MCP startup timed out: ${stderr}`)), 15_000);
+    const timer = setTimeout(() => finish(new Error(`Staged OpenCode MCP startup timed out`)), 15_000);
 
     function finish(error) {
       if (settled) return;
@@ -55,8 +54,7 @@ async function probeMcpStartup(command, args, { cwd, env }) {
     }
 
     child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-16_000); });
+    child.stderr.resume();
     child.on('error', finish);
     child.stdin.on('error', finish);
     child.once('spawn', () => send({
@@ -86,8 +84,8 @@ async function probeMcpStartup(command, args, { cwd, env }) {
       }
     });
     child.once('close', code => {
-      if (code !== 0) finish(new Error(`Staged MCP exited with ${code}: ${stderr}`));
-      else if (!initialize || !Array.isArray(tools)) finish(new Error(`Staged MCP exited without tools/list: ${stderr}`));
+      if (code !== 0) finish(new Error(`Staged MCP exited with ${code}`));
+      else if (!initialize || !Array.isArray(tools)) finish(new Error(`Staged MCP exited without tools/list`));
       else finish();
     });
   });
@@ -361,7 +359,8 @@ test('install.mjs --opencode handles commented opencode.jsonc non-destructively 
     assert.equal(snippet.mcp.servers[PLUGIN_NAME].environment.MULTI_AGENT_BRIDGE_CLIENT, 'opencode');
     const output = logs.join('\n');
     assert.match(output, /opencode\.jsonc/);
-    assert.ok(output.includes(prepared.opencodeManualConfigSnippet), 'installer must print exact JSON snippet to paste');
+    assert.ok(logs.includes(prepared.opencodeManualConfigSnippet), 'installer must print the exact JSON snippet separately');
+    assert.ok(logs.every(line => line === prepared.opencodeManualConfigSnippet || !line.includes(homeDir)));
   }
 
   // Case 2: Strict valid JSON inside opencode.jsonc (no opencode.json) is updated safely in place
@@ -529,7 +528,7 @@ test('OpenCode upgrade/re-install is idempotent and failures roll back runtime, 
           return '[]';
         },
       }),
-      /simulated claude failure/,
+      /claude plugin install failed/,
     );
     assert.equal(fs.existsSync(runtimeDir), false, 'fresh OpenCode runtime must be rolled back');
     assert.equal(fs.existsSync(skillPath), false, 'fresh OpenCode skill must be rolled back');
@@ -575,7 +574,7 @@ test('OpenCode upgrade/re-install is idempotent and failures roll back runtime, 
           return '[]';
         },
       }),
-      /simulated upgrade failure/,
+      /claude plugin install failed/,
     );
     assert.equal(fs.readFileSync(first.opencodeConfigPath, 'utf8'), priorConfig, 'prior opencode.json must be restored');
     assert.equal(fs.readFileSync(first.opencodeSkillPath, 'utf8'), priorSkill, 'prior SKILL.md must be restored');
@@ -833,7 +832,7 @@ test('Wave 2 security: OPENCODE_CONFIG_DIR fails closed on relative/UNC paths, c
           return '[]';
         },
       }),
-      /claude CLI missing/,
+      /claude --version failed/,
     );
     assert.equal(fs.existsSync(path.join(homeDir, '.config', 'opencode')), false, 'failed preflight must not create ~/.config/opencode');
     const allPrepared = await main(['--all', '--prepare-only'], {
@@ -960,6 +959,7 @@ test('Wave 2 JSONC & dual-config handling: commented opencode.json skips cleanly
     assert.equal(updatedJsonc.mcp.servers[PLUGIN_NAME].type, 'local');
     assert.ok(prepared.opencodeConfigWarnings.length >= 1, 'should warn about stale entry in opencode.json');
     assert.match(logs.join('\n'), /higher precedence/i);
+    assert.ok(logs.every(line => !line.includes(homeDir)));
   }
 
   // 5. Existing disabled: true (and legacy enabled: false) is preserved on reinstall instead of re-enabling
@@ -1072,7 +1072,7 @@ test('OpenCode Windows live-upgrade fallback syncs in place under directory EBUS
       },
       liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
     }),
-    error => /simulated claude failure/.test(error.message) && !/Rollback could not finish/.test(error.message),
+    error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
   );
   assert.equal(opencodeStageKind(ocDestination), 'owned');
   assert.equal(readJson(path.join(ocDestination, 'package.json')).version, '1.0.1');
@@ -1201,7 +1201,7 @@ test('OpenCode R1 fixes: truncated backup rejection, locked empty subdirs & empt
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
       }),
-      error => /simulated claude failure/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     assert.equal(fs.existsSync(path.join(lockedSubdir, 'old.mjs')), true);
 
@@ -1258,7 +1258,7 @@ test('OpenCode R1 fixes: truncated backup rejection, locked empty subdirs & empt
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
       }),
-      error => /simulated fresh oc rollback/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     assert.equal(fs.existsSync(ocDestination), true);
     assert.deepEqual(fs.readdirSync(ocDestination), []);
@@ -1316,7 +1316,7 @@ test('OpenCode R1 fixes: truncated backup rejection, locked empty subdirs & empt
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
       }),
-      error => /simulated oc case rollback/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     unhookRm();
 
@@ -1443,7 +1443,7 @@ test('OpenCode R2 fixes: case-renamed dir remapping on case-sensitive FS, retrie
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
       }),
-      error => /simulated claude failure for oc case remap/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     assert.equal(fs.readdirSync(path.join(ocDestination, 'lib', 'providers')).includes('OpenCode'), true);
     assert.equal(fs.existsSync(path.join(ocDestination, 'lib', 'providers', 'OpenCode', 'stale-oc.mjs')), true);
@@ -1534,7 +1534,7 @@ test('OpenCode R2 fixes: case-renamed dir remapping on case-sensitive FS, retrie
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 500 },
       }),
-      error => /simulated claude failure for oc undoInPlace rmSync retry/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     unhookRmUndoInPlace();
     assert.equal(undoInPlaceRmFailures, 2);
@@ -1567,7 +1567,7 @@ test('OpenCode R2 fixes: case-renamed dir remapping on case-sensitive FS, retrie
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 500 },
       }),
-      error => /simulated claude failure for oc atomic undo rmSync retry/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     unhookRmAtomic();
     assert.equal(atomicUndoRmFailures, 2);
@@ -1607,7 +1607,7 @@ test('OpenCode R2 fixes: case-renamed dir remapping on case-sensitive FS, retrie
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
       }),
-      error => /simulated fresh oc unlink order rollback/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     unhookUnlink();
     unhookRename();

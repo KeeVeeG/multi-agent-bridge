@@ -336,7 +336,7 @@ export function sanitizeEvent(raw) {
 
 // EPIPE-safe stderr writer: attaches error listener before write, defers detach via setImmediate.
 function writeStderrSafe(stderr, text) {
-  if (!stderr || stderr.destroyed || stderr.writableEnded || typeof stderr.write !== 'function') return;
+  if (!stderr || stderr.destroyed || stderr.writableEnded || stderr.writableNeedDrain || typeof stderr.write !== 'function') return;
   let state = stderrStates.get(stderr);
   if (!state) {
     state = {

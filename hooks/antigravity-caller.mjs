@@ -13,7 +13,6 @@ import { diagEvent } from '../lib/diagnostics.mjs';
 import { isMainModule, releaseOwnCwd } from '../lib/entry-point.mjs';
 import { hasUnsafeNodeDebug } from '../lib/node-debug.mjs';
 import { reasonOf } from '../lib/outcome.mjs';
-import { readBoundedJson } from '../lib/state-files.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
 import {
   assertNotAntigravitySubagent,
@@ -24,11 +23,9 @@ import {
   recordAntigravityCaller,
 } from '../lib/providers/antigravity/caller.mjs';
 import { validateLoopbackAddress } from '../lib/providers/antigravity/client.mjs';
-import { computeLsKey, inspectAntigravityHostRegistrySync } from '../lib/providers/antigravity/host.mjs';
+import { computeLsKey, inspectAntigravityHostRegistrySync, readAntigravityHostPins } from '../lib/providers/antigravity/host.mjs';
 
 const MAX_STDIN_BYTES = 2 * 1024 * 1024;
-const MAX_CONFIG_BYTES = 65_536;
-const STAGED_MCP_CONFIG_URL = new URL('../config/mcp-source.json', import.meta.url);
 const HOST_SCRIPT_URL = new URL('../scripts/antigravity-host.mjs', import.meta.url);
 const ALLOWED_HOOK_EVENTS = new Set(['SessionStart', 'PreInvocation', 'PreToolUse']);
 const DEAD_HOST_MARKER_RE = /^dead-host-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.notified$/;
@@ -36,29 +33,8 @@ const AUTOSTART_MARKER_RE = /^autostart-[0-9a-f]{16}\.lock$/;
 const AUTOSTART_COOLDOWN_MS = 30_000;
 const DEAD_HOST_NOTICE = 'Multi-Agent Bridge notice: the previously running Antigravity bridge host exited (for example after a Language Server restart), so peer apps cannot reach this session. If peer communication is needed, restart it in the background with: node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs';
 
-function readPinnedHookConfig(configUrl = STAGED_MCP_CONFIG_URL) {
-  try {
-    const file = configUrl instanceof URL ? fileURLToPath(configUrl) : String(configUrl);
-    const parentStat = fs.lstatSync(path.dirname(file));
-    if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) return {};
-    const parsed = readBoundedJson(file, MAX_CONFIG_BYTES, {
-      invalid: () => new Error('Invalid staged MCP config.'),
-      validate: value => value,
-    });
-    const pinned = parsed?.mcpServers?.['multi-agent-bridge']?.env;
-    const stateDir = pinned?.MULTI_AGENT_BRIDGE_STATE_DIR;
-    return {
-      stateDir: isLocalAbsolutePath(stateDir) && !stateDir.includes('${') ? stateDir : undefined,
-      hostDisabled: pinned?.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST === 'off',
-    };
-  } catch {
-    // Missing or unreadable staged config falls back to normal defaultStateDir resolution.
-  }
-  return {};
-}
-
 function resolveHookStateDir(env, getPinned) {
-  const stateDir = readEnvLast(env, 'MULTI_AGENT_BRIDGE_STATE_DIR') || getPinned().stateDir;
+  const stateDir = readEnvLast(env, 'MULTI_AGENT_BRIDGE_STATE_DIR') || getPinned().MULTI_AGENT_BRIDGE_STATE_DIR;
   return defaultStateDir({ env: { ...env, MULTI_AGENT_BRIDGE_STATE_DIR: stateDir } });
 }
 
@@ -330,7 +306,7 @@ export async function runAntigravityCallerHook({
   env = process.env,
   argv = process.argv.slice(2),
   now = Date.now(),
-  configUrl = STAGED_MCP_CONFIG_URL,
+  configUrl,
   spawnImpl = spawn,
 } = {}) {
   let isPreToolUse = Array.isArray(argv) && argv.includes('--event=PreToolUse');
@@ -338,7 +314,7 @@ export async function runAntigravityCallerHook({
   let observedEvent = null;
   let hookStateDir;
   let pinned;
-  const getPinned = () => pinned ??= readPinnedHookConfig(configUrl);
+  const getPinned = () => pinned ??= readAntigravityHostPins(configUrl);
   let stage = 'stdin_read';
   let outputText = '{}\n';
   try {
@@ -433,7 +409,8 @@ export async function runAntigravityCallerHook({
           typeof rawLsAddress === 'string' && rawLsAddress.trim() &&
           typeof rawCsrfToken === 'string' && rawCsrfToken.trim(),
         );
-        if (hasLsEnv && readEnvLast(env, 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST') !== 'off' && !getPinned().hostDisabled) {
+        if (hasLsEnv && readEnvLast(env, 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST') !== 'off' &&
+            getPinned().MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST !== 'off') {
           const hostStateDir = hookStateDir ?? resolveHookStateDir(env, getPinned);
           maybeAutoStartHost({ stateDir: hostStateDir, env, spawnImpl, now });
         } else if (!hasLsEnv && !isSubagentPayload && !isPreToolUse && (observedEvent === 'SessionStart' || observedEvent === 'PreInvocation')) {

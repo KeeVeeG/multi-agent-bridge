@@ -96,7 +96,7 @@ function startMcp(t, env = {}, { parentProxy = false, server = serverPath } = {}
   }
   child.on('error', error => rejectPending(identityCase ? identityFailure('spawn-error') : error));
   child.on('close', (code, signal) => rejectPending(identityCase
-    ? identityFailure('exit') : new Error(`MCP exited (${code ?? signal}): ${stderr}`)));
+    ? identityFailure('exit') : new Error(`MCP exited (${code ?? signal})`)));
   child.stdin.on('error', error => rejectPending(identityCase ? identityFailure('stdin-error') : error));
   function notify(method, params = {}) {
     if (stopped) throw stopped;
@@ -109,7 +109,7 @@ function startMcp(t, env = {}, { parentProxy = false, server = serverPath } = {}
       const requested = performance.now();
       const timer = setTimeout(() => {
         pending.delete(id);
-        reject(identityCase ? identityFailure('timeout', requested) : new Error(`MCP ${method} timed out: ${stderr}`));
+        reject(identityCase ? identityFailure('timeout', requested) : new Error(`MCP ${method} timed out`));
       }, childWaitMs);
       pending.set(id, { resolve, reject, timer });
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);

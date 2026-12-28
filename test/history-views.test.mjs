@@ -313,6 +313,26 @@ test('a released v1 keyset boundary survives newly appended records above it', a
   assert.equal(earlier.has_more, false);
 });
 
+test('a continuation cannot skip unread messages when either ledger disappears between pages', async t => {
+  const fixture = await nativeFixture(t);
+  const own = writeLedger(fixture, ownerThreadId, [outgoing('oldest', 1), outgoing('latest', 3)]);
+  const peer = writeLedger(fixture, `claude:${sessionId}`, [incoming('middle', 2)]);
+  const page = cursor => getBridgeConversation({ ...args(fixture), historyOrder: 'commit', limit: 1, cursor });
+  const first = await page();
+  for (const file of [own, path.dirname(peer)]) {
+    const hidden = file + '.hidden';
+    fs.renameSync(file, hidden);
+    const gap = await page(first.next_cursor);
+    assert.deepEqual([gap.incomplete, gap.next_cursor, gap.has_more, ids(gap)], [true, first.next_cursor, true, []]);
+    fs.renameSync(hidden, file);
+  }
+  const middle = await page(first.next_cursor);
+  assert.deepEqual(ids(middle), ['middle']);
+  fs.renameSync(peer, peer + '.hidden');
+  const last = await page(middle.next_cursor);
+  assert.deepEqual([ids(last), last.has_more, last.incomplete], [['oldest'], false, undefined]);
+});
+
 test('when bounded retry cannot verify a direction the earlier cursor can be retried', async t => {
   const fixture = await nativeFixture(t);
   writeLedger(fixture, ownerThreadId, [outgoing('older', 1), outgoing('latest', 3)]);

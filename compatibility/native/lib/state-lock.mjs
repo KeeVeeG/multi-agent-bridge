@@ -150,6 +150,30 @@ async function asyncStart(pid, { signal, until }) {
   } catch { throwIfStopped(signal); return null; } // An inconclusive query never authorizes takeover.
 }
 
+// Keep one OS query in flight while the same owner holds the lock. A handoff
+// or an unreadable snapshot ends the wait, never proving that the owner died.
+async function probeWhileHeld(file, owner, { signal, remaining, probe }) {
+  const key = ownerIdentityKey(owner);
+  const controller = new AbortController();
+  let timer;
+  const changed = new Promise(resolve => {
+    timer = setInterval(() => {
+      try {
+        if (!signal?.aborted && remaining() > 0 && processAlive(owner.pid) && ownerIdentityKey(readOwner(file)) === key) return;
+      } catch { /* Let the acquisition loop retry or report the read error. */ }
+      resolve(null);
+    }, 15);
+  });
+  try {
+    const query = probe ? probe(owner.pid, remaining())
+      : asyncStart(owner.pid, { signal: controller.signal, until: mono() + remaining() });
+    return await Promise.race([query, changed]);
+  } finally {
+    clearInterval(timer);
+    controller.abort();
+  }
+}
+
 function publish(file, owner) {
   const tmp = `${file}.${randomUUID()}.tmp`;
   try {
@@ -389,7 +413,8 @@ function* transaction(directory, callback, io) {
     if (otherKey && verifiedLive && verifiedLive.key === otherKey && io.now() < verifiedLive.nextProbeAt && processAlive(other.pid)) {
       yield io.pause(15, true); continue;
     }
-    if (yield* alive(other, io)) {
+    const evidence = otherKey && io.probeWhileHeld ? { start: () => io.probeWhileHeld(lock, other) } : io;
+    if (yield* alive(other, evidence)) {
       if (otherKey) verifiedLive = { key: otherKey, nextProbeAt: io.now() + FOREIGN_PROBE_INTERVAL_MS };
       yield io.pause(15, true); continue;
     }
@@ -465,6 +490,7 @@ function policy(async, { signal, now = mono, waitMs = 5000, probe, stateDir, set
         ? () => resolveOwnStartAsync({ signal, remaining: remaining(), settle })
         : () => resolveOwnStartSync(remaining()),
     start: probe ?? (async ? (pid, maxMs = Infinity) => asyncStart(pid, { signal, until: mono() + Math.max(0, Math.min(maxMs, remaining())) }) : pid => syncStart(pid, remaining())),
+    probeWhileHeld: async ? (file, owner) => probeWhileHeld(file, owner, { signal, remaining, probe }) : null,
     pause: async ? (ms, cancellable) => delay(ms, undefined, { signal: cancellable ? signal : undefined }).catch(error => { if (cancellable) throwIfStopped(signal); throw error; })
       : ms => Atomics.wait(sleep, 0, 0, ms),
   };

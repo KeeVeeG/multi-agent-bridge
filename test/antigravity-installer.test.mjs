@@ -35,11 +35,10 @@ async function probeMcpStartup(command, args, { cwd, env }) {
   const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   return await new Promise((resolve, reject) => {
     let buffer = '';
-    let stderr = '';
     let initialize = null;
     let tools = null;
     let settled = false;
-    const timer = setTimeout(() => finish(new Error(`Staged MCP startup timed out: ${stderr}`)), 15_000);
+    const timer = setTimeout(() => finish(new Error(`Staged MCP startup timed out`)), 15_000);
 
     function finish(error) {
       if (settled) return;
@@ -58,8 +57,7 @@ async function probeMcpStartup(command, args, { cwd, env }) {
     }
 
     child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-16_000); });
+    child.stderr.resume();
     child.on('error', finish);
     child.stdin.on('error', finish);
     child.once('spawn', () => send({
@@ -89,8 +87,8 @@ async function probeMcpStartup(command, args, { cwd, env }) {
       }
     });
     child.once('close', code => {
-      if (code !== 0) finish(new Error(`Staged MCP exited with ${code}: ${stderr}`));
-      else if (!initialize || !Array.isArray(tools)) finish(new Error(`Staged MCP exited without tools/list: ${stderr}`));
+      if (code !== 0) finish(new Error(`Staged MCP exited with ${code}`));
+      else if (!initialize || !Array.isArray(tools)) finish(new Error(`Staged MCP exited without tools/list`));
       else finish();
     });
   });
@@ -100,19 +98,17 @@ function runHookProcess(scriptPath, stdinPayload, { cwd, env, args = [] }) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [scriptPath, ...args], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     let stdout = '';
-    let stderr = '';
     const timer = setTimeout(() => {
       child.kill();
-      reject(new Error(`Hook process timed out: ${stderr}`));
+      reject(new Error(`Hook process timed out`));
     }, 15_000);
     child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
+    child.stderr.resume();
     child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
     child.on('error', err => { clearTimeout(timer); reject(err); });
     child.once('close', code => {
       clearTimeout(timer);
-      resolve({ code, stdout, stderr });
+      resolve({ code, stdout });
     });
     child.stdin.end(stdinPayload);
   });
@@ -290,7 +286,7 @@ test('install.mjs --antigravity installs plugin & sidecar without touching confi
     JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'ag-pinned-state-conv' }),
     { cwd: pluginDir, env: hookEnv },
   );
-  assert.equal(hookResult.code, 0, hookResult.stderr);
+  assert.equal(hookResult.code, 0);
   assert.equal(hookResult.stdout, '{}\n');
 
   // PreToolUse with --event=PreToolUse MUST emit empty stdout "" (never `{}\n`) while recording caller state.
@@ -307,7 +303,7 @@ test('install.mjs --antigravity installs plugin & sidecar without touching confi
     }),
     { cwd: pluginDir, env: hookEnv, args: ['--event=PreToolUse'] },
   );
-  assert.equal(ptuHookResult.code, 0, ptuHookResult.stderr);
+  assert.equal(ptuHookResult.code, 0);
   assert.equal(ptuHookResult.stdout, '');
 
   const callersDir = path.join(pinnedStateDir, 'antigravity-callers');
@@ -370,7 +366,7 @@ test('Antigravity upgrade/re-install is idempotent and failure rolls back both p
           return '[]';
         },
       }),
-      /simulated claude install failure/,
+      /claude plugin install failed/,
     );
     assert.equal(fs.existsSync(pluginDir), false, 'fresh Antigravity plugin must be rolled back on failure');
     assert.equal(fs.existsSync(path.dirname(pluginDir)), false, 'newly created empty plugins/ dir must be removed on rollback');
@@ -422,7 +418,7 @@ test('Antigravity upgrade/re-install is idempotent and failure rolls back both p
           return '[]';
         },
       }),
-      /simulated upgrade failure/,
+      /claude plugin install failed/,
     );
     assert.equal(fs.existsSync(path.join(first.antigravityDestination, 'plugin.json')), true, 'prior Antigravity plugin must remain intact');
     assert.equal(fs.readFileSync(first.antigravitySidecarPath, 'utf8'), priorSidecar, 'prior sidecar.json must be restored on rollback');
@@ -926,7 +922,7 @@ test('In-place rollback restores prior Antigravity version and removes newly add
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
       }),
-      error => /simulated claude install failure/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     unhook();
 
@@ -1114,10 +1110,148 @@ test('Mid-sync per-file persistent EBUSY rolls back partial writes cleanly, and 
     // Retry must report predecessor recovery pointing to preservedBackup (checked BEFORE stageKind!).
     await assert.rejects(
       main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not invoke CLIs'); } }),
-      error => error.message.includes(preservedBackup) && /did not finish cleanly/i.test(error.message),
+      error => error.message.includes(path.basename(preservedBackup)) && !error.message.includes(homeDir) && /did not finish cleanly/i.test(error.message),
     );
   }
 });
+
+function busyStageFixture(t, { fileTimeoutMs = 0, fresh = false, ...prior }) {
+  const { homeDir } = installerFixture(t);
+  const install = () => prepareInstallation({
+    homeDir, env: {}, log() {}, codex: false, claude: false, antigravity: true,
+    liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs },
+  });
+  const busy = () => { throw Object.assign(new Error('simulated sharing lock'), { code: 'EBUSY' }); };
+  const destination = path.join(homeDir, '.gemini', 'config', 'plugins', PLUGIN_NAME);
+  if (fresh) {
+    fs.mkdirSync(destination, { recursive: true });
+    hookFs(t, 'rmdirSync', rmdir => (dir, opts) => dir === destination ? busy() : rmdir(dir, opts));
+  } else {
+    install();
+    seedPriorAntigravityRelease(destination, { version: '1.0.0', ...prior });
+  }
+  let rename = fs.renameSync;
+  hookFs(t, 'renameSync', () => (from, to) => from === destination ? busy() : rename(from, to));
+  return { homeDir, destination, install, busy, onRename(wrap) { rename = wrap(rename); } };
+}
+
+test('Busy stage rollback preserves unrelated files created during publication and reports incomplete recovery', t => {
+  const { destination, install, busy, onRename } = busyStageFixture(t, {
+    extraEdits: { 'README.md': 'prior', 'scripts/mcp.mjs': 'prior' },
+  });
+  const notes = path.join(destination, 'notes.txt');
+  const first = path.join(destination, 'README.md');
+  let blocked = false;
+  onRename(rename => (from, to) => {
+    if (to === path.join(destination, 'scripts', 'mcp.mjs')) {
+      blocked = true;
+      busy();
+    }
+    rename(from, to);
+    if (!blocked && to === first) fs.writeFileSync(notes, 'private notes');
+  });
+  let failure;
+  try { install(); } catch (error) { failure = error; }
+  assert.ok(blocked);
+  assert.ok(fs.existsSync(notes), 'unrelated notes were deleted');
+  assert.equal(fs.readFileSync(notes, 'utf8'), 'private notes');
+  assert.equal(fs.readFileSync(first, 'utf8'), 'prior');
+  assert.match(failure?.message, /Rollback could not finish/);
+});
+
+test('Busy stage rollback does not overwrite concurrent edits to a newly published file', t => {
+  const { destination, install, busy, onRename } = busyStageFixture(t, {
+    extraEdits: { 'README.md': 'prior', 'scripts/mcp.mjs': 'prior' },
+  });
+  const edited = path.join(destination, 'README.md');
+  onRename(rename => (from, to) => {
+    if (to === path.join(destination, 'scripts', 'mcp.mjs')) {
+      fs.writeFileSync(edited, 'concurrent edit');
+      busy();
+    }
+    return rename(from, to);
+  });
+  assert.throws(install, /Rollback could not finish/);
+  assert.equal(fs.readFileSync(edited, 'utf8'), 'concurrent edit');
+});
+
+test('Busy stage keeps files created after backup and same-size edits made during an unlink retry', t => {
+  const { destination, install, busy } = busyStageFixture(t, {
+    fileTimeoutMs: 2000, staleFiles: { 'lib/obsolete.mjs': 'prior' },
+  });
+  const stale = path.join(destination, 'lib', 'obsolete.mjs');
+  const notes = path.join(destination, 'notes.txt');
+  hookFs(t, 'copyFileSync', copy => (from, to, flags) => {
+    copy(from, to, flags);
+    if (from === path.join(destination, '.bridge-installed')) fs.writeFileSync(notes, 'private notes');
+  });
+  let edited = false;
+  hookFs(t, 'unlinkSync', unlink => file => {
+    if (!edited && file === stale) {
+      edited = true;
+      fs.writeFileSync(stale, 'edits');
+      busy();
+    }
+    return unlink(file);
+  });
+  assert.throws(install, /Rollback could not finish/);
+  assert.equal(fs.readFileSync(stale, 'utf8'), 'edits');
+  assert.equal(fs.readFileSync(notes, 'utf8'), 'private notes');
+});
+
+test('Busy stage cleanup on fresh install keeps a file created by another writer', t => {
+  const { destination, install, busy, onRename } = busyStageFixture(t, { fresh: true });
+  const notes = path.join(destination, 'notes.txt');
+  const first = path.join(destination, 'README.md');
+  onRename(rename => (from, to) => {
+    if (to === path.join(destination, 'scripts', 'mcp.mjs')) busy();
+    rename(from, to);
+    if (to === first) fs.writeFileSync(notes, 'private notes');
+  });
+  assert.throws(install, /Cleanup could not finish/);
+  assert.equal(fs.readFileSync(notes, 'utf8'), 'private notes');
+  assert.equal(fs.existsSync(first), false);
+});
+
+for (const operation of ['publish', 'restore', 'unlink']) {
+  test('Busy stage rechecks ancestors before retrying ' + operation, t => {
+    const removing = operation === 'unlink';
+    const targetName = removing ? 'obsolete.mjs' : 'bridge-service.mjs';
+    const { destination, homeDir, install, busy, onRename } = busyStageFixture(t, {
+      fileTimeoutMs: 2000,
+      extraEdits: { 'lib/bridge-service.mjs': 'prior', 'scripts/mcp.mjs': 'prior' },
+      staleFiles: { 'lib/obsolete.mjs': 'prior' },
+    });
+    const lib = path.join(destination, 'lib');
+    const target = path.join(lib, targetName);
+    const outside = path.join(homeDir, 'separate');
+    const outsideFile = path.join(outside, targetName);
+    let expected, restoring = false;
+    const swap = () => {
+      expected = fs.readFileSync(target);
+      fs.mkdirSync(outside);
+      fs.writeFileSync(outsideFile, expected);
+      fs.renameSync(lib, path.join(homeDir, 'original-lib'));
+      fs.symlinkSync(outside, lib, process.platform === 'win32' ? 'junction' : 'dir');
+      busy();
+    };
+    onRename(rename => (from, to) => {
+      if (operation === 'restore' && to === path.join(destination, 'scripts', 'mcp.mjs')) {
+        restoring = true;
+        throw new Error('forced rollback');
+      }
+      if (!removing && !expected && to === target && (operation === 'publish' || restoring)) swap();
+      return rename(from, to);
+    });
+    hookFs(t, 'unlinkSync', unlink => file => {
+      if (removing && !expected && file === target) swap();
+      return unlink(file);
+    });
+    assert.throws(install, /symbolic link|Rollback could not finish/);
+    assert.ok(expected);
+    assert.ok(fs.existsSync(outsideFile) && fs.readFileSync(outsideFile).equals(expected), 'retry crossed the swapped ancestor');
+  });
+}
 
 test('Cross-version Antigravity backup pruning keeps only the single newest predecessor while preserving locally edited backups untouched', async t => {
   const { homeDir } = installerFixture(t);
@@ -1267,7 +1401,7 @@ test('R1 P1-2: locked empty obsolete subdir survives rollback and next upgrade, 
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
       }),
-      error => /simulated claude install failure/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     assert.equal(fs.existsSync(path.join(lockedSubdir, 'old.mjs')), true, 'rollback must restore prior stale file');
     assert.equal(antigravityStageKind(agDestination), 'owned');
@@ -1351,7 +1485,7 @@ test('R1 P1-2: locked empty obsolete subdir survives rollback and next upgrade, 
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
       }),
-      error => /simulated claude fresh failure/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     assert.equal(fs.existsSync(agDestination), true, 'locked empty root destination survived rollback');
     assert.deepEqual(fs.readdirSync(agDestination), [], 'all files must have been removed from locked empty root');
@@ -1421,7 +1555,7 @@ test('R1 P1-3: case-only file and directory renames survive syncStageInPlace and
       },
       liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
     }),
-    error => /simulated claude failure for case rollback/.test(error.message) && !/Rollback could not finish/.test(error.message),
+    error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
   );
   const libEntriesAfterRollback = fs.readdirSync(path.join(agDestination, 'lib'));
   const providerEntriesAfterRollback = fs.readdirSync(path.join(agDestination, 'lib', 'providers'));
@@ -1512,7 +1646,7 @@ test('R1 P2-1: normalizeWindowsDevicePath and releaseOwnCwd handle Windows 8.3 s
       ],
       { cwd: hooksDir, encoding: 'utf8', windowsHide: true },
     );
-    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.status, 0);
     assert.equal(child.stdout.toLowerCase(), expectedDriveRoot.toLowerCase());
   }
 });
@@ -1550,7 +1684,7 @@ test('R1 P2-2: post-restore backupDirectory lock in undoInPlace does not falsely
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
       }),
-      error => /simulated claude rollback error/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     unhookRm();
     unhookRename();
@@ -1728,7 +1862,7 @@ test('R2 P1-1: renameCaseChangedDirs remaps destTree.files and destTree.dirs so 
       },
       liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
     }),
-    error => /simulated claude failure for case remap rollback/.test(error.message) && !/Rollback could not finish/.test(error.message),
+    error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
   );
   assert.equal(fs.readdirSync(path.join(agDestination, 'lib', 'providers')).includes('Antigravity'), true);
   assert.equal(fs.existsSync(path.join(agDestination, 'lib', 'providers', 'Antigravity', 'stale-in-case-dir.mjs')), true);
@@ -1833,7 +1967,7 @@ test('R2 P1-2: transient sharing errors on agTemporary rmSync are retried across
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 500 },
       }),
-      error => /simulated claude failure for undoInPlace rmSync retry/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     unhookRm();
     unhookRename();
@@ -1875,7 +2009,7 @@ test('R2 P1-2: transient sharing errors on agTemporary rmSync are retried across
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 500 },
       }),
-      error => /simulated claude failure for atomic undo rmSync retry/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     unhookRm();
 
@@ -1899,7 +2033,7 @@ test('R2 P1-3: Antigravity install lock is deferred past read-only preflights an
           return '[]';
         },
       }),
-      /claude CLI missing/,
+      /claude --version failed/,
     );
     assert.equal(fs.existsSync(path.join(homeDir, '.gemini')), false, 'failed claude --version preflight must not create ~/.gemini');
     const allPrepared = await main(['--all', '--prepare-only'], {
@@ -1945,7 +2079,7 @@ test('R2 P1-3: Antigravity install lock is deferred past read-only preflights an
           return '[]';
         },
       }),
-      /simulated fresh claude install failure/,
+      /claude plugin install failed/,
     );
     assert.equal(fs.existsSync(path.join(homeDir, '.gemini', 'config')), false, 'rollback must remove newly created ~/.gemini/config');
     assert.equal(fs.existsSync(path.join(homeDir, '.gemini')), false, 'rollback must remove newly created empty ~/.gemini');
@@ -1975,7 +2109,7 @@ test('R2 P1-3: Antigravity install lock is deferred past read-only preflights an
           return '[]';
         },
       }),
-      /simulated rollback with preexisting \.gemini/,
+      /claude plugin install failed/,
     );
     assert.equal(fs.existsSync(path.join(geminiDir, 'config')), false, 'newly created ~/.gemini/config must be removed');
     assert.equal(fs.readFileSync(keepFile, 'utf8'), 'preserve me\n', 'preexisting ~/.gemini contents must be preserved');
@@ -1990,7 +2124,7 @@ test('R2 P1-3: Antigravity install lock is deferred past read-only preflights an
     fs.writeFileSync(path.join(agLockDir, 'state.lock.recovery'), JSON.stringify({ pid: 2_147_483_647, token: 'dead-ag-rec' }));
     await assert.rejects(
       main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not invoke CLIs'); } }),
-      error => error.message.includes(agLockDir) && /left by an installer that stopped/.test(error.message),
+      error => error.message.includes(path.basename(agLockDir)) && !error.message.includes(homeDir) && /left by an installer that stopped/.test(error.message),
     );
     assert.equal(fs.existsSync(path.join(agLockDir, 'state.lock')), true, 'lock guard must never be auto-broken');
   }
@@ -2030,7 +2164,7 @@ test('R2 P2-4: removeStageInPlace unlinks manifests in reverse order first, then
         },
         liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
       }),
-      error => /simulated fresh rollback for unlink order/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
     unhookUnlink();
     unhookRename();

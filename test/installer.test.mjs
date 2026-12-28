@@ -63,11 +63,10 @@ async function probeMcpStartup(server, cwd, env) {
   const child = spawn(server.command, server.args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   return await new Promise((resolve, reject) => {
     let buffer = '';
-    let stderr = '';
     let initialize;
     let tools;
     let settled = false;
-    const timeout = setTimeout(() => finish(new Error(`Staged MCP startup timed out: ${stderr}`)), 10_000);
+    const timeout = setTimeout(() => finish(new Error(`Staged MCP startup timed out`)), 10_000);
     function finish(error) {
       if (settled) return;
       settled = true;
@@ -79,8 +78,7 @@ async function probeMcpStartup(server, cwd, env) {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
     }
     child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-20_000); });
+    child.stderr.resume();
     child.on('error', finish);
     child.stdin.on('error', finish);
     child.once('spawn', () => send({ id: 1, method: 'initialize', params: {
@@ -108,8 +106,8 @@ async function probeMcpStartup(server, cwd, env) {
       }
     });
     child.once('close', code => {
-      if (code !== 0) finish(new Error(`Staged MCP exited with ${code}: ${stderr}`));
-      else if (!initialize || !Array.isArray(tools)) finish(new Error(`Staged MCP exited without completing initialization and tools/list: ${stderr}`));
+      if (code !== 0) finish(new Error(`Staged MCP exited with ${code}`));
+      else if (!initialize || !Array.isArray(tools)) finish(new Error(`Staged MCP exited without completing initialization and tools/list`));
       else finish();
     });
   });
@@ -159,7 +157,7 @@ test('failed installations do not prune any older backups', async t => {
     await t.test(failure, async sub => {
       const { homeDir, destination, stagedBackups, marketplaceBackups } = backupFixture(sub);
       const options = installationOptions(homeDir);
-      let expected = /simulated installation failure/;
+      let expected = failure === 'codex' ? /codex --version failed/ : /claude plugin install failed/;
       if (failure === 'staging') {
         fs.writeFileSync(path.join(destination, '.codex-plugin', 'plugin.json'), '{"name":"another-plugin"}');
         expected = /belongs to another/;
@@ -730,7 +728,7 @@ test('primary staging finally and undoStage retry transient sharing errors when 
             return '[]';
           },
         }),
-        error => /simulated claude install refusal for primary undoStage retry/.test(error.message) && !/Rollback could not finish/.test(error.message),
+        error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
       );
     } finally {
       fs.rmSync = remove;

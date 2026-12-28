@@ -224,7 +224,7 @@ test('A08: after a lost reply, checking absent, incomplete or unresolved history
   const h = await live(); await h.choose('a'); type(h, 'Exact text');
   h.node('composer').dispatch('submit'); await flush();
   const send = h.requests('panel_send').at(-1); const args = send.message.params.arguments;
-  assert.deepEqual(Object.keys(args).sort(), ['message', 'message_id', 'session_id']); assert.equal(args.session_id, 'a'); assert.equal(args.message, 'Exact text');
+  assert.deepEqual(Object.keys(args).sort(), ['expected_owner_thread_id', 'message', 'message_id', 'session_id']); assert.equal(args.session_id, 'a'); assert.equal(args.message, 'Exact text');
   h.emit({ jsonrpc: '2.0', id: send.message.id, result: { isError: true, content: [{ type: 'text', text: 'Transport ended.' }] } }); await flush();
   h.reply(h.requests('panel_history').at(-1), { session_id: 'a', messages: [], has_more: false, next_cursor: null, warnings: [] }); await flush();
   assert.equal(h.uuidCount(), 1); assert.equal(h.node('send').disabled, true);
@@ -305,7 +305,7 @@ test('Codex notice retry is explicit and available only after definitive failure
   ]);
   const buttons = descendants(h.node('timeline')).filter(node => node.textContent === 'Post the copy again'); assert.equal(buttons.length, 1);
   assert.equal(h.requests('panel_retry_notice').length, 0); buttons[0].dispatch('click'); buttons[0].dispatch('click'); await flush();
-  const retry = h.requests('panel_retry_notice').at(-1); assert.deepEqual(retry.message.params.arguments, { session_id: 'a', message_id: 'safe' });
+  const retry = h.requests('panel_retry_notice').at(-1); assert.deepEqual(retry.message.params.arguments, { expected_owner_thread_id: panel.owner_thread_id, session_id: 'a', message_id: 'safe' });
   assert.equal(h.requests('panel_retry_notice').length, 1); assert.equal(h.requests('panel_send').length, 0);
   h.reply(retry, { delivery: delivery('safe', 'Already delivered to Claude.', { manual: true }), manual: true, notice_status: 'submitted', notice_retryable: false }); await flush();
   assert.ok(texts(h, 'notice-detail').includes('Copy posted in this Codex chat'));
@@ -352,6 +352,30 @@ test('manual receipts must match both endpoints and the exact message for sends 
   assert.match(h.node('timeline').textContent, /unknown result/);
   assert.doesNotMatch(h.node('timeline').textContent, /Copy posted/);
   assert.equal(h.requests('panel_send').length, 0);
+});
+
+test('a per-call owner mismatch freezes history paging, sends and notice retries before the next poll', async () => {
+  for (const name of ['panel_history', 'panel_send', 'panel_retry_notice']) {
+    const h = await live();
+    await h.choose('a', [record('copy', 'Original', { manual: true, notice_status: 'failed', notice_retryable: true })],
+      { has_more: true, next_cursor: 'older' });
+    assert.equal(h.requests('panel_history')[0].message.params.arguments.expected_owner_thread_id, panel.owner_thread_id);
+    type(h, 'Keep draft');
+    if (name === 'panel_send') h.node('composer').dispatch('submit');
+    else timelineButton(h, name === 'panel_history' ? 'Load earlier messages' : 'Post the copy again').dispatch('click');
+    await flush();
+    const call = h.requests(name).at(-1);
+    assert.equal(call.message.params.arguments.expected_owner_thread_id, panel.owner_thread_id);
+    h.result(call, errorResult('Changed.', { delivered: false, reason: 'caller_changed', retry: 'after_fix' }));
+    await flush();
+    assert.match(h.node('connection-error').textContent, /context changed/);
+    assert.equal(h.node('message').value, 'Keep draft');
+    assert.equal(h.node('message').readOnly, true);
+    assert.equal(h.node('send').disabled, true);
+    const count = h.outgoing.length;
+    h.intervals[0](); h.node('composer').dispatch('submit'); await flush();
+    assert.equal(h.outgoing.length, count);
+  }
 });
 
 test('owner-context changes disable sending, and demo never calls a real host', async () => {
@@ -523,7 +547,26 @@ test('R5G03: a 1.0 server\'s untyped failed send is inspect-only; Check again re
   assert.equal(modern.node('alert-text').textContent, 'Not sent. The send was cancelled before anything was written. Send again. The draft is kept.');
   assert.ok(timelineButton(modern, 'Retry this text'));
   modern.node('message').dispatch('keydown', { key: 'Enter', ctrlKey: true }); await flush();
-  assert.deepEqual(modern.requests('panel_send').at(-1).message.params.arguments, { session_id: 'a', message: 'Again', message_id: sent, retry_failed: true });
+  assert.deepEqual(modern.requests('panel_send').at(-1).message.params.arguments, { expected_owner_thread_id: panel.owner_thread_id, session_id: 'a', message: 'Again', message_id: sent, retry_failed: true });
+});
+
+test('late definitive replies release only their frozen send and preserve a newer draft', async () => {
+  for (const [result, edit] of [['busy', false], ['sent', false], ['sent', true]]) {
+    const values = new Map(), storage = { getItem: k => values.get(k) ?? null, setItem: (k, v) => values.set(k, v), removeItem: k => values.delete(k) };
+    const h = await live(harness('', { storage })); await h.choose('a'); type(h, 'Original');
+    h.node('composer').dispatch('submit'); await flush();
+    const send = h.requests('panel_send').at(-1), id = send.message.params.arguments.message_id;
+    if (edit) type(h, 'New draft');
+    await h.choose('b'); type(h, 'Other pending'); h.node('composer').dispatch('submit'); await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { owner: 'other' }) });
+    if (result === 'busy') h.result(send, errorResult('Busy.', { delivered: false, reason: 'server_busy', retry: 'same_id' }));
+    else h.reply(send, { delivery: delivery(id, 'Original', { manual: true }), manual: true, notice_status: 'submitted' });
+    await flush();
+    const back = await live(harness('', { storage })); await back.choose('a');
+    assert.equal(back.node('message').value, edit ? 'New draft' : result === 'busy' ? 'Original' : '');
+    type(back, 'Unrelated'); assert.equal(back.node('send').disabled, false);
+    await back.choose('b'); assert.equal(back.node('message').value, 'Other pending'); assert.equal(back.node('send').disabled, true);
+  }
 });
 
 test('R5G03: a send frozen by an owner change before its 1.0 failed reply reopens unconfirmed, never as "Not sent"', async () => {
@@ -638,6 +681,39 @@ test('C3 handoff: the panel follows the catalog continuation, offers more archiv
   assert.equal(h.node('chat-list').children.some(node => node.dataset.sessionId === 'd'), false);
 });
 
+test('an explicit refresh during a quiet poll runs once after it and surfaces errors', async () => {
+  const h = await live();
+  h.intervals[0](); await flush();
+  const poll = h.requests('bridge_panel').at(-1);
+  h.node('refresh').dispatch('click'); h.node('refresh').dispatch('click'); await flush();
+  assert.equal(h.requests('bridge_panel').length, 1);
+  h.result(poll, launcher()); await flush();
+  assert.equal(h.requests('bridge_panel').length, 2);
+  h.result(h.requests('bridge_panel').at(-1), errorResult('Refresh failed.', { delivered: false, reason: 'server_busy', retry: 'same_id' }));
+  await flush();
+  assert.match(h.node('connection-error').textContent, /Refresh failed/);
+  assert.equal(h.requests('bridge_panel').length, 2);
+});
+
+test('verified prefixes remain visible before a history gap and retry the same cursor without granting notice actions', async () => {
+  const h = await live(), latest = record('new', 'Latest'), earlier = record('old', 'Earlier',
+    { manual: true, notice_status: 'failed', notice_retryable: true });
+  const shown = () => bubbles(h).map(node => node.textContent);
+  await h.choose('a', [latest], { incomplete: true });
+  assert.deepEqual(shown(), ['Latest']); assert.match(h.node('alert-text').textContent, /could not be read/);
+  alertButton(h, 'Retry').dispatch('click'); await flush();
+  h.reply(h.requests('panel_history').at(-1), { session_id: 'a', messages: [latest], has_more: true, next_cursor: 'p2' }); await flush();
+  timelineButton(h, 'Load earlier messages').dispatch('click'); await flush();
+  h.reply(h.requests('panel_history').at(-1), { session_id: 'a', messages: [earlier], incomplete: true, has_more: true, next_cursor: 'p2' }); await flush();
+  assert.deepEqual(shown(), ['Earlier', 'Latest']); assert.equal(timelineButton(h, 'Post the copy again'), undefined);
+  timelineButton(h, 'Retry earlier messages').dispatch('click'); await flush();
+  const retry = h.requests('panel_history').at(-1);
+  assert.equal(retry.message.params.arguments.cursor, 'p2');
+  h.reply(retry, { session_id: 'a', messages: [record('gap', 'Recovered'), earlier], has_more: false, next_cursor: null }); await flush();
+  assert.deepEqual(shown(), ['Recovered', 'Earlier', 'Latest']);
+  assert.ok(timelineButton(h, 'Post the copy again'));
+});
+
 test('C3 handoff: an unread history page keeps the shown rows and the older-page position, and Retry asks again', async () => {
   const h = await live();
   await h.choose('a', [record('one', 'One'), record('two', 'Two', { created_at: 2000 })], { has_more: true, next_cursor: 'p2' });
@@ -673,7 +749,7 @@ test('C3 handoff and Q04: each owner-copy state has its own line, and only a saf
   const buttons = descendants(h.node('timeline')).filter(node => node.tagName === 'button').map(node => node.textContent);
   assert.deepEqual(buttons, ['Post the copy now', 'Post the copy again']);
   descendants(h.node('timeline')).find(node => node.textContent === 'Post the copy now').dispatch('click'); await flush();
-  const retry = h.requests('panel_retry_notice').at(-1); assert.deepEqual(retry.message.params.arguments, { session_id: 'a', message_id: 'stopped' });
+  const retry = h.requests('panel_retry_notice').at(-1); assert.deepEqual(retry.message.params.arguments, { expected_owner_thread_id: panel.owner_thread_id, session_id: 'a', message_id: 'stopped' });
   h.reply(retry, { delivery: delivery('stopped', 'Sender stopped', { manual: true }), manual: true, notice_status: 'submitted', notice_retryable: false,
     notice_outcome: { delivered: true, retry: 'no', reason: 'settlement_failed' } }); await flush();
   assert.equal(lines()[1], 'Copy posted in this Codex chat; the bridge could not record that. Do not post it again.');
@@ -727,7 +803,7 @@ test('PN04/CA01/EC03: retry the refused revision under its ID, keep the edited d
   h.reply(send,{delivery:delivery(id,'First',{status:'failed'}),manual:true,notice_status:'pending',outcome:{delivered:false,retry:'after_fix',reason:'identity_check_unavailable'}}); await flush();
   assert.ok(bubbles(h).some(n=>n.textContent==='First')); assert.match(h.node('timeline').textContent,/process-query access/);
   timelineButton(h,'Retry this text').dispatch('click'); await flush(); const retry=h.requests('panel_send').at(-1);
-  assert.deepEqual(retry.message.params.arguments,{session_id:'a',message:'First',message_id:id,retry_failed:true});
+  assert.deepEqual(retry.message.params.arguments, { expected_owner_thread_id: panel.owner_thread_id, session_id:'a',message:'First',message_id:id,retry_failed:true});
   h.reply(retry,{delivery:delivery(id,'First'),manual:true,notice_status:'submitted',outcome:{delivered:true,retry:'no',reason:'submitted'}}); await flush();
   assert.equal(h.node('message').value,'Different draft'); h.node('composer').dispatch('submit'); await flush(); assert.notEqual(h.requests('panel_send').at(-1).message.params.arguments.message_id,id);
 });
@@ -790,7 +866,7 @@ test('PN03/SP06: exact history can authorize only the owner copy and the next fa
   h.reply(h.requests('panel_history').at(-1), { session_id: 'a', messages: [record(id, 'Try once', { manual: true, notice_status: 'pending', notice_retryable: true })] }); await flush();
   assert.match(h.node('timeline').textContent, /Copy not posted.*Restore write access/);
   timelineButton(h, 'Post the copy now').dispatch('click'); await flush();
-  const retry = h.requests('panel_retry_notice').at(-1); assert.deepEqual(retry.message.params.arguments, { session_id: 'a', message_id: id });
+  const retry = h.requests('panel_retry_notice').at(-1); assert.deepEqual(retry.message.params.arguments, { expected_owner_thread_id: panel.owner_thread_id, session_id: 'a', message_id: id });
   h.reply(retry, reply('protocol_incompatible', true, 'failed')); await flush();
   assert.match(h.node('timeline').textContent, /Copy not posted.*target-host support/); assert.ok(timelineButton(h, 'Post the copy again')); assert.equal(h.requests('panel_send').length, 1);
 });
@@ -921,7 +997,7 @@ test('unified multi-provider panel supports Claude, Antigravity, and a synthetic
   const findRow = (app, id) => h.node('chat-list').children.find(n => n.dataset.app === app && n.dataset.sessionId === id);
   findRow('claude', 'shared-id').dispatch('click'); await flush();
   const clHistReq = h.requests('panel_history').at(-1);
-  assert.deepEqual(clHistReq.message.params.arguments, { session_id: 'shared-id', limit: 100, history_order: 'commit' });
+  assert.deepEqual(clHistReq.message.params.arguments, { expected_owner_thread_id: panel.owner_thread_id, session_id: 'shared-id', limit: 100, history_order: 'commit' });
   h.reply(clHistReq, { app: 'claude', session_id: 'shared-id', messages: [], has_more: false, next_cursor: null, warnings: [] }); await flush();
   type(h, 'Claude-only draft');
 
@@ -931,7 +1007,7 @@ test('unified multi-provider panel supports Claude, Antigravity, and a synthetic
   assert.equal(h.node('message').placeholder, 'Message to Antigravity…');
   assert.equal(h.node('composer-dest').textContent, 'To “AG Shared” in Antigravity');
   const agHistReq = h.requests('panel_history').at(-1);
-  assert.deepEqual(agHistReq.message.params.arguments, { app: 'antigravity', session_id: 'shared-id', limit: 100, history_order: 'commit' });
+  assert.deepEqual(agHistReq.message.params.arguments, { expected_owner_thread_id: panel.owner_thread_id, app: 'antigravity', session_id: 'shared-id', limit: 100, history_order: 'commit' });
   // Cross-app history reply (wrong app for same session_id) is rejected!
   h.reply(agHistReq, { app: 'claude', session_id: 'shared-id', messages: [record('wrong', 'Leaked Claude text')], has_more: false, next_cursor: null, warnings: [] }); await flush();
   assert.match(h.node('alert-text').textContent, /belongs to another conversation/);
@@ -971,7 +1047,7 @@ test('unified multi-provider panel supports Claude, Antigravity, and a synthetic
   // Notice retry passes app:'antigravity'.
   timelineButton(h, 'Post the copy again').dispatch('click'); await flush();
   const agRetry = h.requests('panel_retry_notice').at(-1);
-  assert.deepEqual(agRetry.message.params.arguments, { app: 'antigravity', session_id: 'shared-id', message_id: agSendId });
+  assert.deepEqual(agRetry.message.params.arguments, { expected_owner_thread_id: panel.owner_thread_id, app: 'antigravity', session_id: 'shared-id', message_id: agSendId });
 
   // Provider reason_override renders Antigravity-specific route_unavailable guidance.
   type(h, 'Will hit route_unavailable');
@@ -1411,6 +1487,7 @@ test('C4-P1#6: transient pre-ledger refusal during retry preserves prior.recorde
   await flush();
   const second = h.requests('panel_send').at(-1);
   assert.deepEqual(second.message.params.arguments, {
+    expected_owner_thread_id: panel.owner_thread_id,
     session_id: 'a',
     message: 'Retry through busy',
     message_id: id,
@@ -1424,6 +1501,7 @@ test('C4-P1#6: transient pre-ledger refusal during retry preserves prior.recorde
   await flush();
   const third = h.requests('panel_send').at(-1);
   assert.deepEqual(third.message.params.arguments, {
+    expected_owner_thread_id: panel.owner_thread_id,
     session_id: 'a',
     message: 'Retry through busy',
     message_id: id,

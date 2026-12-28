@@ -211,6 +211,43 @@ test('ST02: a damaged detached manual body blocks only its interval; repair resu
   }
 });
 
+test('Windows detached body retries yield, respect cancellation and share one budget across a history page',
+  { skip: process.platform !== 'win32' }, async t => {
+    const f = await setup(t), first = f.row('first'), file = f.body(keyFor(first));
+    fs.writeFileSync(file, asJson({ schemaVersion: 1, owner_thread_id: f.paths.threadId, fingerprint: first.fingerprint, message: first.message }));
+    const denied = new Set();
+    for (let i = 0; i < 60; i++) {
+      const { message, ...row } = i ? f.row('other-' + i) : first;
+      f.records[keyFor(row)] = row;
+      if (i) denied.add(f.body(keyFor(row)));
+    }
+    fs.writeFileSync(f.paths.file, asJson(f.ledger));
+    const open = fs.openSync, stat = fs.lstatSync, cancel = new AbortController();
+    let attempts = 0, later = 0, blocking = 0, transient = false;
+    t.mock.method(Atomics, 'wait', () => { blocking++; throw new Error('Synchronous sharing wait'); });
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      if (target === file && (++attempts === 1 || !transient)) {
+        if (!cancel.signal.aborted) queueMicrotask(() => cancel.abort());
+        throw Object.assign(new Error('Busy'), { code: 'EACCES' });
+      }
+      return open(target, ...args);
+    });
+    t.mock.method(fs, 'lstatSync', (target, ...args) => {
+      if (denied.has(target)) { later++; throw Object.assign(new Error('Busy'), { code: 'EPERM' }); }
+      return stat(target, ...args);
+    });
+    const page = signal => readManualPage({ stateDir: f.paths.state, threadId: f.paths.threadId, sessionId: f.sessionId, signal });
+    await assert.rejects(page(cancel.signal), { code: 'ABORT_ERR' });
+    assert.deepEqual([attempts, later, blocking], [1, 0, 0]);
+    attempts = 0;
+    const gap = await f.conversation({ limit: 1 });
+    assert.equal(gap.incomplete, true); assert.deepEqual(gap.messages, []);
+    assert.ok(attempts > 1); assert.equal(later, denied.size);
+    attempts = 0; transient = true; denied.clear();
+    assert.equal((await page())[0].message, first.message);
+    assert.deepEqual([attempts, blocking], [2, 0]);
+  });
+
 test('Windows sharing retries cover the first ledger probe and cancellable overflow index reads',
   { skip: process.platform !== 'win32' }, async t => {
     const f = await setup(t);

@@ -34,7 +34,7 @@ test('default shared state location is independent of the project working direct
   const script = `import { defaultStateDir } from ${JSON.stringify(moduleUrl)}; process.stdout.write(defaultStateDir({ homeDir: process.argv[1], env: {} }));`;
   for (const cwd of [setup.cwd, otherCwd]) {
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, homeDir], { cwd, encoding: 'utf8', windowsHide: true });
-    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.status, 0);
     assert.equal(result.stdout, defaultStateDir({ homeDir, env: {} }));
   }
 });

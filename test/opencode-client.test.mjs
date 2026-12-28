@@ -408,6 +408,26 @@ test('security H2 & L10d: listOpenCodeSessions and sendOpenCodePrompt abort stal
   assert.equal(promptHits, beforeHits);
 });
 
+test('OpenCode POST timeout before connection leaves the message safe to retry', async t => {
+  const stub = await startOpenCodeStub(t, (_req, res) => {
+    res.end(JSON.stringify({ version: '2.5.0', pid: process.pid }));
+  });
+  let lookups = 0;
+  const opencode = {
+    url: stub.url.replace('127.0.0.1', 'localhost'),
+    lookup(_host, options, callback) {
+      if (++lookups > 1) return; // Hold the POST in DNS until the request times out.
+      const address = '127.0.0.1';
+      queueMicrotask(() => callback(null, options.all ? [{ address, family: 4 }] : address, 4));
+    },
+  };
+  await assert.rejects(sendOpenCodePrompt({
+    env: {}, opencode, sessionId: 'ses_pending', messageId: 'msg_pending', text: 'test', timeoutMs: 1500,
+  }), error => error.reason === 'route_unavailable' && error.deliveryUnknown === false);
+  assert.equal(lookups, 2);
+  assert.deepEqual(stub.requests.map(req => req.method), ['GET']);
+});
+
 test('Wave 1C: sendOpenCodePrompt classifies pre-connect ECONNREFUSED as route_unavailable (deliveryUnknown=false) and classifies 409/429 accurately', async t => {
   // 1. Pre-connect ECONNREFUSED between /api/info pre-check and POST /prompt must NOT burn message_id as delivery_unconfirmed!
   let restartServer;

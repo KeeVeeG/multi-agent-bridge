@@ -5,9 +5,9 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
-import { listMessages, repairSettlement, retainSettlement, saveJson } from '../lib/call-store.mjs';
+import { listMessages, lookupMessage, repairSettlement, retainSettlement, saveJson } from '../lib/call-store.mjs';
 import { defaultStateDir, ensureStateDirectory, legacyStatePaths } from '../lib/state-directory.mjs';
-import { allocateOrder, createSession, getSession, readSession, recordMessage, withStateLock } from '../lib/store.mjs';
+import { allocateOrder, createSession, finishMessage, getSession, readSession, recordMessage, withStateLock } from '../lib/store.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
 const lock = (_, run) => run();
@@ -64,6 +64,32 @@ test('malformed UTF-8 never becomes replacement text in a receipt or a history p
   const result = await page();
   assert.deepEqual([result.incomplete, result.messages.length], [true, 0]);
   assert.throws(() => readSession(session), { reason: 'state_unavailable' });
+});
+
+test('duplicate decoded keys cannot hide a submitted receipt in inline or worker reads', async t => {
+  const { owner, session, add, page } = await setup(t);
+  const { message } = add('saved');
+  finishMessage(session, message.id, { status: 'submitted', route: message.route }, { lock });
+  const state = readSession(session);
+  const [key] = Object.keys(state.messages);
+  const valid = JSON.stringify({ ...state, notes: [{ x: '":{\\}' }, { x: 2 }] });
+  const lookup = async () => lookupMessage({ stateDir: owner.stateDir, threadId: owner.threadId }, message);
+  for (const padding of ['', ' '.repeat(512 * 1024)]) {
+    for (const text of [
+      valid.slice(0, -1) + ',"messages":{}}',
+      valid.slice(0, -1) + ',"m\\u0065ssages" : {}}',
+      valid.replace('"messages":{', '"messages":{' + JSON.stringify(key) + ':{},'),
+      valid.replace('"status":"submitted"', '"status":"submitted","st\\u0061tus":"failed"'),
+    ]) {
+      fs.writeFileSync(session.stateFile, text + padding);
+      await assert.rejects(lookup(), { reason: 'state_unavailable' });
+      assert.throws(() => recordMessage(session, message, { peek: false, lock, order: 2 }), { reason: 'state_unavailable' });
+      assert.equal((await page()).incomplete, true);
+      assert.ok(fs.readFileSync(session.stateFile, 'utf8') === text + padding);
+    }
+    fs.writeFileSync(session.stateFile, valid + padding);
+    assert.equal((await lookup()).prior.status, 'submitted');
+  }
 });
 
 test('a malformed local route cannot hide a receipt behind a new host field or advance its cursor', async t => {

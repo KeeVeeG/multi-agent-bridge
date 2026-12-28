@@ -385,7 +385,7 @@ test('Chaos C2/H4 & Red-Team HIGH-1/HIGH-2: lock-free callers dir, atomic single
     stdin: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'conv-only-session' }),
     env: hookEnv,
   });
-  assert.equal(preInv.code, 0, preInv.stderr);
+  assert.equal(preInv.code, 0);
   assert.equal(fs.existsSync(path.join(fixture.stateDir, 'state.lock')), false, 'hooks must be completely lock-free');
 
   for (const toolName of ['send', 'list_deliveries']) {
@@ -446,7 +446,7 @@ test('Chaos C2/H4 & Red-Team HIGH-1/HIGH-2: lock-free callers dir, atomic single
   });
   assert.ok(Buffer.byteLength(largePayload, 'utf8') > 256 * 1024);
   const largeHook = await runNodeScript(hookScriptPath, { args: ['--event=PreToolUse'], stdin: largePayload, env: hookEnv });
-  assert.equal(largeHook.code, 0, largeHook.stderr);
+  assert.equal(largeHook.code, 0);
   assert.equal(largeHook.stdout, '');
   const resolvedLarge = await resolveAntigravityCaller({
     stateDir: fixture.stateDir,

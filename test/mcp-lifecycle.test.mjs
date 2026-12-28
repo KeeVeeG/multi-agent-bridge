@@ -295,7 +295,8 @@ test('invalid UTF-8 cannot build an unbounded error queue behind a blocked MCP r
     pending = signal;
     started.resolve();
     await held.promise;
-    return {};
+    beforeWrite(signal);
+    assert.fail('blocked send reached its write');
   }, { env: { MULTI_AGENT_BRIDGE_LOG: 'off', CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), randomUUID()) } });
   await client.initialize();
   client.write(send('pending'));
@@ -306,9 +307,13 @@ test('invalid UTF-8 cannot build an unbounded error queue behind a blocked MCP r
   client.input.write(Buffer.from([0xff, 10]));
   await turn();
   assert.equal(pending.reason?.code, 'BRIDGE_OUTPUT_BUSY');
+  assert.doesNotMatch(pending.reason.message, /retry/i);
   held.resolve();
   client.release();
   assert.equal((await client.response(null)).error.code, -32700);
+  const { result } = await client.response('pending');
+  assert.deepEqual(JSON.parse(result.content[1].text).outcome, outcome('server_busy'));
+  assert.match(result.content[0].text, /Message not sent.*Retry the same call/);
 });
 
 test('MCP shutdown tolerates a late output error while the final reply is still buffered', async t => {

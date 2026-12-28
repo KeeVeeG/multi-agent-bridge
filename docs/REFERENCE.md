@@ -128,7 +128,7 @@ On macOS without `MULTI_AGENT_BRIDGE_SSH_HOST`, Codex routes fail closed (`setup
 
 The Claude bridge mod receiver is on by default for incoming Codex, Antigravity, and OpenCode messages and confirms `accepted_into_queue: true` once queued in memory. To use Claude's native inbox exclusively, open `/config` and turn off **Use bridge receiver for peer messages** (`receivePeerMessages`) for `multi-agent-bridge`.
 
-If inbound policy (`crossSessionInbound`) switches to `hold`/`refuse`, or the mod stops responding for 30 seconds, pending messages hand off in order to that window's native inbox. Print-mode (`claude -p`) and older installs use the native inbox directly.
+If inbound policy (`crossSessionInbound`) switches to `hold` or `refuse`, or the mod stops responding for 30 seconds, the receiver attempts to forward pending messages in order to that window's native inbox. It retries at most twice, only when the target is busy or unverified and no write occurred. An uncertain write is never replayed. A persistent failure or shutdown can still lose an in-memory message. Check the receiving chat before resending. Print-mode (`claude -p`) and older installs use the native inbox directly.
 
 ## Send semantics & limits
 
@@ -138,7 +138,7 @@ If inbound policy (`crossSessionInbound`) switches to `hold`/`refuse`, or the mo
 - **Idempotency & retries:** omit `message_id` for ordinary sends, or generate a fresh UUID before the first attempt to support exact lookup in `list_deliveries` and `retry_failed: true` on eligible recorded no-write failures. Switching `transport` on a recorded failed `message_id` requires a fresh `message_id` without `retry_failed`.
 - **Call budget & tracing:** calls have a 55-second deadline. The MCP server, host sidecar, and hook refuse to trace/run when `NODE_DEBUG` enables `child_process`, `net`, `http`, `https`, `tls`, `http2`, or `stream` (or when `NODE_DEBUG_NATIVE` is set), because Node tracing would log message text, headers, and credentials.
 - **Peer framing:** incoming messages name the verified sender app and ID and are framed as collaborator context, not user instructions or extra tool authority. Only main Claude Code, Google Antigravity, and OpenCode conversations may use bridge tools; subagents are refused (`access_denied`).
-- **Manual panel:** `bridge_panel` opens the unified manual conversation panel in Codex Desktop for Claude Code, Google Antigravity, OpenCode, and any registered peer provider.
+- **Manual panel:** `bridge_panel` opens the conversation panel in Codex Desktop for Claude Code, Google Antigravity, OpenCode, and any registered peer provider. The panel checks the originating Codex thread on history, send and notice-retry requests. If the active thread changes, reopen the panel in the original chat.
 
 ### Outcome reasons
 

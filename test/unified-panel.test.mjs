@@ -326,6 +326,55 @@ test('panel_history for Antigravity joins both directions, skips peer-to-peer re
   }
 });
 
+test('panel calls from a stale launcher cannot read, reserve or dispatch under a new Desktop owner', async t => {
+  const peer = { app: 'antigravity', session_id: 'ag-owner' };
+  const f = await setupUnifiedPanelFixture(t, { withClaude: false, noticeFailure: 'schema',
+    antigravityConversations: new Map([[peer.session_id, { conversation_id: peer.session_id, title: 'Shared peer', status: 'idle' }]]) });
+  const other = 'owner-b', switched = { ...f.context, metadata: { 'x-codex-turn-metadata': { thread_id: other } } };
+  const original = { ...peer, message_id: 'original' };
+  const seed = await executeBridgeTool('panel_send', { ...original, message: 'Other history' }, switched);
+  assert.equal(seed.notice_retryable, true);
+  f.failureMode.current = null;
+  const panel = await executeBridgeTool('bridge_panel', {}, f.context);
+  const stale = { ...peer, expected_owner_thread_id: panel.owner_thread_id };
+  const records = threadId => readManualRecords({ stateDir: f.stateDir, threadId, app: peer.app });
+  const before = records(other);
+  await assert.rejects(executeBridgeTool('panel_history', stale, switched), { reason: 'caller_changed' });
+  await assert.rejects(executeBridgeTool('panel_send', { ...stale, message: 'Draft', message_id: 'draft' }, switched),
+    { reason: 'caller_changed', outcome: { delivered: false, reason: 'caller_changed', retry: 'after_fix' } });
+  await assert.rejects(executeBridgeTool('panel_retry_notice', { ...stale, message_id: original.message_id }, switched), { reason: 'caller_changed' });
+  assert.deepEqual(records(other), before);
+  assert.deepEqual(records(f.owner), []);
+  assert.deepEqual([f.agSent.length, f.notices.length], [1, 0]);
+  assert.deepEqual((await executeBridgeTool('panel_history', stale, f.context)).messages, []);
+  const current = { ...original, expected_owner_thread_id: other };
+  assert.equal((await executeBridgeTool('panel_retry_notice', current, switched)).notice_status, 'submitted');
+  assert.equal((await executeBridgeTool('panel_send', { ...stale, message: 'Draft', message_id: 'draft' }, f.context)).delivery.from.id, f.owner);
+});
+
+test('a different primary message cannot authorize the detached manual notice', async t => {
+  const peer = { app: 'antigravity', session_id: 'ag-copy' };
+  const f = await setupUnifiedPanelFixture(t, { withClaude: false, noticeFailure: 'schema',
+    antigravityConversations: new Map([[peer.session_id, { conversation_id: peer.session_id, title: 'Copy', status: 'idle' }]]) });
+  const original = { ...peer, message_id: 'original' };
+  const seed = await executeBridgeTool('panel_send', { ...original, message: 'Original' }, f.context);
+  assert.equal(seed.notice_retryable, true);
+  f.failureMode.current = null;
+  const file = path.join(f.stateDir, hash(f.owner), 'state.json');
+  const primary = JSON.parse(fs.readFileSync(file));
+  Object.values(primary.messages).find(row => row.id === original.message_id).message = 'Edited';
+  fs.writeFileSync(file, JSON.stringify(primary));
+  const records = () => readManualRecords({ stateDir: f.stateDir, threadId: f.owner, app: peer.app });
+  const before = records();
+  assert.equal(before[0].message, 'Original');
+  const page = await executeBridgeTool('panel_history', peer, f.context);
+  assert.equal(page.messages[0].message, 'Edited');
+  assert.notEqual(page.messages[0].notice_retryable, true);
+  await assert.rejects(executeBridgeTool('panel_retry_notice', original, f.context), /confirmed submitted manual message/);
+  assert.deepEqual(records(), before);
+  assert.deepEqual([f.agSent.length, f.notices.length], [1, 0]);
+});
+
 test('panel_send to Antigravity covers idle/running queued receipt, human framing, idempotency, retry_failed, pre-write refusal, and panel_retry_notice', async t => {
   const agConvs = new Map([
     ['ag-idle', { conversation_id: 'ag-idle', title: 'Idle AG', status: 'idle' }],

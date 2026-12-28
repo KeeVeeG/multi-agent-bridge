@@ -209,7 +209,7 @@
     catalogCursor: null, pendingCursorApps: null, catalogWarnings: [], catalogSignature: '', catalogLoading: false,
     selected: null, tab: 'contacted', query: '', owner: null, ready: false, ownerChanged: false, stopped: false, connectionError: '',
     drafts: new Map(), revisions: new Map(), histories: new Map(), sends: new Map(), refusals: new Map(), outbox: new Map(),
-    contacted: new Set(), noticeRetries: new Set(), refreshing: false };
+    contacted: new Set(), noticeRetries: new Set(), refreshing: false, refreshQueued: false };
   const rpcPending = new Map();
   let rpcId = 0, receiptVersion = 0;
   let hostOrigin = null;
@@ -280,7 +280,7 @@
     };
   }
   function panelArgs(chat, extra = {}) {
-    return { ...(chat.app !== state.defaultApp ? { app: chat.app } : {}), session_id: chat.session_id, ...extra };
+    return { ...(chat.app !== state.defaultApp ? { app: chat.app } : {}), session_id: chat.session_id, ...extra, expected_owner_thread_id: state.owner };
   }
   function makeDot(provider) {
     const dot = element('span', 'app-dot');
@@ -379,7 +379,13 @@
   async function callTool(name, args = {}) {
     if (state.stopped || state.ownerChanged) throw new Error('This panel connection has ended.');
     if (demo) return { data: await demoCall(name, args), meta: {} };
-    return toolResult(await rpc('tools/call', { name, arguments: args }));
+    try { return toolResult(await rpc('tools/call', { name, arguments: args })); }
+    catch (error) {
+      if (error.outcome?.reason === 'caller_changed' && !state.stopped) {
+        freezeOwner(); showConnectionError(ownerChangedMessage);
+      }
+      throw error;
+    }
   }
   // Requests, notifications and responses are told apart before any pending ID is consulted (U04).
   window.addEventListener('message', event => {
@@ -539,6 +545,17 @@
   const draftKey = () => 'bridge:frozen-drafts:' + state.owner;
   function saveFrozenDrafts() {
     try { window.sessionStorage.setItem(draftKey(), JSON.stringify({ drafts: [...state.drafts].filter(([, text]) => text), pending: [...state.sends].filter(([, p]) => p.phase !== 'failed') })); } catch { /* leave read-only text selectable */ }
+  }
+  function settleFrozenSend(key, pending, delivered) {
+    // Another panel may already have consumed or replaced the snapshot.
+    try {
+      const storeKey = draftKey(), saved = JSON.parse(window.sessionStorage.getItem(storeKey));
+      const index = saved?.pending?.findIndex(([id, p]) => id === key && p.id === pending.id && p.message === pending.message && p.phase === 'sending');
+      if (!(index >= 0)) return;
+      saved.pending.splice(index, 1);
+      if (delivered && !state.drafts.get(key)) saved.drafts = saved.drafts.filter(([id, text]) => id !== key || text !== pending.message);
+      window.sessionStorage.setItem(storeKey, JSON.stringify(saved));
+    } catch { /* leave the original snapshot in inspection mode */ }
   }
   const keepChat = key => key === state.selected || Boolean(state.drafts.get(key)) || state.sends.has(key);
   function applyCatalog(pages, cursor, mode) {
@@ -751,7 +768,8 @@
     let cache = state.histories.get(key);
     if (cache) { state.histories.delete(key); state.histories.set(key, cache); return cache; }
     cache = { rows: [], index: new Map(), nodes: new Map(), cursor: null, hasMore: false, loaded: false, loading: false, again: false,
-      olderLoading: false, olderWarnings: [], olderError: '', error: '', warnings: [], incomplete: false, generation: 0 };
+      olderLoading: false, olderWarnings: [], olderError: '', error: '', warnings: [], incomplete: false, generation: 0,
+      newestPrefix: [], olderPrefix: [] };
     state.histories.set(key, cache);
     // P05: an open panel keeps only a few conversations' pages.
     for (const k of state.histories.keys()) {
@@ -771,6 +789,10 @@
     const rows = []; const keys = new Set();
     for (const raw of data.messages) { const row = normalizeRow(raw, provider); if (row && !keys.has(keyOf(row))) { keys.add(keyOf(row)); rows.push(row); } }
     return rows;
+  }
+  // Show verified rows up to a missing body without moving cursors, granting a copy retry or resolving an unknown send.
+  function partialRows(data, provider) {
+    return rowsOf(data, provider).map(row => ({ ...row, notice_retryable: false }));
   }
   function setRows(cache, rows) {
     const changed = rows.length !== cache.rows.length || rows.some((row, index) => keyOf(row) !== keyOf(cache.rows[index]) || row.message !== cache.rows[index].message || signatureOf(row) !== signatureOf(cache.rows[index]));
@@ -822,7 +844,9 @@
     const was = [cache.incomplete, cache.warnings.join('\n'), cache.error];
     cache.loaded = true; cache.error = ''; cache.warnings = warnings; cache.incomplete = incomplete;
     let changed = false;
-    if (!incomplete) {
+    if (incomplete) {
+      if (data.messages.length) { cache.newestPrefix = partialRows(data, p); changed = true; }
+    } else {
       const page = rowsOf(data, p);
       const next = typeof data.next_cursor === 'string' ? data.next_cursor : null; const more = data.has_more === true && Boolean(next);
       const keys = new Set(page.map(keyOf));
@@ -832,6 +856,8 @@
         // Nothing shown, or a gap: start over from this page; earlier pages load again on request.
         changed = setRows(cache, page) || cache.cursor !== next; cache.cursor = next; cache.hasMore = true; cache.generation++;
       } else changed = setRows(cache, cache.rows.slice(0, first).filter(row => !keys.has(keyOf(row))).concat(page));
+      if (cache.newestPrefix.length) { cache.newestPrefix = []; changed = true; }
+      if ((!more || cache.restart || first < 0) && cache.olderPrefix.length) { cache.olderPrefix = []; changed = true; }
       if (cache.restart) { cache.restart = false; cache.olderError = ''; cache.olderWarnings = []; changed = true; }
       changed = confirmReceipts(chat.key, page, readVersion) || changed;
       // Only a row in this response is evidence; retained pages may predate the send.
@@ -878,8 +904,10 @@
       checkPage(chat, data);
       cache.olderWarnings = [...new Set(cache.olderWarnings.concat(strings(data.warnings), strings([data.warning])))];
       if (data.incomplete === true || (data.incomplete === undefined && !data.messages.length && data.next_cursor === cursor)) {
+        if (data.messages.length) { cache.olderPrefix = partialRows(data, p); added = true; }
         cache.olderError = 'Earlier messages could not be read in full.';
       } else {
+        cache.olderPrefix = [];
         const page = rowsOf(data, p); const older = page.filter(row => !cache.index.has(keyOf(row)));
         setRows(cache, older.concat(cache.rows)); added = older.length > 0;
         confirmReceipts(key, page, readVersion);
@@ -965,6 +993,7 @@
       Object.assign(pending, { phase: 'unknown', reason: verdict.reason, detail: verdict.detail });
       announce('Handoff not confirmed. Check again only reads bridge history.');
     }
+    if (state.ownerChanged && (verdict.delivered === true || pending.phase === 'failed')) settleFrozenSend(key, pending, verdict.delivered);
     renderSelected(key);
     if (!state.stopped && verdict.delivered !== false) loadHistory(key, { quiet: true });
   }
@@ -1192,6 +1221,12 @@
       extra.push({ id: pending.id, direction: p.direction, message: pending.message, created_at: pending.createdAt,
         status: pending.phase === 'sending' ? 'sending' : 'uncertain', manual: true });
     }
+    if (cache.newestPrefix.length || cache.olderPrefix.length) {
+      const seen = new Set(rows.concat(extra).map(keyOf));
+      const unseen = row => { const id = keyOf(row); if (seen.has(id)) return false; seen.add(id); return true; };
+      rows.push(...cache.newestPrefix.filter(unseen));
+      rows.unshift(...cache.olderPrefix.filter(unseen));
+    }
     return rows.concat(extra);
   }
   function rowNode(chatKeyValue, cache, row, used) {
@@ -1316,11 +1351,18 @@
     $('alert-actions').replaceChildren(...actions); restoreFocus(control, actions);
   }
   async function refresh(quiet = false, initial = null) {
-    if (state.stopped || state.refreshing || (!demo && !hostOrigin)) return;
-    state.refreshing = true; if (!quiet) $('refresh').classList.add('spin');
+    if (state.stopped || state.ownerChanged || (!demo && !hostOrigin)) return;
+    if (state.refreshing) {
+      if (!quiet && state.refreshing === 'poll') { state.refreshQueued = true; $('refresh').classList.add('spin'); }
+      return;
+    }
+    state.refreshing = quiet ? 'poll' : 'manual'; if (!quiet) $('refresh').classList.add('spin');
     try { await loadCatalog({ quiet, initial }); if (state.selected) await loadHistory(state.selected, { quiet }); }
     catch (error) { if (!quiet || !state.ready) showConnectionError(error.message); }
-    finally { state.refreshing = false; $('refresh').classList.remove('spin'); }
+    finally {
+      state.refreshing = false; $('refresh').classList.remove('spin');
+      if (state.refreshQueued) { state.refreshQueued = false; await refresh(); }
+    }
   }
   $('search').addEventListener('input', () => { state.query = $('search').value; renderChats(); });
   for (const [id, tab] of [['tab-contacted', 'contacted'], ['tab-all', 'all']]) {

@@ -65,14 +65,14 @@ for (const [form, prior] of [
   ['inline table', `plugins."${id}" = { enabled = true }\n`],
 ]) test(`IU01: a late failure keeps a prior Codex registration written as a ${form}`, async t => {
   const f = fixture(t); write(f.config, prior); f.state.codex.add(id); f.state.failClaude = true;
-  await assert.rejects(main([], f.options), /late refusal fixture/);
+  await assert.rejects(main([], f.options), /claude plugin install failed/);
   assert.equal(f.calls.some(([app, , action]) => app === 'codex' && action === 'remove'), false);
   assert.ok(read(f.config).includes(id)); assert.equal(fs.existsSync(f.stage), false);
 });
 
 test('IU01: a header inside a string is not a registration, so compensation removes the one this run added', async t => {
   const f = fixture(t); write(f.config, `notes = """\n[plugins."${id}"]\n"""\n`); f.state.failClaude = true;
-  await assert.rejects(main([], f.options), /late refusal fixture/);
+  await assert.rejects(main([], f.options), /claude plugin install failed/);
   assert.equal(f.calls.filter(([app, , action]) => app === 'codex' && action === 'remove').length, 1);
   assert.equal(f.state.codex.size, 0);
 });
@@ -103,7 +103,7 @@ test('IU02: disabled Codex update refuses before any mutation, even transient en
 test('IU02: a Claude-only rollback leaves a disabled Codex bridge alone', async t => {
   const f = fixture(t), prior = `[plugins."${id}"]\nenabled = false\n`;
   write(f.config, prior); f.state.codex.add(id); f.state.failClaude = true;
-  await assert.rejects(main(['--claude'], f.options), /late refusal fixture/);
+  await assert.rejects(main(['--claude'], f.options), /claude plugin install failed/);
   assert.equal(read(f.config), prior); assert.equal(f.calls.some(([app]) => app === 'codex'), false);
 });
 
@@ -151,7 +151,7 @@ test('IU04: a project-scoped source is checked inside its project, not inferred 
   const row = { id: `${PLUGIN_NAME}@other`, projectPath, scope: 'project', enabled: false };
   f.state.claude = [row]; let projectEnabled = true;
   const execute = (app, args, options) => options?.cwd === projectPath ? JSON.stringify([{ ...row, enabled: projectEnabled }]) : f.options.execute(app, args);
-  await assert.rejects(main(['--claude'], { ...f.options, execute }), /@other \(project scope\) turned on.*--scope project/);
+  await assert.rejects(main(['--claude'], { ...f.options, execute }), /Claude has multi-agent-bridge \(project scope\) turned on.*--scope project/);
   assert.deepEqual(mutations(f.calls), []); assert.equal(fs.existsSync(f.stage), false);
   projectEnabled = false; await main(['--claude'], { ...f.options, execute });
 });
@@ -172,7 +172,7 @@ test('IU05: a temporary-file cleanup error after the catalog is published is not
 test('IU05: an error reported after publication removes the committed catalog with the stage', async t => {
   const f = fixture(t);
   hook(t, 'linkSync', original => (from, to) => { original(from, to); if (path.basename(String(to)) === 'marketplace.json') throw busy(); });
-  await assert.rejects(main(['--codex', '--prepare-only'], f.options), error => /EBUSY fixture/.test(error.message) && !/Rollback could not finish/.test(error.message));
+  await assert.rejects(main(['--codex', '--prepare-only'], f.options), error => /File operation failed \(EBUSY\)/.test(error.message) && !/Rollback could not finish/.test(error.message));
   assert.equal(fs.existsSync(f.catalog), false); assert.equal(fs.existsSync(f.stage), false);
 });
 
@@ -183,7 +183,7 @@ test('IU05: when another writer changed the committed row, the failure reports a
     if (path.basename(String(to)) !== 'marketplace.json') return;
     const catalog = JSON.parse(read(to)); catalog.plugins[0].category = 'Edited'; fs.writeFileSync(to, JSON.stringify(catalog)); throw busy();
   });
-  await assert.rejects(main(['--codex', '--prepare-only'], f.options), /EBUSY fixture Rollback could not finish/);
+  await assert.rejects(main(['--codex', '--prepare-only'], f.options), /File operation failed \(EBUSY\).*Rollback could not finish/);
   assert.equal(JSON.parse(read(f.catalog)).plugins[0].category, 'Edited');
 });
 
@@ -200,7 +200,7 @@ test('IU05: a competing first publication with the same bridge row belongs to th
 test('IU05: failed restore reports incomplete rollback and the next install detects the missing stage', async t => {
   const f = fixture(t); await main(['--codex', '--prepare-only'], f.options);
   hook(t, 'renameSync', original => (from, to) => { if (to === f.stage) throw new Error('rename denied'); return original(from, to); });
-  await assert.rejects(main(['--codex', '--prepare-only'], f.options), /rename denied.*Rollback could not finish.*preserved predecessor/);
+  await assert.rejects(main(['--codex', '--prepare-only'], f.options), /Publishing the staged bridge failed.*Rollback could not finish.*preserved predecessor/);
   assert.equal(fs.existsSync(f.stage), false);
   await assert.rejects(main(['--codex', '--prepare-only'], f.options), /stage is missing.*backup.*interrupted.*move the intended predecessor/);
 });
@@ -414,16 +414,21 @@ test('R4C01/R4C02: failed return of a retained build never refreshes Claude from
   hook(t, 'renameSync', original => (from, to) => { if (from === f.stage && to === backup) throw new Error('rename denied'); return original(from, to); });
   const failure = () => main([], f.options).then(() => assert.fail('the run must fail'), e => e.message);
   const error = await failure();
-  assert.match(error, /Rollback could not finish.*could not return.*rename denied.*This run's stage remains in .* and the previous stage in /s);
+  assert.match(error, /Rollback could not finish.*could not return.*rename failed.*This run's stage remains in .* and the previous stage in /s);
   assert.equal(f.staged(), older); assert.deepEqual(f.codexRuns(), [older]);
   assert.equal(f.c.claude.version, updated, 'do not refresh Claude from the wrong build left in place');
   const predecessor = f.retained(prepared);
-  assert.match(error, new RegExp(`for Claude: before this run it loaded ${literal(prepared)}.*it now loads ${literal(updated)}.*previous files remain in ${literal(predecessor)}`));
+  assert.match(error, new RegExp(`for Claude: before this run it loaded ${literal(prepared)}.*it now loads ${literal(updated)}.*previous files remain in ${literal(path.basename(predecessor))}`));
   assert.doesNotMatch(error, /for Codex:/);
   fs.unlinkSync(path.join(f.homeDir, '.claude', 'settings.json')); // Resolve the original permission conflict.
   const stopped = await failure(), moves = /Move (.*?) to (.*?), where this installer recognizes it as a retained stage, then move (.*?) back to (.*?) and retry\./.exec(stopped);
-  assert.ok(moves, stopped); assert.equal(moves[1], f.stage); assert.equal(moves[3], predecessor); assert.equal(moves[4], f.stage);
-  fs.renameSync(moves[1], moves[2]); fs.renameSync(moves[3], moves[4]);
+  assert.ok(moves, stopped); assert.ok(!stopped.includes(f.homeDir));
+  const [installed, retained, previous, restored] = moves.slice(1).map(label => {
+    assert.match(label, /^~\/plugins\/[\w.-]+$/);
+    return path.join(f.homeDir, label.slice(2));
+  });
+  assert.equal(installed, f.stage); assert.equal(previous, predecessor); assert.equal(restored, f.stage);
+  fs.renameSync(installed, retained); fs.renameSync(previous, restored);
   await main([], f.options); assert.deepEqual(f.codexRuns(), [f.staged()]); assert.equal(f.c.claude.version, f.staged());
 });
 
@@ -476,14 +481,14 @@ test('R4C01: a failed early Codex add reports the in-place Claude build even bef
   } };
   const msg = await main([], options).then(() => assert.fail('the run must fail'), e => e.message);
   assert.deepEqual(f.codexRuns(), [older]); assert.notEqual(f.staged(), older); assert.match(read(path.join(f.stage, 'scripts/mcp.mjs')), /preserved edit/);
-  assert.match(msg, new RegExp(`for Claude: before this run it loaded ${literal(older)}.*now loads ${literal(f.staged())}.*previous files remain in ${literal(f.retained(older))}`));
+  assert.match(msg, new RegExp(`for Claude: before this run it loaded ${literal(older)}.*now loads ${literal(f.staged())}.*previous files remain in ${literal(path.basename(f.retained(older)))}`));
 });
 
 test('R3I02: an installer lock on a volume without hard links names its folder and the volume requirement, not state recovery', async t => {
   const f = fixture(t), lock = path.join(f.homeDir, 'plugins', `.${PLUGIN_NAME}-install-lock`);
   hook(t, 'linkSync', original => (from, to) => { if (path.dirname(String(to)) === lock) throw Object.assign(new Error('ENOTSUP fixture'), { code: 'ENOTSUP' }); return original(from, to); });
   const error = await main(['--prepare-only'], f.options).then(() => assert.fail('the lock must refuse'), e => e);
-  assert.ok(error.message.startsWith(`The installer cannot lock ${lock}: its volume does not support hard links`), error.message);
+  assert.ok(error.message.startsWith(`The installer cannot lock ${path.basename(lock)}: its volume does not support hard links`), error.message);
   assert.doesNotMatch(error.message, /bridge_doctor|state directory/);
   assert.equal(fs.existsSync(f.stage), false);
 });
@@ -498,9 +503,9 @@ test('R3I02: installer and catalog locks left by a dead owner and a dead recover
     write(path.join(lock, 'state.lock'), JSON.stringify({ pid: dead, token: 'dead-installer' }));
     write(path.join(lock, 'state.lock.recovery'), JSON.stringify({ pid: dead, token: 'dead-recovery' }));
     const error = await main(args, f.options).then(() => assert.fail('the lock must refuse'), e => e);
-    assert.ok(error.message.startsWith(`The installer lock ${lock} was left by an installer that stopped`), error.message);
+    assert.ok(error.message.startsWith(`The installer lock ${path.basename(lock)} was left by an installer that stopped`), error.message);
     assert.match(error.message, guarded);
-    assert.ok(error.message.includes(`stop every bridge installer`) && error.message.includes(`then delete the folder ${lock} and run the installer again`), error.message);
+    assert.ok(error.message.includes(`stop every bridge installer`) && error.message.includes(`then delete the folder ${path.basename(lock)} and run the installer again`), error.message);
     assert.doesNotMatch(error.message, /offline lock recovery steps|back up the complete state|Pin both apps|bridge_doctor/);
     assert.ok(fs.existsSync(path.join(lock, 'state.lock')) && fs.existsSync(path.join(lock, 'state.lock.recovery')), 'the guard is never broken automatically');
     assert.equal(fs.existsSync(f.stage), false); assert.deepEqual(mutations(f.calls), []);

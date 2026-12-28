@@ -5,64 +5,26 @@
 // publishes an ephemeral TLS 1.2 PSK endpoint into stateDir, monitors LS liveness,
 // and cleans up its registration on SIGINT, SIGTERM, LS exit, or stdin EOF (--exit-on-stdin-close).
 import fs from 'node:fs';
-import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
-import { isLocalAbsolutePath } from '../lib/child-env.mjs';
-import { diagEvent, parseLogConfig } from '../lib/diagnostics.mjs';
+import { diagEvent } from '../lib/diagnostics.mjs';
 import { isMainModule, releaseOwnCwd } from '../lib/entry-point.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.mjs';
 import { reasonOf } from '../lib/outcome.mjs';
-import { readBoundedJson } from '../lib/state-files.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
-import { findLiveAntigravityHostForLs, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
+import { findLiveAntigravityHostForLs, readAntigravityHostPins, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 
 const runtimeVersion = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const baseVersion = value => (typeof value === 'string' && value ? value.split('+')[0] : null);
 const runtimeBaseVersion = baseVersion(runtimeVersion);
-const MAX_CONFIG_BYTES = 65_536;
-const STAGED_MCP_CONFIG_URL = new URL('../config/mcp-source.json', import.meta.url);
 const PINNED_SIDECAR_KEYS = [
   'MULTI_AGENT_BRIDGE_STATE_DIR',
   'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN',
   'MULTI_AGENT_BRIDGE_LOG',
 ];
-const LOG_CONFIG_RE = /^(off|error|warn|info|debug)(,stderr)?$/i;
 const DEFAULT_LIVENESS_INTERVAL_MS = 30_000;
 const DEFAULT_LIVENESS_TIMEOUT_MS = 12_000;
 const DEFAULT_LIVENESS_FAILURE_LIMIT = 3;
 const STARTUP_STATE_BUSY_RETRIES = 5;
-
-function readPinnedSidecarEnv(configUrl = STAGED_MCP_CONFIG_URL) {
-  const pinned = {};
-  try {
-    const file = configUrl instanceof URL ? fileURLToPath(configUrl) : String(configUrl);
-    const parentStat = fs.lstatSync(path.dirname(file));
-    if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) return pinned;
-    const parsed = readBoundedJson(file, MAX_CONFIG_BYTES, {
-      invalid: () => new Error('Invalid staged MCP config.'),
-      validate: value => value,
-    });
-    const serverEnv = parsed?.mcpServers?.['multi-agent-bridge']?.env;
-    if (!serverEnv || typeof serverEnv !== 'object' || Array.isArray(serverEnv)) return pinned;
-    for (const key of PINNED_SIDECAR_KEYS) {
-      const value = serverEnv[key];
-      if (typeof value !== 'string' || !value.trim() || value.includes('${')) continue;
-      if (key === 'MULTI_AGENT_BRIDGE_LOG') {
-        const trimmed = value.trim();
-        if (LOG_CONFIG_RE.test(trimmed)) {
-          const cfg = parseLogConfig({ MULTI_AGENT_BRIDGE_LOG: trimmed });
-          pinned[key] = cfg.stderr ? `${cfg.level},stderr` : cfg.level;
-        }
-      } else if (isLocalAbsolutePath(value)) {
-        pinned[key] = value;
-      }
-    }
-  } catch {
-    // Missing or unreadable staged config falls back to ambient environment defaults.
-  }
-  return pinned;
-}
 
 function createStderrWriter(stderr) {
   let pendingWrites = 0;
@@ -118,7 +80,7 @@ export async function runAntigravityHostSidecar({
   argv = process.argv.slice(2),
   stdin = process.stdin,
   stderr = process.stderr,
-  configUrl = STAGED_MCP_CONFIG_URL,
+  configUrl,
   platform = process.platform,
   livenessIntervalMs = DEFAULT_LIVENESS_INTERVAL_MS,
   livenessTimeoutMs = DEFAULT_LIVENESS_TIMEOUT_MS,
@@ -139,7 +101,13 @@ export async function runAntigravityHostSidecar({
     }
 
     const effectiveEnv = { ...env };
-    const pinned = readPinnedSidecarEnv(configUrl);
+    let pinned;
+    try {
+      pinned = readAntigravityHostPins(configUrl);
+    } catch {
+      logError.write('Antigravity bridge host could not read a valid staged MCP configuration.\n');
+      return 1;
+    }
     for (const key of PINNED_SIDECAR_KEYS) {
       const existingValue = readEnvLast(effectiveEnv, key, platform);
       if (platform === 'win32') {

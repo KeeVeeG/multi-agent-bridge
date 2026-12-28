@@ -515,6 +515,31 @@ test('M1: oversized /send (> 512 KiB) returns clean HTTP 413 with deliveryUnknow
   assert.equal(readJsonl(logFile)[0].content, mediumUtf8Text);
 });
 
+test('Antigravity sidecar refuses invalid staged pins before publishing a host', async t => {
+  const { root, stateDir } = await nativeFixture(t);
+  const configUrl = path.join(root, 'staged.json');
+  const env = {
+    MULTI_AGENT_BRIDGE_STATE_DIR: stateDir,
+    ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
+    ANTIGRAVITY_CSRF_TOKEN: 'test',
+  };
+  const invalidState = JSON.stringify({ mcpServers: { 'multi-agent-bridge': { env: { MULTI_AGENT_BRIDGE_STATE_DIR: 'relative' } } } });
+  for (const input of ['{', '{}', invalidState, ' '.repeat(65_537), null]) {
+    if (input === null) {
+      fs.unlinkSync(configUrl);
+      fs.mkdirSync(configUrl);
+    } else {
+      fs.writeFileSync(configUrl, input);
+    }
+    const stderr = new PassThrough();
+    const stdin = new PassThrough();
+    stdin.destroy();
+    const exit = await runAntigravityHostSidecar({ env, configUrl, stderr, stdin, argv: ['--exit-on-stdin-close'] });
+    assert.equal(exit, 1);
+    assert.equal(stderr.read()?.toString().trim(), 'Antigravity bridge host could not read a valid staged MCP configuration.');
+  }
+});
+
 test('3-surface lsKey merge: simultaneous App LS + IDE LS merge listings and route sends to owning LS across 404s', async t => {
   const fixture = await nativeFixture(t);
   const appLog = path.join(fixture.root, 'app-surface.jsonl');

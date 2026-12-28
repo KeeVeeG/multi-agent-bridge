@@ -3212,6 +3212,34 @@ test('Antigravity archived subagents remain denied to read-only callers through 
   }
 });
 
+test('Antigravity caller checks preserve direct denials across unrelated surfaces', async t => {
+  const { stateDir } = await nativeFixture(t);
+  const csrfToken = 'test';
+  const direct = await mockLsServer(t, {
+    csrfToken,
+    conversations: new Map([
+      ['child', { conversationId: 'child', archived: true, parentConversationId: 'main' }],
+      ['archived', { conversationId: 'archived', archived: true }],
+    ]),
+  });
+  const sibling = await mockLsServer(t, {
+    csrfToken, conversations: new Map([['other', { conversationId: 'other' }]]),
+  });
+  const host = await startAntigravityHostServer({ stateDir, lsAddress: sibling.lsAddress, csrfToken, env: {} });
+  t.after(() => host.close());
+  const env = { ANTIGRAVITY_LS_ADDRESS: direct.lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken };
+  const check = (conversationId, verify) => resolveAntigravityCaller({
+    stateDir, env, metadata: { conversationId }, verify, toolName: verify ? 'send' : 'list_deliveries', args: {},
+  });
+  const denied = error => error.reason === 'access_denied' && error.subagent === true;
+  assert.equal((await check('other', true)).conversationId, 'other');
+  await t.test('missing on sibling', () => assert.rejects(check('child', false), denied));
+  await sibling.close();
+  await t.test('offline sibling on send', () => assert.rejects(check('child', true), denied));
+  await t.test('archived root on send', () => assert.rejects(check('archived', true), { reason: 'caller_invalid' }));
+  await t.test('direct miss on send', () => assert.rejects(check('unknown', true), { reason: 'caller_invalid' }));
+});
+
 test('Antigravity caller correlation cannot consume a later conversation’s hook while queued', async t => {
   const { stateDir } = await nativeFixture(t);
   const now = Date.now();
@@ -3259,6 +3287,14 @@ test('Antigravity caller hook honors ambient or staged host opt-out', async t =>
   const lsEnv = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:23456', ANTIGRAVITY_CSRF_TOKEN: 'test' };
   const off = { MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST: 'off' };
   assert.equal(await run({ ...lsEnv, ...off }), false);
+  for (const invalid of ['{', '{}', ' '.repeat(65_537)]) {
+    fs.writeFileSync(configUrl, invalid);
+    assert.equal(await run(lsEnv), false, 'unreadable pins must prevent auto-start');
+  }
+  fs.unlinkSync(configUrl);
+  fs.mkdirSync(configUrl);
+  assert.equal(await run(lsEnv), false, 'a blocked config must prevent auto-start');
+  fs.rmdirSync(configUrl);
   fs.writeFileSync(configUrl, JSON.stringify({ mcpServers: { 'multi-agent-bridge': { env: off } } }));
   assert.equal(await run(lsEnv), false);
   assert.equal(lookupAntigravityCaller({ stateDir }).conversationId, 'main');

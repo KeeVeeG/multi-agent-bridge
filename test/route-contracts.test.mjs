@@ -95,6 +95,41 @@ test('Codex thread metadata cannot mask explicit Claude or Antigravity subagent 
   }
 });
 
+test('initialized clients verify live callers despite an inherited Claude socket', async t => {
+  const { stateDir } = await nativeFixture(t);
+  const env = { CLAUDE_CODE_MESSAGING_SOCKET: 'stale', MULTI_AGENT_BRIDGE_LOG: 'off' };
+  let lists = 0;
+  const list = async () => { lists++; return { conversations: [] }; };
+  for (const props of [
+    { antigravityClient: true, metadata: { conversationId: 'ag-child' },
+      antigravity: { get: async () => ({ isSubagent: true }), list } },
+    { opencodeClient: true, metadata: { 'ai.opencode/sessionID': 'ses_child' },
+      opencode: { get: async () => ({ parentID: 'ses_parent' }), list } },
+  ]) {
+    const context = { stateDir, env, ...props };
+    await assert.rejects(executeBridgeTool('list_deliveries', {}, context), { reason: 'access_denied' });
+    await assert.rejects(executeBridgeTool('list_conversations',
+      { app: props.opencodeClient ? 'opencode' : 'antigravity' }, context), { reason: 'access_denied' });
+  }
+  assert.equal(lists, 0);
+});
+
+test('OpenCode callers must pass live verification before listing peers', async t => {
+  const { stateDir } = await nativeFixture(t);
+  let lists = 0;
+  for (const entry of [null, { archived: true }]) {
+    const context = {
+      stateDir, env: {}, opencodeClient: true, metadata: { 'ai.opencode/sessionID': 'ses_stale' },
+      opencode: {
+        get: async () => entry,
+        list: async () => { lists++; return { conversations: [] }; },
+      },
+    };
+    await assert.rejects(executeBridgeTool('list_conversations', { app: 'opencode' }, context), { reason: 'caller_invalid' });
+  }
+  assert.equal(lists, 0);
+});
+
 test('panel scans with different credentials never share the first caller’s catalog', async t => {
   const { root, stateDir } = await nativeFixture(t);
   const registryDir = path.join(root, 'registry');

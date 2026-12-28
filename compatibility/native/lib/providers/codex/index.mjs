@@ -481,11 +481,11 @@ async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, c
             }));
           pipeSucceeded = true;
           markPipeCompatible();
+          setAcceptedContext(pipePath, threadId);
           // An empty listing proves this context but says nothing about another running app, so the
           // search goes on and settles for it only when no other app lists a chat (F02).
-          if (!chats.length) { empty ??= { host: { pipePath, threadId }, catalog, chats, report }; break; }
-          setAcceptedContext(pipePath, threadId);
           const candidate = { host: { pipePath, threadId }, catalog, chats, report };
+          if (!chats.length) { empty ??= candidate; break; }
           if (collect) {
             chosen ??= candidate;
             for (const chat of chats) if (!listed.has(chat.thread_id)) listed.set(chat.thread_id, chat);
@@ -554,7 +554,6 @@ async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, c
         return acceptedFallback.result;
       }
     }
-    if (empty) setAcceptedContext(empty.host.pipePath, empty.host.threadId);
     return empty ?? { report };
   } finally {
     annotateDiag({
@@ -576,6 +575,9 @@ function formatSec(ms) {
   return (Math.max(0, ms) / 1000).toFixed(1);
 }
 
+// A confirmed handler failure takes precedence over a missing reply on another pipe.
+const handlerStalled = report => report?.lastError?.rpcCode === -32000;
+
 function desktopPhaseSummary(report, { factsOnly = false } = {}) {
   const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
   const countsParts = [];
@@ -588,39 +590,28 @@ function desktopPhaseSummary(report, { factsOnly = false } = {}) {
   const countsText = countsParts.length ? `; ${countsParts.join(', ')}` : '';
   const timeout = report.lastTimeout;
   const err = report.lastError;
-  const hasHandlerStall = err?.rpcCode === -32000;
+  const hasHandlerStall = handlerStalled(report);
 
   // In bridge_doctor check details (factsOnly), append phase detail for stalled pipes or -32000
   // handler stalls only (strictly factual, zero repair verbs), keeping simple gone/incompatible/
   // budget-cut check lines concise and exact.
   if (factsOnly && !report.stalled && !hasHandlerStall) return '';
 
-  if (report.stalled && timeout) {
-    const kind = timeout.wrote ? 'reply timeout' : 'connect timeout';
-    const timing = Number.isFinite(timeout.elapsedMs) ? ` after ${formatSec(timeout.elapsedMs)} s` : '';
-    return ` (Phase: ${timeout.rpc} ${kind}${timing}${countsText}.)`;
-  }
+  const timing = entry => Number.isFinite(entry.elapsedMs) ? ` after ${formatSec(entry.elapsedMs)} s` : '';
+  const timeoutDetail = timeout && `${timeout.rpc} ${timeout.wrote ? 'reply' : 'connect'} timeout${timing(timeout)}`;
   if (hasHandlerStall) {
-    const timing = Number.isFinite(err.elapsedMs) ? ` after ${formatSec(err.elapsedMs)} s` : '';
-    return ` (Phase: ${err.rpc} returned RPC error -32000${timing} — Codex Desktop app-tools handler stalled${countsText}.)`;
+    const other = timeoutDetail ? `; ${timeoutDetail}` : '';
+    return ` (Phase: ${err.rpc} returned RPC error -32000${timing(err)} — Codex Desktop app-tools handler stalled${other}${countsText}.)`;
   }
-  if (report.unchecked && timeout) {
-    const kind = timeout.wrote ? 'reply timeout' : 'connect timeout';
-    const timing = Number.isFinite(timeout.elapsedMs) ? ` after ${formatSec(timeout.elapsedMs)} s` : '';
-    return ` (Phase: ${timeout.rpc} ${kind}${timing}${countsText}.)`;
+  if (timeoutDetail && (report.stalled || report.unchecked || !err)) {
+    return ` (Phase: ${timeoutDetail}${countsText}.)`;
   }
   if (err) {
-    const timing = Number.isFinite(err.elapsedMs) ? ` after ${formatSec(err.elapsedMs)} s` : '';
     if (typeof err.rpcCode === 'number') {
-      return ` (Phase: ${err.rpc} returned RPC error ${err.rpcCode}${timing}${countsText}.)`;
+      return ` (Phase: ${err.rpc} returned RPC error ${err.rpcCode}${timing(err)}${countsText}.)`;
     }
     const codePart = err.errCode && err.errCode !== 'ENOENT' ? `, ${err.errCode}` : '';
-    return ` (Phase: ${err.rpc} failed (${err.reason}${codePart})${timing}${countsText}.)`;
-  }
-  if (timeout) {
-    const kind = timeout.wrote ? 'reply timeout' : 'connect timeout';
-    const timing = Number.isFinite(timeout.elapsedMs) ? ` after ${formatSec(timeout.elapsedMs)} s` : '';
-    return ` (Phase: ${timeout.rpc} ${kind}${timing}${countsText}.)`;
+    return ` (Phase: ${err.rpc} failed (${err.reason}${codePart})${timing(err)}${countsText}.)`;
   }
   return '';
 }
@@ -631,6 +622,8 @@ function desktopFailure(report, { factsOnly = false } = {}) {
   const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
   // No Desktop response identifies a removed task. Describe the failed operation, not an inferred cause.
   const failedRequests = (report.errors ?? []).filter(reason => reason !== 'access_denied').length;
+  const discoveryFailure = [failedRequests, 'Codex Desktop failed the discovery request. Restart Codex Desktop, then retry the same call.',
+    `${plural(failedRequests, 'discovery request')} failed`];
   const causes = [
     [report.stalled, 'Codex Desktop is running but did not answer in time. Retry the same call.',
       `${plural(report.stalled, 'saved endpoint')} did not answer in time`],
@@ -639,8 +632,7 @@ function desktopFailure(report, { factsOnly = false } = {}) {
     [report.incompatible, 'Codex Desktop does not offer local discovery and message tools this bridge can use. Check that its app tools are enabled.',
       `${plural(report.incompatible, 'endpoint')} lacked compatible local tools`],
     [report.errors?.includes('access_denied'), 'Access to a registered Desktop endpoint was denied. Check authorization before sending.', 'access to a registered endpoint was denied'],
-    [failedRequests, 'Codex Desktop failed the discovery request. Restart Codex Desktop, then retry the same call.',
-      `${plural(failedRequests, 'discovery request')} failed`],
+    discoveryFailure,
     [report.gone, `${plural(report.gone, 'Codex Desktop endpoint')} ${report.gone === 1 ? 'is' : 'are'} not present. Open a Codex Desktop task with the bridge enabled; its bridge server registers the current endpoint when it starts.`,
       `${plural(report.gone, 'endpoint')} ${report.gone === 1 ? 'is' : 'are'} not present`],
   ].filter(([count]) => count);
@@ -648,12 +640,14 @@ function desktopFailure(report, { factsOnly = false } = {}) {
   if (factsOnly) return causes.length ? `Codex Desktop: ${causes.map(cause => cause[2]).join('; ')}.${phaseDetail}`
     : 'No saved Codex Desktop endpoint has a usable task context.';
   if (!causes.length) return 'No saved Codex Desktop endpoint has a usable task context. Open a Codex Desktop task with the bridge enabled.';
-  const others = causes.slice(1).map(cause => cause[2]);
-  return `${causes[0][1]}${others.length ? ` Also observed: ${others.join('; ')}.` : ''}${phaseDetail}`;
+  const primary = handlerStalled(report) ? discoveryFailure : causes[0];
+  const others = causes.filter(cause => cause !== primary).map(cause => cause[2]);
+  return `${primary[1]}${others.length ? ` Also observed: ${others.join('; ')}.` : ''}${phaseDetail}`;
 }
 
 /** Why no Desktop endpoint worked: an app that did not answer in time is unverified, not gone (F07). */
 function desktopReason(report) {
+  if (handlerStalled(report)) return report.lastError.reason;
   if (report.stalled || report.unchecked) return 'route_unverified';
   if (report.incompatible) return 'protocol_incompatible';
   return (report.errors ?? []).find(reason => reason !== 'route_unavailable') ?? 'route_unavailable';
@@ -743,13 +737,15 @@ export async function list(args, context, config) {
       issues.push({ source: 'desktop', reason: 'protocol_incompatible' });
     }
     const errors = [...new Set(desktop.value.report?.errors)];
+    const handlerFailure = handlerStalled(desktop.value.report);
     if (errors.length) {
-      warnings.push('Some registered Desktop discovery requests failed; the local chat list may be incomplete.');
+      warnings.push(handlerFailure ? `The local chat list may be incomplete. ${desktopFailure(desktop.value.report)}`
+        : 'Some registered Desktop discovery requests failed; the local chat list may be incomplete.');
       for (const reason of errors) issues.push({ source: 'desktop', reason });
     }
     // A saved endpoint that could not be checked may be a running app with more chats.
     if (desktop.value.report?.stalled || desktop.value.report?.unchecked) {
-      warnings.push('Some saved Codex Desktop endpoints did not answer in time, so Desktop chats may be missing. Retry the same call.');
+      if (!handlerFailure) warnings.push('Some saved Codex Desktop endpoints did not answer in time, so Desktop chats may be missing. Retry the same call.');
       issues.push({ source: 'desktop', reason: 'route_unverified' });
     }
   } else {

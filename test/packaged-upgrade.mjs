@@ -41,10 +41,10 @@ function startServer(server, root, env) {
   for (const name of ['SystemRoot', 'PATH', 'PATHEXT']) childEnv[name] ??= env[name];
   const child = spawn(server.command, server.args.map(expand), { cwd: path.resolve(root, server.cwd ?? '.'), env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   return new Promise((resolve, reject) => {
-    const replies = new Map(); let buffer = '', stderr = '';
-    const timer = setTimeout(() => { child.kill(); reject(new Error(`The MCP server in ${root} did not answer: ${stderr}`)); }, 30_000);
+    const replies = new Map(); let buffer = '';
+    const timer = setTimeout(() => { child.kill(); reject(new Error(`The packaged MCP server did not answer`)); }, 30_000);
     const send = message => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
-    child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-20_000); });
+    child.stderr.resume();
     child.on('error', error => { clearTimeout(timer); reject(error); });
     child.stdout.setEncoding('utf8').on('data', chunk => {
       buffer += chunk;
@@ -57,7 +57,7 @@ function startServer(server, root, env) {
         else if (message.id === 3) child.stdin.end();
       }
     });
-    child.once('close', () => { clearTimeout(timer); replies.size === 3 ? resolve(replies) : reject(new Error(`The MCP server in ${root} stopped early: ${stderr}`)); });
+    child.once('close', () => { clearTimeout(timer); replies.size === 3 ? resolve(replies) : reject(new Error(`The packaged MCP server stopped early`)); });
     send({ id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'packaged-upgrade-check', version: '1.0.0' } } });
   });
 }
@@ -72,7 +72,7 @@ try {
   env.PATH = `${path.dirname(process.execPath)}${path.delimiter}${env.PATH}`;
   const run = (command, args, label, runEnv = env) => {
     const result = spawnSync(command, args, { env: runEnv, cwd: home, windowsHide: true, encoding: 'utf8', timeout: 600_000 });
-    if (result.error || result.status !== 0) throw new Error(`${label} failed: ${result.error?.message ?? ''}${result.stderr}${result.stdout}`);
+    if (result.error || result.status !== 0) throw new Error(`${label} failed`);
     return result.stdout;
   };
   const packaged = path.join(home, 'package');
@@ -125,7 +125,7 @@ try {
     assert.equal(replies.get(1).result.serverInfo.version, after, `${client} starts the packaged server`);
     const [content] = replies.get(3).result.contents;
     assert.ok(servesPackagedPanel(content.text), `${client} serves the packaged panel`);
-    console.log(`${client}: ${root}${client === 'Claude' ? (inPlace ? ' (in place)' : ' (cached copy)') : ''} starts ${after} and serves the packaged ${content.uri}`);
+    console.log(`${client}${client === 'Claude' ? (inPlace ? ' (in place)' : ' (cached copy)') : ''} starts ${after} and serves the packaged ${content.uri}`);
   }
   console.log(`Packaged upgrade from ${before} to ${after} passed.`);
 } finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 }); }

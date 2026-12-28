@@ -380,6 +380,15 @@ test('R3D01: a continuation that finds the state root missing keeps its exact cu
   assert.match(missing.warnings.join(' '),/state directory is missing/);
   const fresh=await page({});assert.deepEqual([fresh.messages,fresh.next_cursor,fresh.has_more,fresh.incomplete,fresh.warnings],[[],null,false,undefined,[]]);
   fs.renameSync(aside,f.stateDir);
+  fs.renameSync(own.stateFile,aside);
+  const legacy=JSON.parse(Buffer.from(first.next_cursor,'base64url'));
+  delete legacy.unread;
+  for(const cursor of [first.next_cursor,Buffer.from(JSON.stringify(legacy)).toString('base64url')]){
+    const gap=await page({cursor});
+    assert.deepEqual([gap.incomplete,gap.next_cursor,gap.has_more,gap.messages],[true,cursor,true,[]]);
+    assert.match(gap.warnings.join(' '),/delivery ledger/i);
+  }
+  fs.renameSync(aside,own.stateFile);
   assert.deepEqual((await page({cursor:first.next_cursor})).messages.map(r=>r.id),['a']);
 });
 

@@ -17,7 +17,6 @@ function worker(t, script, args, { watchdogMs = 15_000, observe } = {}) {
     stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
   });
   let stdout = '';
-  let stderr = '';
   let readyResolve;
   let readyReject;
   let isReady = false;
@@ -30,17 +29,16 @@ function worker(t, script, args, { watchdogMs = 15_000, observe } = {}) {
       const category = watchdogFired ? 'watchdog' : spawnError ? 'spawn' : signal ? 'signal' : code === 0 ? 'ok' : 'exit';
       observe?.(`close-${category}`);
       if (!isReady) readyReject(new Error(`Worker closed before ready (${category})`));
-      resolve({ code, stderr });
+      resolve({ code });
     });
   });
   child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
+  child.stderr.resume();
   child.stdout.on('data', text => {
     if (isReady) return;
     stdout += text;
     if (stdout === 'ready\n') { isReady = true; observe?.('ready'); readyResolve(); }
   });
-  child.stderr.on('data', text => { if (!observe) stderr += text; });
   const watchdog = setTimeout(() => { watchdogFired = true; child.kill(); }, watchdogMs);
   closed.then(() => clearTimeout(watchdog));
   t.after(async () => {
@@ -147,7 +145,7 @@ test('a crash around atomic lock publication leaves either no lock or a recovera
       `, [setup.stateDir, session.key, lock, phase]);
       await child.ready;
       const result = await child.closed;
-      assert.equal(result.code, phase === 'after-link' ? 38 : 37, result.stderr);
+      assert.equal(result.code, phase === 'after-link' ? 38 : 37);
       assert.equal(fs.existsSync(lock), phase === 'after-link');
       if (phase === 'after-link') assert.doesNotThrow(() => JSON.parse(fs.readFileSync(lock, 'utf8')));
       updateSession(session, state => { state.recovered = true; });
@@ -325,11 +323,11 @@ test('an old live owner is waited for and never stolen', { timeout: 15_000 }, as
   `, [setup.stateDir, session.key, lock, originalLock]);
   await contender.ready;
   const contended = await contender.closed;
-  assert.equal(contended.code, 0, contended.stderr);
+  assert.equal(contended.code, 0);
   assert.equal(fs.readFileSync(lock, 'utf8'), originalLock);
   fs.writeFileSync(gate, 'release');
   const released = await owner.closed;
-  assert.equal(released.code, 0, released.stderr);
+  assert.equal(released.code, 0);
   updateSession(session, state => { state.counter = (state.counter ?? 0) + 1; });
   assert.equal(readSession(session).counter, 2);
 });
@@ -732,7 +730,34 @@ test('C4-P1#3a: same-process lock contention uses cached ownStart without spawni
   const child = worker(t, script, [lockDir], { watchdogMs: 15_000 });
   await child.ready;
   const result = await child.closed;
-  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.code, 0);
+});
+
+test('a stalled foreign PID probe cannot delay acquisition after the owner releases its lock', {
+  skip: !['win32', 'darwin'].includes(process.platform),
+}, async t => {
+  const { root } = await fixture(t);
+  const lock = path.join(root, 'state.lock');
+  const identity = { procStartFt: '133700000000000100', procStartUtc: '2026-10-15T07:08:09.000Z' };
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.ppid, token: 'foreign', ...identity }));
+  let probes = 0, released = false, stalled = true, timeout;
+  t.after(() => clearTimeout(timeout));
+  const probe = pid => {
+    if (pid === process.pid) return null;
+    ++probes;
+    return new Promise(resolve => {
+      setTimeout(() => {
+        fs.unlinkSync(lock);
+        released = true;
+        timeout = setTimeout(() => { stalled = false; resolve(null); }, 1000);
+      }, 30);
+    });
+  };
+  await withStateLockAsync(root, () => {
+    assert.deepEqual([probes, released, stalled], [1, true, true]);
+    assert.equal(JSON.parse(fs.readFileSync(lock)).pid, process.pid);
+  }, { probe });
+  assert.equal(fs.existsSync(lock), false);
 });
 
 test('C4-P1#3b: foreign live owner throttles repeated start-time probes to 500ms while preserving guard re-verification', {
@@ -872,7 +897,7 @@ test('C4-P1#3c: cold-start shared ownStart warmup does not kill slow PowerShell 
   const child = worker(t, script, [setup.root, slowHelper], { watchdogMs: 15_000 });
   await child.ready;
   const result = await child.closed;
-  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.code, 0);
 });
 
 test('R2-C4-P1#2: atomic lock handoff open/read races retry as LOCK_CHANGED past 500ms and valid reads reset incompleteUntil', async t => {
@@ -1092,7 +1117,7 @@ test('R2-C4-P2#7: injected probe bypasses cached module ownStart', {
   const child = worker(t, script, [setup.root, customToken, fieldName], { watchdogMs: 15_000 });
   await child.ready;
   const result = await child.closed;
-  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.code, 0);
 });
 
 test('R3-C4-P2#1: inspectStateLocks propagates signal cancellation/deadline and retries transient LOCK_CHANGED and Windows sharing errors before warning', async t => {

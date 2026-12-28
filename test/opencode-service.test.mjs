@@ -232,6 +232,28 @@ test('discovery honors priority order (seam > env URL > serviceFile > service.js
   }
 });
 
+test('OpenCode discovery retries vanished registrations and honors Windows filename casing', async t => {
+  const stateDir = makeTempDir(t);
+  const names = process.platform === 'win32' ? ['Service.JSON', 'SERVICE-Beta.JsOn'] : ['service.json', 'service-Beta.json'];
+  for (const name of names) {
+    fs.writeFileSync(path.join(stateDir, name), JSON.stringify({ url: 'http://127.0.0.1:4096', pid: process.pid }));
+  }
+  for (const discover of [discoverOpenCodeRegistrations, discoverOpenCodeRegistrationsAsync]) {
+    let gap = true;
+    const fsImpl = Object.create(fs);
+    fsImpl.openSync = (...args) => {
+      if (gap) {
+        gap = false;
+        throw Object.assign(new Error(), { code: 'ENOENT' });
+      }
+      return fs.openSync(...args);
+    };
+    const result = await discover({ env: {}, opencode: { stateDir }, fsImpl });
+    assert.deepEqual(result.registrations.map(reg => reg.channel), ['default', 'Beta']);
+    assert.equal(result.issues.length, 0);
+  }
+});
+
 test('OpenCode out-of-range PIDs are damaged registrations, never evidence of standalone mode', async t => {
   const stateDir = makeTempDir(t);
   const url = 'http://127.0.0.1:4096';
@@ -252,7 +274,7 @@ test('OpenCode info rejects explicit legacy servers and keeps arbitrary version 
     env: {},
     opencode: { url: 'http://127.0.0.1:4096', fetch: async () => Response.json({ version, pid: 123 }) },
   });
-  for (const legacy of ['1.8.1', 'v1.9.0-beta']) {
+  for (const legacy of ['0.9.4', 'v0.8.2-beta', '1.8.1', 'v1.9.0-beta']) {
     const probe = await probeOpenCodeService(options(legacy));
     assert.equal(probe.reason, 'protocol_incompatible');
     await assert.rejects(resolveLiveOpenCodeService(options(legacy)), error => error.reason === probe.reason);
@@ -435,11 +457,10 @@ function runChildEval(code, env) {
       windowsHide: true,
     });
     let stdout = '';
-    let stderr = '';
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
-    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.stderr.resume();
     child.once('error', reject);
-    child.once('close', codeOut => resolve({ code: codeOut, stdout, stderr }));
+    child.once('close', codeOut => resolve({ code: codeOut, stdout }));
   });
 }
 
@@ -479,7 +500,7 @@ test('security H1: bypasses HTTP_PROXY/NODE_USE_ENV_PROXY, blocks NODE_DEBUG=htt
       MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: secretPw,
     },
   );
-  assert.equal(proxyChild.code, 0, proxyChild.stderr);
+  assert.equal(proxyChild.code, 0);
   const proxyOut = JSON.parse(proxyChild.stdout.trim());
   assert.equal(proxyOut.reachable, true);
   assert.equal(proxyOut.version, '2.5.0');
@@ -500,7 +521,7 @@ test('security H1: bypasses HTTP_PROXY/NODE_USE_ENV_PROXY, blocks NODE_DEBUG=htt
       MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: secretPw,
     },
   );
-  assert.equal(debugChild.code, 0, debugChild.stderr);
+  assert.equal(debugChild.code, 0);
   const debugOut = JSON.parse(debugChild.stdout.trim());
   assert.equal(debugOut.probe.reachable, false);
   assert.equal(debugOut.probe.reason, 'access_denied');

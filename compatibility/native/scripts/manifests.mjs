@@ -97,8 +97,21 @@ const PUBLIC_INTERFACE_URLS = {
 const INTERFACE_FIELDS = new Set([...INTERFACE_ASSET_FIELDS, ...INTERFACE_TEXT_FIELDS,
   ...INTERFACE_LIST_FIELDS, ...Object.keys(PUBLIC_INTERFACE_URLS)]);
 
-// Archives, the native mirror and local stages do not ship the source commands.
-export function runtimePackageJson({ scripts, ...metadata }) { return metadata; }
+// A checkout may have private npm config, commands and registry URLs. Only
+// public project links and the runtime fields belong in distributable copies.
+export function runtimePackageJson({ name, version, author, license, description, engines }) {
+  return {
+    name, version,
+    author: typeof author === 'string' ? author : undefined,
+    license: typeof license === 'string' ? license : undefined,
+    repository: { type: 'git', url: `git+${PUBLIC_REPOSITORY_URL}.git` },
+    homepage: `${PUBLIC_REPOSITORY_URL}#readme`,
+    bugs: { url: PUBLIC_INTERFACE_URLS.supportURL },
+    private: true, type: 'module',
+    description: typeof description === 'string' ? description : undefined,
+    engines: typeof engines?.node === 'string' ? { node: engines.node } : undefined,
+  };
+}
 
 function readBytes(rootDirectory, relative) {
   const filename = path.join(rootDirectory, relative);

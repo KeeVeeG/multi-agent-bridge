@@ -62,7 +62,7 @@ function oldInstallation(t) {
   const options = { homeDir, env: {}, log: value => logs.push(value), execute(app, args, { cwd = homeDir } = {}) {
     const result = spawnSync(process.execPath, [path.join(root, 'test', 'fixtures', 'fake-plugin-cli.mjs'), homeDir, app, ...args],
       { cwd, encoding: 'utf8', windowsHide: true });
-    if (result.status !== 0) throw new Error(`${app} ${args.slice(0, 3).join(' ')} failed (${result.status}).\n${result.stderr.trim()}`);
+    if (result.status !== 0) throw new Error(`${app} ${args.slice(0, 3).join(' ')} failed (${result.status}).`);
     return result.stdout;
   } };
   return { ...setup, staging, backup, marketplacePath, settingsPath, stateFile, codexConfig, logs, options };
@@ -115,7 +115,8 @@ test('an old Codex plugin held open by running Codex is turned off, and a later 
   assert.match(config, new RegExp(`\\[plugins\\."${oldPlugin}@personal"\\]\\nenabled = false\\n`));
   assert.match(config, new RegExp(`\\[plugins\\.'${oldPlugin}@${oldCatalog}'\\]\\nenabled = false\\n`));
   assert.match(config, /\[plugins\."multi-agent-bridge@personal"\]\nenabled = true/);
-  assert.ok(f.logs.some(line => line.startsWith(`Turned off codex plugin ${oldPlugin}@personal`) && line.includes('os error 32')));
+  assert.ok(f.logs.some(line => line.startsWith(`Turned off codex plugin ${oldPlugin}@personal`) && line.includes('Restart Codex')));
+  assert.ok(f.logs.every(line => !line.includes('os error 32') && !line.includes(f.homeDir)));
   fs.rmSync(inUse);
   await main(['--codex'], f.options);
   assert.doesNotMatch(fs.readFileSync(f.codexConfig, 'utf8'), new RegExp(oldPlugin));
@@ -223,7 +224,7 @@ test('Windows privacy diagnostic warns on inherited read access without changing
   fs.mkdirSync(parent);
   const options = { encoding: 'utf8', windowsHide: true };
   const grant = spawnSync('icacls.exe', [parent, '/grant', '*S-1-5-32-545:(OI)(CI)(RX)'], options);
-  assert.equal(grant.status, 0, grant.stderr);
+  assert.equal(grant.status, 0);
   const directory = path.join(parent, 'state');
   // Exercise the real ACL result independently of the doctor's shorter interactive budget:
   // on a loaded host, an honest timeout is inconclusive, not evidence of a missing grant.
@@ -231,7 +232,7 @@ test('Windows privacy diagnostic warns on inherited read access without changing
   assert.match(await probe(), /may grant other accounts access.*private per-user/);
   fs.mkdirSync(directory);
   const before = spawnSync('icacls.exe', [directory], options);
-  assert.equal(before.status, 0, before.stderr);
+  assert.equal(before.status, 0);
   const warning = await probe();
   assert.match(warning, /may grant other accounts access.*private per-user/);
   assert.ok(!warning.includes(f.homeDir));
@@ -278,7 +279,7 @@ test('two current selectors cannot escape a legacy-only root after a transient i
     try { process.stdout.write(defaultStateDir({ homeDir: process.argv[1], env: {} })); }
     catch (error) { process.stdout.write(error.reason ?? 'unexpected'); }`;
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, f.homeDir], { encoding: 'utf8', windowsHide: true });
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0);
   assert.equal(result.stdout, 'state_unavailable');
   assert.equal(fs.existsSync(defaultStatePath(f.homeDir)), false);
   assert.ok(fs.existsSync(f.oldState));
@@ -369,7 +370,7 @@ test('1.x bridge-claude-codex artifacts, permissions, and state directory migrat
   const options = { homeDir, env: {}, log: value => logs.push(value), execute(app, args, { cwd = homeDir } = {}) {
     const result = spawnSync(process.execPath, [path.join(root, 'test', 'fixtures', 'fake-plugin-cli.mjs'), homeDir, app, ...args],
       { cwd, encoding: 'utf8', windowsHide: true });
-    if (result.status !== 0) throw new Error(`${app} ${args.slice(0, 3).join(' ')} failed (${result.status}).\n${result.stderr.trim()}`);
+    if (result.status !== 0) throw new Error(`${app} ${args.slice(0, 3).join(' ')} failed (${result.status}).`);
     return result.stdout;
   } };
 
@@ -433,7 +434,7 @@ test('Installer H2 & M4: send_to_claude deny does not block future installs, and
     execute(app, args, { cwd = homeDir } = {}) {
       const result = spawnSync(process.execPath, [path.join(root, 'test', 'fixtures', 'fake-plugin-cli.mjs'), homeDir, app, ...args],
         { cwd, encoding: 'utf8', windowsHide: true });
-      if (result.status !== 0) throw new Error(`${app} ${args.slice(0, 3).join(' ')} failed (${result.status}).\n${result.stderr.trim()}`);
+      if (result.status !== 0) throw new Error(`${app} ${args.slice(0, 3).join(' ')} failed (${result.status}).`);
       return result.stdout;
     },
   };

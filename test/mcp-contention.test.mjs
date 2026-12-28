@@ -25,15 +25,15 @@ function startChild(root, env) {
   const child = fork(childFile, { cwd: root, env, execArgv: [], silent: true, windowsHide: true });
   const events = new EventEmitter();
   const replies = new Map(), signals = new Map();
-  let next = 0, stopped, stderr = '';
+  let next = 0, stopped;
   const closed = new Promise(resolve => child.once('close', (code, signal) => {
-    stop(new Error(`MCP child closed (${code ?? signal}): ${stderr}`));
+    stop(new Error(`MCP child closed (${code ?? signal})`));
     resolve({ code, signal });
   }));
   function stop(error) { stopped ??= error; events.emit('update'); }
   child.on('error', stop);
   child.stdin.on('error', stop);
-  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  child.stderr.resume();
   createInterface({ input: child.stdout }).on('line', line => {
     try {
       const reply = JSON.parse(line);
@@ -47,9 +47,7 @@ function startChild(root, env) {
     while (!map.has(key)) {
       if (stopped) throw stopped;
       await once(events, 'update', { signal }).catch(error => {
-        const lastToolReply = [...replies.values()].findLast(reply => reply.id?.startsWith('tools/call:'));
-        throw new Error(`Timed out waiting for ${key} from the MCP child: ${stderr}` +
-          (map === signals && lastToolReply ? `\nLast tool reply: ${JSON.stringify(lastToolReply)}` : ''), { cause: error });
+        throw new Error(`Timed out waiting for ${key} from the MCP child`, { cause: error });
       });
     }
     return map.get(key);

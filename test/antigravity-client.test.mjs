@@ -1155,7 +1155,7 @@ test('Wave 1B: Rule B timeout trips preferDiskIndexUntil, binds owning surface d
 
   let mode = 'hang_list'; // hang ListConversations, answer GetConversation for IDE roots
   let listRequests = 0;
-  let getDelayMs = 0;
+  let blockedCandidates = 0;
   const timers = new Set();
   const server = await mockConnectServer(t, (info, _req, res) => {
     if (mode === '401') {
@@ -1181,6 +1181,10 @@ test('Wave 1B: Rule B timeout trips preferDiskIndexUntil, binds owning surface d
       return;
     }
     if (info.url === '/product.v1.ConversationService/GetConversation') {
+      if (mode === 'partial' && info.json.conversationId.startsWith('dddddddd-')) {
+        blockedCandidates++;
+        return; // Stay pending until the client stops its scan.
+      }
       if (mode === 'hang_all') {
         const timer = setTimeout(() => { if (!res.destroyed && !res.writableEnded) res.end('{}'); }, 30_000);
         timer.unref?.();
@@ -1204,13 +1208,7 @@ test('Wave 1B: Rule B timeout trips preferDiskIndexUntil, binds owning surface d
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ code: 'not_found' }));
       };
-      if (getDelayMs > 0) {
-        const timer = setTimeout(respond, getDelayMs);
-        timer.unref?.();
-        timers.add(timer);
-      } else {
-        respond();
-      }
+      respond();
     }
   });
   t.after(() => { for (const timer of timers) clearTimeout(timer); });
@@ -1273,9 +1271,8 @@ test('Wave 1B: Rule B timeout trips preferDiskIndexUntil, binds owning surface d
   );
   assert.equal(listState.snapshotIfFresh(), null, 'fatal LS error must clear cached snapshot');
 
-  // 5. Soft-stop partial warning: add 10 more slow disk UUIDs and stop mid-scan after finding at least 1 root!
-  mode = 'hang_list';
-  getDelayMs = 120;
+  // 5. Answer known roots immediately and stall on the first new disk ID.
+  mode = 'partial';
   for (let i = 3; i <= 12; i++) {
     fs.writeFileSync(path.join(ideConvDir, `dddddddd-0000-4000-8000-${String(i).padStart(12, '0')}.db`), '');
   }
@@ -1292,10 +1289,11 @@ test('Wave 1B: Rule B timeout trips preferDiskIndexUntil, binds owning surface d
     concurrency: 1,
   });
   assert.ok(partialRes.conversations.length >= 1, 'soft-stop should return partial roots found so far');
+  assert.ok(blockedCandidates > 0, 'scan must reach a pending request before stopping');
   assert.deepEqual(partialRes.warnings, [ANTIGRAVITY_PARTIAL_LIST_WARNING]);
 
   // 6. probeAntigravityLsHealth: survives hung ListConversations via GetConversation fallback; fails on 401 and HTML 404.
-  getDelayMs = 0;
+  mode = 'hang_list';
   const freshHealthState = createAntigravityListState();
   assert.equal(
     await probeAntigravityLsHealth({ lsAddress: server.lsAddress, csrfToken: 'tok-rule-b', timeoutMs: 600, listState: freshHealthState }),
@@ -1977,6 +1975,76 @@ test('R2-6/R2-7/R2-9: win32 readEnvValue last-key override, scanDiskBackedConver
   }
 });
 
+test('Antigravity listing preserves sibling results when the direct surface times out', async t => {
+  const { stateDir } = await nativeFixture(t);
+  const csrfToken = 'test';
+  let directClosed = false;
+  const direct = await mockConnectServer(t, (_info, _req, res) => {
+    res.on('close', () => { directClosed = true; });
+  });
+  let siblingWhilePending = false;
+  const sibling = await mockConnectServer(t, (_info, _req, res) => {
+    siblingWhilePending = !directClosed;
+    res.end('{"conversations":[{"conversationId":"other"}]}');
+  });
+  const host = await startAntigravityHostServer({ stateDir, lsAddress: sibling.lsAddress, csrfToken, env: {} });
+  t.after(() => host.close());
+  const call = startCall({ deadlineMs: 3_000 });
+  t.after(() => call.dispose());
+  const env = { ANTIGRAVITY_LS_ADDRESS: direct.lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken };
+  const result = await listAntigravityConversations({ stateDir, env, signal: call.signal });
+  assert.equal(siblingWhilePending, true);
+  assert.deepEqual(result.conversations.map(row => row.conversation_id), ['other']);
+  assert.ok(result.warnings.some(warning => /direct/i.test(warning)));
+  const controller = new AbortController();
+  const listing = listAntigravityConversations({ stateDir, env, signal: controller.signal });
+  controller.abort();
+  await assert.rejects(listing, { name: 'AbortError' });
+});
+
+test('Antigravity disk listing preserves a complete snapshot when a scan is incomplete', async t => {
+  const { root } = await nativeFixture(t);
+  const dir = path.join(root, 'conversations');
+  fs.mkdirSync(dir);
+  const main = crypto.randomUUID();
+  const mainDb = path.join(dir, main + '.db');
+  fs.writeFileSync(mainDb, '');
+  fs.utimesSync(mainDb, 100, 100);
+  for (let i = 0; i < 250; i++) fs.writeFileSync(path.join(dir, crypto.randomUUID() + '.db'), '');
+  const stalled = crypto.randomUUID();
+  const { lsAddress } = await mockConnectServer(t, ({ json }, _req, res) => {
+    const id = json.conversationId;
+    if (id === stalled) return;
+    res.end(JSON.stringify({ conversation: { id, ...(id === main ? {} : { parentConversationId: main }) } }));
+  });
+  const listState = createAntigravityListState();
+  listState.preferDiskIndexUntil = performance.now() + 60_000;
+  const complete = { conversations: [{ conversation_id: main }], capturedAt: performance.now() };
+  listState.lastSnapshot = complete;
+  let metrics;
+  const list = () => listAntigravityConversationsDirect({
+    env: { ANTIGRAVITY_APP_DATA_DIR: root }, lsAddress, csrfToken: 'test', listState,
+    onMetrics: value => { metrics = value; },
+  });
+  await t.test('probe cap', async () => {
+    const result = await list();
+    assert.equal(metrics.scanned, 250);
+    assert.equal(metrics.partial, true);
+    assert.ok(result.warnings.length > 0);
+    assert.equal(listState.lastSnapshot, complete);
+  });
+  fs.writeFileSync(path.join(dir, stalled + '.db'), '');
+  for (const phase of ['timeout', 'backoff']) {
+    await t.test(phase, async () => {
+      const result = await list();
+      assert.deepEqual(result.conversations.map(row => row.conversation_id), [main]);
+      assert.equal(metrics.partial, true);
+      assert.deepEqual(result.warnings, [ANTIGRAVITY_PARTIAL_LIST_WARNING]);
+      assert.equal(listState.lastSnapshot, complete);
+    });
+  }
+});
+
 test('Antigravity Connect refuses generic health JSON as a target or a list response', async t => {
   const { lsAddress } = await mockConnectServer(t, (_info, _req, res) => res.end('{"status":"ok"}'));
   const options = { lsAddress, csrfToken: 'test' };
@@ -2002,19 +2070,45 @@ test('Antigravity Connect filters mismatched roots and parent markers masked by 
   assert.equal(record.isSubagent, true);
 });
 
-test('Antigravity Connect never resends a written message on a 200 list response', async t => {
-  const { lsAddress, requests } = await mockConnectServer(t, (_info, _req, res) => res.end('{"conversations":[]}'));
+test('Antigravity CLI ambiguous RPC codes override incidental diagnostics', async t => {
+  const { lsAddress } = await mockUnimplementedSendServer(t);
+  for (const [out, stderr] of [
+    [{ code: 'deadline_exceeded' }, 'Warning: optional config file not found'],
+    [{ error: { code: 'unavailable' } }, 'Usage: agy agentapi send-message'],
+    [{}, 'rpc error: code = DeadlineExceeded desc = timeout\nUsage: agy'],
+  ]) {
+    await assert.rejects(sendAntigravityMessageDirect({
+      lsAddress, csrfToken: 'test', conversationId: 'target', text: 'once',
+      binary: { command: 'fake-agy', prefixArgs: [] },
+      execFileImpl(_cmd, _args, _options, callback) {
+        queueMicrotask(() => callback(Object.assign(new Error('exit 1'), { code: 1 }), JSON.stringify(out), stderr));
+        return { kill() {} };
+      },
+    }), { reason: 'delivery_unconfirmed', deliveryUnknown: true });
+  }
+});
+
+test('Antigravity Connect never resends a written message on an unexpected 200 response', async t => {
+  let response = {};
+  const { lsAddress, requests } = await mockConnectServer(t, (_info, _req, res) => res.end(JSON.stringify(response)));
   let cliCalls = 0;
-  await assert.rejects(sendAntigravityMessageDirect({
+  const send = () => sendAntigravityMessageDirect({
     lsAddress, csrfToken: 'test', conversationId: 'target', text: 'once',
     binary: { command: 'fake-agy', prefixArgs: [] },
     execFileImpl(_cmd, _args, _options, callback) {
       cliCalls++;
       callback(null, '{"response":{"sendMessage":{"recipientId":"target"}}}');
     },
-  }), error => error.reason === 'delivery_unconfirmed' && error.deliveryUnknown === true);
+  });
+  assert.equal((await send()).status, 'submitted');
+  const invalid = [
+    { conversations: [] }, { success: false }, { status: 'rejected' }, { conversation: { conversationId: 'other' } },
+  ];
+  for (response of invalid) {
+    await assert.rejects(send(), { reason: 'delivery_unconfirmed', deliveryUnknown: true });
+  }
   assert.equal(cliCalls, 0);
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, invalid.length + 1);
 });
 
 test('Antigravity Connect never echoes arbitrary short response codes in errors', async t => {

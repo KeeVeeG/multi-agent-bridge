@@ -29,7 +29,7 @@ import {
 import { MAX_CODEX_CHAT_LIMIT } from '../lib/providers/codex/desktop.mjs';
 // Load tool modules at startup: late imports could mix versions after an in-place update.
 import { warmLedgerWorker } from '../lib/call-store.mjs';
-import { PANEL_CATALOG, executeBridgeTool, hasCodexCallerMetadata } from '../lib/bridge-service.mjs';
+import { PANEL_CATALOG, executeBridgeTool, hasCodexCallerMetadata, usesClaudeIdentity } from '../lib/bridge-service.mjs';
 import { ALL_DIRECTIONS, DEFAULT_PANEL_APP, ISSUE_SOURCES, PEER_DIRECTIONS, PEER_PROVIDER_IDS, PROVIDER_IDS, PROVIDERS } from '../lib/providers/index.mjs';
 import { publishCodexHost, getCodexHosts } from '../lib/providers/codex/host.mjs';
 import { hasAntigravityCallerMetadata } from '../lib/providers/antigravity/caller.mjs';
@@ -66,6 +66,7 @@ const PEER_APP_NAMES = PEER_PROVIDER_IDS.map(id => PROVIDERS[id].displayName);
 const MAX_LIST_LIMIT = Math.max(...PROVIDER_IDS.map(id => PROVIDERS[id].maxListLimit));
 const appField = { type: 'string', enum: APPS, description: `Target application: ${formatList(APPS, 'or')}.` };
 const peerAppField = { type: 'string', enum: PEER_APPS, description: `Peer application (${formatList(PEER_APPS, 'or')}); defaults to "${DEFAULT_PANEL_APP}".` };
+const expectedOwner = textProperty('Owner returned by bridge_panel. Reject the call if the current Codex chat has changed.', 512);
 const endpoint = schema({ app: { type: 'string', enum: APPS }, id: outputText,
   host_id: { type: 'string', pattern: '^ssh:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$', description: 'Pinned SSH host for a remote Codex endpoint. Absent for local routes.' } }, ['app', 'id']);
 const delivery = schema({
@@ -256,6 +257,7 @@ export const TOOLS = [
     title: 'Read bridge conversation',
     description: 'Read one page of bridge messages for the selected peer conversation and this Codex chat.',
     inputSchema: schema({
+      expected_owner_thread_id: expectedOwner,
       app: peerAppField,
       session_id: textProperty('Exact selected peer conversation ID (alias of target_id).', 512),
       target_id: textProperty('Exact selected peer conversation ID (alias of session_id).', 512),
@@ -277,6 +279,7 @@ export const TOOLS = [
     title: 'Manually send message to peer conversation',
     description: 'Send the user’s text to the selected live peer conversation and copy it to this Codex chat.',
     inputSchema: schema({
+      expected_owner_thread_id: expectedOwner,
       app: peerAppField,
       session_id: textProperty('Exact selected live peer conversation ID (alias of target_id).', 512),
       target_id: textProperty('Exact selected live peer conversation ID (alias of session_id).', 512),
@@ -292,6 +295,7 @@ export const TOOLS = [
     title: 'Retry the Codex manual-send notice',
     description: 'Retry only a safely unposted Codex copy, never the original peer send or an uncertain copy.',
     inputSchema: schema({
+      expected_owner_thread_id: expectedOwner,
       app: peerAppField,
       session_id: textProperty('Exact original peer recipient ID (alias of target_id).', 512),
       target_id: textProperty('Exact original peer recipient ID (alias of session_id).', 512),
@@ -373,6 +377,9 @@ const SEND_TOOLS = ['send', 'panel_send'];
 function errorResult(error, name) {
   const result = { outcome: errorOutcome(error), ...(error?.notice_outcome ? { notice_outcome: error.notice_outcome } : {}) };
   let text = error instanceof Error ? error.message : 'Bridge tool failed.';
+  // Only an unrecorded non-delivery can repeat the call verbatim. Recorded failures need retry_failed.
+  if (error?.code === 'BRIDGE_OUTPUT_BUSY' && result.outcome.delivered === false &&
+      result.outcome.retry === 'same_id' && !result.outcome.record) text += ' Retry the same call.';
   if (SEND_TOOLS.includes(name)) text = sendErrorText(text, result.outcome);
   return { content: [{ type: 'text', text }, { type: 'text', text: JSON.stringify(result) }], isError: true,
     _meta: { [OUTCOME_META]: result } };
@@ -476,11 +483,9 @@ function startAntigravityHostOnInitialize(env, { claudeClient = false, antigravi
   try {
     if (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN ||
       env.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST === 'off' ||
-      claudeClient ||
+      usesClaudeIdentity({ claudeClient, antigravityClient, opencodeClient }, env) ||
       opencodeClient ||
-      env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode' ||
-      env.CLAUDE_CODE_MESSAGING_SOCKET ||
-      env.CODEX_APP_TOOLS_PIPE_PATH) return null;
+      (!antigravityClient && (env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode' || env.CODEX_APP_TOOLS_PIPE_PATH))) return null;
     if (!antigravityClient && env.MULTI_AGENT_BRIDGE_CLIENT !== 'antigravity') {
       if (env.CODEX_THREAD_ID || callerSessionId({ registryDir: registryOf(env), parentPid: process.ppid }) !== null) return null;
     }
@@ -824,7 +829,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       const hasCodexMeta = hasCodexCallerMetadata(params?._meta);
       const explicitNonClaude = hasCodexMeta || hasAgMeta || antigravityClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity' ||
         hasOcMeta || opencodeClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode';
-      if (claudeClient || env.CLAUDE_CODE_MESSAGING_SOCKET || !explicitNonClaude) {
+      if (usesClaudeIdentity({ claudeClient, antigravityClient, opencodeClient }, env) || !explicitNonClaude) {
         request.callerSessionId = callerSessionId({ registryDir: registryOf(env), parentPid: process.ppid });
       }
     }
@@ -870,7 +875,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
           detail: 'suspend_mutation',
         }, { stateDir: safeStateDir(env), env });
       }
-      activeSend.call.cancel(Object.assign(new Error('The reply stream is busy. Retry the same call.'),
+      activeSend.call.cancel(Object.assign(new Error('The reply stream is busy.'),
         { reason: 'server_busy', code: 'BRIDGE_OUTPUT_BUSY' }));
     }
   }

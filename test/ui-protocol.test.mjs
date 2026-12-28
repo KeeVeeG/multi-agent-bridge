@@ -80,6 +80,13 @@ test('UI helper tools preserve trusted host metadata and reject widget-supplied 
     assert.equal(invalid.result.isError, true);
   }
   assert.equal(calls.length, 1);
+  for (const name of ['panel_history', 'panel_send', 'panel_retry_notice']) {
+    const args = { session_id: target, expected_owner_thread_id: metadata.thread_id,
+      ...(name === 'panel_history' ? {} : { message_id: 'one' }), ...(name === 'panel_send' ? { message: 'user text' } : {}) };
+    const guarded = await client.rpc('tools/call', { name, arguments: args, _meta: metadata });
+    assert.ok(!guarded.result.isError);
+    assert.deepEqual(calls.at(-1), { name, args, metadata });
+  }
   for (const name of ['panel_send', 'panel_retry_notice']) {
     const tool = TOOLS.find(item => item.name === name);
     assert.deepEqual(tool._meta.ui.visibility, ['app']);

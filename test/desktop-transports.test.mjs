@@ -631,6 +631,19 @@ test('R1-2: Codex Desktop O(N) head-cursor chunk queue handles mid-stream compac
   assert.deepEqual(chats.map(c => [c.thread_id, c.title]), [['cursor-compacted', 'Compacted OK']]);
 });
 
+test('inquire retries unclassified pre-write attempt aborts while retaining explicit stop decisions', async () => {
+  for (const [classification, expected] of [[{ wrote: false }, 3], [{ wrote: false, transient: false }, 1], [{ wrote: true }, 1]]) {
+    let attempts = 0;
+    await assert.rejects(inquire(({ signal }) => new Promise((_, reject) => {
+      attempts++;
+      signal.addEventListener('abort', () => reject(Object.assign(new Error('adapter aborted'), {
+        name: 'AbortError', ...classification,
+      })), { once: true });
+    }), { attempts: 3, attemptMs: 10 }), error => error.wrote === classification.wrote && error.inconclusive === true);
+    assert.equal(attempts, expected);
+  }
+});
+
 test('R1-6: inquire() never leaks unhandledRejection when step synchronously aborts parent signal and throws', async t => {
   const unhandled = [];
   const onUnhandled = reason => unhandled.push(reason);

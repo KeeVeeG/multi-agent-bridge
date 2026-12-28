@@ -948,7 +948,7 @@ export async function resolveAntigravityCaller({
     (await getAntigravityHosts({ stateDir, signal }).catch(() => [])).length > 0;
   if (hasEndpoint) {
     try {
-      const conv = await getAntigravityConversation({ stateDir, env, conversationId, signal, antigravity });
+      const conv = await getAntigravityConversation({ stateDir, env, conversationId, signal, antigravity, forCaller: true });
       if (conv?.isSubagent) {
         throw subagentDenied();
       }

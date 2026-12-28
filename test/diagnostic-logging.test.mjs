@@ -29,6 +29,21 @@ import {
 import { failure } from '../lib/outcome.mjs';
 import { formatBytes, parseDiagnosticsArgs, parseDurationMs, runDiagnosticsCli } from '../scripts/diagnostics.mjs';
 
+test('diagnostics CLI rejects invalid arguments without echoing private input', () => {
+  const marker = 'private-input-sample';
+  for (const flag of ['--tail', '--trace', '--app', '--op', '--since', '--unknown']) {
+    let message = '';
+    const code = runDiagnosticsCli({
+      argv: [`${flag}=${marker}`],
+      stderr: { write: text => { message += text; } },
+      stdout: { write: () => assert.fail('invalid arguments cannot produce output') },
+    });
+    assert.equal(code, 1);
+    assert.ok(message.includes(flag === '--unknown' ? 'Unknown option' : flag));
+    assert.equal(message.includes(marker), false);
+  }
+});
+
 const execFileAsync = promisify(execFile);
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const diagnosticsLibUrl = pathToFileURL(path.join(repoRoot, 'lib', 'diagnostics.mjs')).href;
@@ -113,6 +128,26 @@ test('refuses all file and stderr writes when NODE_DEBUG or NODE_DEBUG_NATIVE is
   assert.equal(fs.existsSync(path.join(stateDir, 'diagnostics')), false);
   // Node's own debuglog may write to stderr, but our JSON diagnostic event must NOT be written.
   assert.doesNotMatch(childStderr, /"comp":"mcp"/);
+});
+
+test('stderr mirroring skips a blocked stream and resumes after drain', async t => {
+  const stateDir = makeTempDir(t);
+  let release;
+  const stderr = new Writable({ highWaterMark: 1, write(_chunk, _enc, done) { release = done; } });
+  const emit = () => diagEvent({ comp: 'mcp', lvl: 'warn', op: 'send', ok: false },
+    { stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn,stderr' }, stderr });
+  emit();
+  const first = stderr.writableLength;
+  assert.ok(first > 0);
+  for (let i = 0; i < 10; i++) emit();
+  assert.equal(stderr.writableLength, first);
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stderr.writableLength, 0);
+  emit();
+  assert.ok(stderr.writableLength > 0);
+  release();
+  stderr.end();
 });
 
 test('stderr mirroring is opt-in only and survives async EPIPE and sync write errors without throwing', async t => {
@@ -1177,8 +1212,8 @@ test('4 concurrent OS processes append and roll over without locks, renameSync, 
 
   const results = await Promise.all(Array.from({ length: workers }, (_, idx) => spawnWorker(idx)));
   for (const res of results) {
-    assert.equal(res.code, 0, `worker ${res.workerId} failed with stderr: ${res.stderr}`);
-    assert.equal(res.stderr, '', `worker ${res.workerId} wrote unexpected stderr: ${res.stderr}`);
+    assert.equal(res.code, 0, `worker ${res.workerId} failed`);
+    assert.equal(res.stderr.length, 0, `worker ${res.workerId} wrote unexpected stderr`);
   }
 
   assert.equal(fs.existsSync(path.join(stateDir, 'state.lock')), false, 'lock-free writer must never create state.lock');

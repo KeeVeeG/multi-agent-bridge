@@ -160,6 +160,16 @@ test('one manifest sync after a version bump aligns the package and the native m
 
 test('release ZIPs contain exactly the native or portable allowlist and reproducible bytes with verified checksums', t => {
   const { directory, source } = copySource(t);
+  const packageFile = path.join(source, 'package.json');
+  const local = JSON.parse(fs.readFileSync(packageFile));
+  const marker = 'local-npm-only';
+  local.config = { token: marker };
+  local.publishConfig = { registry: `https://${marker}.invalid` };
+  local.repository.url = local.homepage = local.bugs.url = local.publishConfig.registry;
+  fs.writeFileSync(packageFile, json(local));
+  syncManifests(source);
+  assert.equal(fs.readFileSync(path.join(source, 'compatibility/native/package.json'), 'utf8').includes(marker), false);
+  assert.ok(fs.readFileSync(packageFile, 'utf8').includes(marker), 'local settings remain in the checkout');
   fs.writeFileSync(path.join(source, 'credentials.key'), 'not-a-real-secret');
   fs.writeFileSync(path.join(source, 'state.json'), '{"local":"not-for-release"}');
   const first = buildPackages({ sourceRoot: source, outputDir: path.join(directory, 'first') });
@@ -170,6 +180,7 @@ test('release ZIPs contain exactly the native or portable allowlist and reproduc
     `multi-agent-bridge-portable-${first.version}.zip`,
   ]);
   for (let index = 0; index < first.archives.length; index++) {
+    assert.equal(fs.readFileSync(first.archives[index]).includes(marker), false);
     assert.deepEqual(fs.readFileSync(first.archives[index]), fs.readFileSync(second.archives[index]));
   }
   const native = unzipStored(fs.readFileSync(first.archives[0]));

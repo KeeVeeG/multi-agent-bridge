@@ -6,16 +6,22 @@ import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
+import { performance } from 'node:perf_hooks';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { createClaudeModInbox } from '../lib/providers/claude/mod-inbox.mjs';
 import { canonicalClaudeSocket, resolveClaudeCaller } from '../lib/providers/claude/sessions.mjs';
 import { executeBridgeTool, shouldReportTerminalUnavailable } from '../lib/bridge-service.mjs';
-import { DaemonUnavailableError, NOT_RUNNING_MESSAGE, readDaemonVersions } from '../lib/providers/codex/daemon.mjs';
+import { currentTraceId, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
+import { ABNORMAL_CLOSE, DaemonUnavailableError, NOT_RUNNING_MESSAGE, openDaemon, queueToTerminalThread, readDaemonVersions } from '../lib/providers/codex/daemon.mjs';
 import { publishCodexHost } from '../lib/providers/codex/host.mjs';
+import { codexProvider } from '../lib/providers/codex/index.mjs';
+import { FrameDecoder } from '../lib/providers/codex/ws-jsonrpc.mjs';
 import { codexPeerContent } from '../lib/peer-framing.mjs';
 import { fakeDaemon, fakeQueue } from './codex-daemon-helpers.mjs';
-import { encodeFrame, messageTool, mockPipe } from './native-helpers.mjs';
+import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
 
 const terminalMeta = threadId => ({ 'x-codex-turn-metadata': JSON.stringify({ thread_id: threadId }), threadId });
 
@@ -1006,4 +1012,291 @@ claudeTest('DR01: merged Desktop catalogs keep one recent-thread limit and list 
   const rows = (await executeBridgeTool('list_conversations', { app: 'codex', limit: 1 }, s.context)).conversations.filter(row => row.source === 'desktop');
   assert.equal(rows.filter(row => row.id.startsWith('recent-')).length, 1);
   assert.ok(rows.some(row => row.id === 'pinned-a'));
+});
+
+test('R8 C3-P1-1 & C3-P2-3: daemon request rejects pre-write after EOF/ended stdin, afterUpgrade aborts on EOF, and pre-open EOF settles promptly', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+
+  function wsTextFrame(obj) {
+    const payload = Buffer.from(JSON.stringify(obj));
+    const header = payload.length < 126
+      ? Buffer.from([0x81, payload.length])
+      : Buffer.from([0x81, 126, payload.length >> 8, payload.length & 0xff]);
+    return Buffer.concat([header, payload]);
+  }
+
+  let nextChild;
+  const origSpawn = childProcess.spawn;
+  const spawnMock = t.mock.method(childProcess, 'spawn', (cmd, args, opts) =>
+    cmd === 'mock-r8-daemon-proxy' ? nextChild(args, opts) : origSpawn(cmd, args, opts));
+  syncBuiltinESMExports();
+  t.after(() => { spawnMock.mock.restore(); syncBuiltinESMExports(); });
+
+  function makeProxyChild({ onInit, onUpgrade, preOpenEof = false, preOpenStderr = '', closeDelayMs = null, exitOnStdinEnd = null } = {}) {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.killed = false;
+    child.stdinEnded = false;
+    child.seenMethods = [];
+    child.kill = () => {
+      if (!child.killed) {
+        child.killed = true;
+        child.stdin.destroy();
+        queueMicrotask(() => child.emit('close', null, 'SIGTERM'));
+      }
+      return true;
+    };
+    child.stdin.on('finish', () => {
+      child.stdinEnded = true;
+      if (exitOnStdinEnd !== null && !child.killed) {
+        child.killed = true;
+        queueMicrotask(() => child.emit('close', exitOnStdinEnd, null));
+      }
+    });
+    if (preOpenEof) {
+      child.stdin.resume();
+      queueMicrotask(() => {
+        if (preOpenStderr) child.stderr.end(preOpenStderr);
+        child.stdout.end();
+        if (closeDelayMs !== null) {
+          setTimeout(() => { if (!child.killed) child.emit('close', 1, null); }, closeDelayMs);
+        }
+      });
+      return child;
+    }
+    const decoder = new FrameDecoder({ upgraded: true, clientFrames: true });
+    let buf = Buffer.alloc(0);
+    let upgraded = false;
+    child.stdin.on('data', chunk => {
+      let data = chunk;
+      if (!upgraded) {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        upgraded = true;
+        const key = /Sec-WebSocket-Key: (.+)\r\n/i.exec(buf.subarray(0, end).toString('latin1'))[1].trim();
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        if (onUpgrade) { onUpgrade(child, accept); return; }
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+        data = buf.subarray(end + 4);
+        if (!data.length) return;
+      }
+      for (const ev of decoder.push(data)) {
+        if (ev.type !== 'text') continue;
+        const req = JSON.parse(ev.text);
+        child.seenMethods.push(req.method);
+        if (req.method === 'initialize') {
+          if (onInit) onInit(req, child, wsTextFrame);
+          else child.stdout.write(wsTextFrame({ id: req.id, result: { userAgent: 'r8-proxy' } }));
+        }
+      }
+    });
+    return child;
+  }
+
+  // 1. C3-P1-1: After stdout EOF (during the 250 ms grace window while closed === false), request() rejects pre-write (wrote: false, route_unavailable, !deliveryUnknown).
+  let openChild;
+  nextChild = () => (openChild = makeProxyChild());
+  const conn = await openDaemon({ command: 'mock-r8-daemon-proxy', args: [] });
+  t.after(() => conn.close());
+  const eofSeen = new Promise(resolve => openChild.stdout.once('end', resolve));
+  openChild.stdout.end();
+  await eofSeen;
+  let eofTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'send', app: 'codex' }, () => {
+      eofTrace = currentTraceId();
+      return conn.request('turn/start', { threadId: 't-eof' }, { mutating: true, timeoutMs: 5_000 });
+    }),
+    err => err.reason === 'route_unavailable' && !err.deliveryUnknown,
+  );
+  assert.equal(openChild.seenMethods.includes('turn/start'), false, 'mutating request after stdout EOF must never be written');
+  const eofSpan = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: eofTrace, limit: 50 })
+    .find(e => e.comp === 'codex' && e.phase === 'daemon_rpc' && e.detail === 'daemon_connection_closed');
+  assert.ok(eofSpan, 'expected daemon_connection_closed span');
+  assert.equal(eofSpan.wrote, false);
+  assert.equal(eofSpan.reason, 'route_unavailable');
+
+  // 2. C3-P1-1: If child.stdin is destroyed before request(), mutating request also rejects pre-write without deliveryUnknown.
+  let destroyedChild;
+  nextChild = () => (destroyedChild = makeProxyChild());
+  const conn2 = await openDaemon({ command: 'mock-r8-daemon-proxy', args: [] });
+  t.after(() => conn2.close());
+  destroyedChild.stdin.destroy();
+  await assert.rejects(
+    () => conn2.request('turn/start', { threadId: 't-destroyed' }, { mutating: true, timeoutMs: 5_000 }),
+    err => err.reason === 'route_unavailable' && !err.deliveryUnknown,
+  );
+  assert.equal(destroyedChild.seenMethods.includes('turn/start'), false);
+
+  // 3. C3-P1-1: If stdout emits 'end' before afterUpgrade() resumes from initialize, afterUpgrade() does NOT send 'initialized' or resolve openDaemon().
+  let initEofChild;
+  nextChild = () => (initEofChild = makeProxyChild({
+    onInit(req, child, frame) {
+      child.stdout.write(frame({ id: req.id, result: { userAgent: 'r8-proxy' } }));
+      // Emit 'end' synchronously before afterUpgrade()'s await resumes so stdoutEnded is already true.
+      child.stdout.emit('end');
+    },
+  }));
+  const tInitEof = performance.now();
+  await assert.rejects(
+    () => openDaemon({ command: 'mock-r8-daemon-proxy', args: [], timeoutMs: 5_000 }),
+    err => err instanceof DaemonUnavailableError,
+  );
+  assert.ok(performance.now() - tInitEof < 2_000, 'afterUpgrade EOF must settle via grace timer, not hang for open timeout');
+  assert.equal(initEofChild.seenMethods.includes('initialized'), false, 'afterUpgrade must not send initialized after stdout EOF');
+  assert.equal(initEofChild.stdinEnded, true, 'afterUpgrade EOF must end child.stdin via handleStdoutEnd');
+
+  // 4. C3-P2-3: Pre-open stdout EOF with no close event ends child.stdin and settles promptly via the 250 ms grace timer (not 10 s open timeout), preserving stderr classification.
+  let stuckPreOpen;
+  nextChild = () => (stuckPreOpen = makeProxyChild({ preOpenEof: true }));
+  const tPreEmpty = performance.now();
+  await assert.rejects(
+    () => openDaemon({ command: 'mock-r8-daemon-proxy', args: [], timeoutMs: 8_000 }),
+    err => err instanceof DaemonUnavailableError && /not reachable/.test(err.message),
+  );
+  assert.ok(performance.now() - tPreEmpty < 2_000, 'pre-open stdout EOF without close must settle promptly via 250 ms grace timer');
+  assert.equal(stuckPreOpen.stdinEnded, true, 'pre-open stdout EOF must end child.stdin');
+
+  let stuckPreOpenNotRunning;
+  nextChild = () => (stuckPreOpenNotRunning = makeProxyChild({
+    preOpenEof: true,
+    preOpenStderr: 'failed to connect to socket (os error 10061)\n',
+  }));
+  const tPreNotRunning = performance.now();
+  await assert.rejects(
+    () => openDaemon({ command: 'mock-r8-daemon-proxy', args: [], timeoutMs: 8_000 }),
+    err => err instanceof DaemonUnavailableError && err.message === NOT_RUNNING_MESSAGE,
+  );
+  assert.ok(performance.now() - tPreNotRunning < 2_000);
+  assert.equal(stuckPreOpenNotRunning.stdinEnded, true);
+
+  let promptPreOpenDenied;
+  nextChild = () => (promptPreOpenDenied = makeProxyChild({
+    preOpenEof: true,
+    preOpenStderr: 'Access is denied. (os error 5)\n',
+    exitOnStdinEnd: 1,
+  }));
+  const tPreDenied = performance.now();
+  await assert.rejects(
+    () => openDaemon({ command: 'mock-r8-daemon-proxy', args: [], timeoutMs: 8_000 }),
+    err => err.reason === 'access_denied',
+  );
+  assert.ok(performance.now() - tPreDenied < 200, 'stdin.end() must let pre-open close settle immediately without waiting 250 ms');
+  assert.equal(promptPreOpenDenied.stdinEnded, true);
+});
+
+test('R8 C3-P2-6: queueToTerminalThread sync execFile catch classifies ENOENT and EACCES via launchError consistently with async paths', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  const targetId = randomUUID();
+
+  let syncThrow;
+  const origExecFile = childProcess.execFile;
+  const mockExec = t.mock.method(childProcess, 'execFile', (file, args, opts, cb) => {
+    if (file === 'mock-sync-throw-codex') throw syncThrow;
+    return origExecFile(file, args, opts, cb);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mockExec.mock.restore(); syncBuiltinESMExports(); });
+
+  // 1. Sync ENOENT -> DaemonUnavailableError, wrote: false, reason: route_unavailable.
+  syncThrow = Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
+  let enoentTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'send', app: 'codex' }, () => {
+      enoentTrace = currentTraceId();
+      return queueToTerminalThread({ threadId: targetId, text: 'hello', command: 'mock-sync-throw-codex' });
+    }),
+    err => err instanceof DaemonUnavailableError && err.message === 'The Codex executable could not be started.' && !err.deliveryUnknown,
+  );
+  const enoentSpan = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: enoentTrace, limit: 50 })
+    .find(e => e.comp === 'codex' && e.phase === 'cli_exec');
+  assert.equal(enoentSpan.wrote, false);
+  assert.equal(enoentSpan.reason, 'route_unavailable');
+  assert.equal(enoentSpan.err_code, 'ENOENT');
+
+  // 2. Sync EACCES -> access_denied, wrote: false, reason: access_denied.
+  syncThrow = Object.assign(new Error('spawn EACCES'), { code: 'EACCES' });
+  let eaccesTrace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'send', app: 'codex' }, () => {
+      eaccesTrace = currentTraceId();
+      return queueToTerminalThread({ threadId: targetId, text: 'hello', command: 'mock-sync-throw-codex' });
+    }),
+    err => err.reason === 'access_denied' && /denied/i.test(err.message) && !err.deliveryUnknown,
+  );
+  const eaccesSpan = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: eaccesTrace, limit: 50 })
+    .find(e => e.comp === 'codex' && e.phase === 'cli_exec');
+  assert.equal(eaccesSpan.wrote, false);
+  assert.equal(eaccesSpan.reason, 'access_denied');
+  assert.equal(eaccesSpan.err_code, 'EACCES');
+});
+
+test('R8 C4-P2-3: missing configured MULTI_AGENT_BRIDGE_CODEX_BIN (any case on Windows) is never hidden as an optional skip', async t => {
+  const configuredMissing = new DaemonUnavailableError(
+    'The configured Codex executable was not found. Correct or unset MULTI_AGENT_BRIDGE_CODEX_BIN.',
+    { terminalUnavailable: true },
+  );
+  const unconfiguredMissing = new DaemonUnavailableError(
+    'The Codex executable was not found. Install the Codex CLI, or set MULTI_AGENT_BRIDGE_CODEX_BIN to the path of codex.exe.',
+    { terminalUnavailable: true },
+  );
+  assert.equal(shouldReportTerminalUnavailable(configuredMissing, true), true, 'misconfigured override must be reported even when Desktop succeeds');
+  assert.equal(shouldReportTerminalUnavailable(unconfiguredMissing, true), false, 'unconfigured missing CLI stays hidden for Desktop-only users');
+
+  // Verify codexProvider.list() reports warning + non-zero diagListCounts for a missing configured override (lowercase key on win32).
+  const fixture = await nativeFixture(t);
+  const listTool = { name: 'list_threads', namespace: 'codex_app', inputSchema: { type: 'object', properties: { limit: { type: 'integer' } } } };
+  const pipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, result: { tools: [messageTool, listTool] } }));
+      } else {
+        socket.write(encodeFrame({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'desk-r8', kind: 'codex' }] }) }] },
+        }));
+      }
+    },
+  });
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: pipe.pipePath, threadId: 'ctx-r8' });
+
+  const DIAG_LIST_COUNTS = Symbol.for('multi-agent-bridge.diagListCounts');
+  const binKey = process.platform === 'win32' ? 'multi_agent_bridge_codex_bin' : 'MULTI_AGENT_BRIDGE_CODEX_BIN';
+  const missingBin = path.join(fixture.root, 'missing-codex.exe');
+  const brokenRes = await codexProvider.list({}, {}, {
+    stateDir: fixture.stateDir,
+    env: {
+      MULTI_AGENT_BRIDGE_DAEMON: '',
+      MULTI_AGENT_BRIDGE_CODEX_BIN: '',
+      [binKey]: missingBin,
+      PATH: '',
+      LOCALAPPDATA: '',
+      APPDATA: '',
+    },
+  });
+  assert.ok(brokenRes.warnings.some(w => /The configured Codex executable was not found/.test(w)),
+    `expected configured override warning; got ${JSON.stringify(brokenRes.warnings)}`);
+  assert.ok(brokenRes[DIAG_LIST_COUNTS].warnings >= 1 && brokenRes[DIAG_LIST_COUNTS].issues >= 1,
+    `configured missing override must count in diagListCounts; got ${JSON.stringify(brokenRes[DIAG_LIST_COUNTS])}`);
+
+  // Contrast: unconfigured missing CLI on a Desktop-only machine produces 0 warnings and 0 diagListCounts.
+  const cleanRes = await codexProvider.list({}, {}, {
+    stateDir: fixture.stateDir,
+    env: {
+      MULTI_AGENT_BRIDGE_DAEMON: '',
+      MULTI_AGENT_BRIDGE_CODEX_BIN: '',
+      PATH: '',
+      LOCALAPPDATA: '',
+      APPDATA: '',
+    },
+  });
+  assert.deepEqual(cleanRes.warnings, []);
+  assert.deepEqual(cleanRes[DIAG_LIST_COUNTS], { warnings: 0, issues: 0 });
 });

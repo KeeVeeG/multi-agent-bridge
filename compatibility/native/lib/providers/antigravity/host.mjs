@@ -570,11 +570,11 @@ export async function startAntigravityHostServer({
 
   const server = https.createServer({
     ...TLS_TRANSPORT,
-    handshakeTimeout: 2000,
+    handshakeTimeout: 10_000,
     pskCallback: (_socket, identity) => (identity === generation ? pskKey : null),
   });
   server.maxConnections = 32;
-  server.headersTimeout = 5000;
+  server.headersTimeout = 15_000;
   server.requestTimeout = 55_000;
 
   server.on('connection', socket => {
@@ -911,12 +911,14 @@ export async function startAntigravityHostServer({
         const binaryAvailable = Boolean(resolveBinary());
         let lsReachable = false;
         let lsReason;
+        let lsErrorCode;
         try {
           await checkLsHealth(reqController.signal, 4500);
           lsReachable = true;
         } catch (err) {
           lsReachable = false;
           lsReason = reasonOf(err);
+          if (err?.code === 'ANTIGRAVITY_NON_LOOPBACK') lsErrorCode = err.code;
         }
         annotateDiag({ http_status: 200, ok: true });
         return sendJson(res, 200, {
@@ -927,6 +929,7 @@ export async function startAntigravityHostServer({
           binaryAvailable,
           lsReachable,
           ...(lsReason ? { lsReason } : {}),
+          ...(lsErrorCode ? { lsErrorCode } : {}),
         });
       }
 
@@ -1298,6 +1301,14 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
           const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, total));
           parsed = JSON.parse(text);
         } catch {
+          if (!wrote && statusCode === 408) {
+            span.annotate({ detail: 'host_http_timeout' });
+            return finish(failure(
+              `Antigravity host timed out before completing ${safeEndpoint} (HTTP 408, ${elapsedText}).`,
+              'route_unverified',
+              { deliveryUnknown: false },
+            ));
+          }
           span.annotate({ detail: 'host_invalid_json' });
           return finish(
             wrote
@@ -1306,6 +1317,14 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
           );
         }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          if (!wrote && statusCode === 408) {
+            span.annotate({ detail: 'host_http_timeout' });
+            return finish(failure(
+              `Antigravity host timed out before completing ${safeEndpoint} (HTTP 408, ${elapsedText}).`,
+              'route_unverified',
+              { deliveryUnknown: false },
+            ));
+          }
           span.annotate({ detail: 'host_invalid_json' });
           return finish(
             wrote
@@ -1332,7 +1351,7 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
           }
         }
         if (parsed.ok !== true) {
-          const reason = hasReason(parsed.reason) ? parsed.reason : (wrote ? 'delivery_unconfirmed' : 'internal_error');
+          const reason = hasReason(parsed.reason) ? parsed.reason : (wrote ? 'delivery_unconfirmed' : (statusCode === 408 ? 'route_unverified' : 'internal_error'));
           const deliveryUnknown = Boolean(parsed.deliveryUnknown);
           return finish(failure(
             typeof parsed.message === 'string' && parsed.message.trim()
@@ -1886,13 +1905,15 @@ export async function probeAntigravityHost({ stateDir, env = process.env, signal
         configured: true,
         reachable: false,
         mode: 'direct',
-        hostState: directReason === 'route_unverified'
-          ? 'timeout'
-          : directReason === 'protocol_incompatible'
-            ? 'protocol_incompatible'
-            : directReason === 'access_denied'
-              ? 'access_denied'
-              : 'direct_unreachable',
+        hostState: error?.code === 'ANTIGRAVITY_NON_LOOPBACK'
+          ? 'non_loopback'
+          : directReason === 'route_unverified'
+            ? 'timeout'
+            : directReason === 'protocol_incompatible'
+              ? 'protocol_incompatible'
+              : directReason === 'access_denied'
+                ? 'access_denied'
+                : 'direct_unreachable',
         binaryAvailable,
         detail: probeErrorDetail(error, 'Antigravity Language Server is not reachable.'),
         reason: directReason,
@@ -1971,6 +1992,18 @@ export async function probeAntigravityHost({ stateDir, env = process.env, signal
   }
 
   if (fallbackHealth) {
+    if (fallbackHealth.lsErrorCode === 'ANTIGRAVITY_NON_LOOPBACK') {
+      return {
+        configured: true,
+        reachable: false,
+        mode: 'host',
+        hostState: 'non_loopback',
+        hostAlive: true,
+        binaryAvailable: Boolean(fallbackHealth.binaryAvailable),
+        detail: 'A registered Antigravity host is alive, but its Language Server localhost address resolved to a non-loopback address.',
+        reason: 'route_unverified',
+      };
+    }
     if (fallbackHealth.lsReason === 'route_unverified') {
       return {
         configured: true,
@@ -2023,13 +2056,15 @@ export async function probeAntigravityHost({ stateDir, env = process.env, signal
     configured: true,
     reachable: false,
     mode: 'host',
-    hostState: finalReason === 'route_unverified'
-      ? 'timeout'
-      : finalReason === 'protocol_incompatible'
-        ? 'protocol_incompatible'
-        : finalReason === 'access_denied'
-          ? 'access_denied'
-          : 'unreachable',
+    hostState: lastError?.code === 'ANTIGRAVITY_NON_LOOPBACK'
+      ? 'non_loopback'
+      : finalReason === 'route_unverified'
+        ? 'timeout'
+        : finalReason === 'protocol_incompatible'
+          ? 'protocol_incompatible'
+          : finalReason === 'access_denied'
+            ? 'access_denied'
+            : 'unreachable',
     binaryAvailable: Boolean(binary ?? resolveAntigravityExecutable({ env })),
     detail: probeErrorDetail(lastError, 'Registered Antigravity host endpoints did not answer.'),
     reason: finalReason,

@@ -206,7 +206,7 @@
     }),
   });
   const state = { chats: new Map(), providers: new Map([['claude', LEGACY_CLAUDE_PROVIDER]]), defaultApp: 'claude', providerFilter: 'all',
-    catalogCursor: null, pendingCursorApps: null, catalogWarnings: [], catalogAppendError: '', catalogSignature: '', catalogLoading: false, seenFullCatalog: false, ownerCopy: true,
+    catalogCursor: null, pendingCursorApps: null, catalogWarnings: [], catalogMoreWarnings: [], catalogAppendError: '', catalogSignature: '', catalogLoading: false, seenFullCatalog: false, ownerCopy: true,
     selected: null, tab: 'contacted', query: '', owner: null, ready: false, ownerChanged: false, stopped: false, connectionError: '',
     drafts: new Map(), revisions: new Map(), histories: new Map(), sends: new Map(), refusals: new Map(), outbox: new Map(),
     contacted: new Set(), noticeRetries: new Set(), refreshing: false, refreshQueued: false };
@@ -216,6 +216,8 @@
   let initializeId = null;
   let initialLoad = false;
   let catalogGeneration = 0;
+  let strippedReloadAt = -Infinity;
+  let rpcStrippedMeta = false;
   let poll = null;
   // The Enter action Codex applies, taken only from the host (K03: config.toml can differ from it).
   // Unknown means the safe mode: Enter adds a line and Ctrl/⌘+Enter sends.
@@ -451,15 +453,25 @@
       acceptLauncher(result.data);
       if (initialPanelWaiters.length > 0) receiveInitialPanel(result);
       else {
+        const hasFullMeta = object(result.meta?.[CATALOG]) && Array.isArray(result.meta[CATALOG].sessions);
+        if (!hasFullMeta && (state.seenFullCatalog || result.data.sessions.every(chat => chat?.live === true))) {
+          if (state.catalogLoading) return;
+          const page = catalogOf(result);
+          if (!rpcStrippedMeta && Date.now() - strippedReloadAt >= 2000) {
+            strippedReloadAt = Date.now();
+            loadCatalog({ quiet: state.ready && state.seenFullCatalog }).catch(error => {
+              if (!state.stopped && !state.ownerChanged && !state.ready) showConnectionError(error.message);
+            }).finally(() => { strippedReloadAt = Date.now(); });
+          } else if (rpcStrippedMeta || !state.ready) {
+            applyCatalog([page], null, 'poll');
+          }
+          return;
+        }
         catalogGeneration++;
         const loading = state.catalogLoading;
         state.catalogLoading = false;
         const page = catalogOf(result);
-        if (!page.full && (state.seenFullCatalog || page.sessions.every(chat => chat?.live === true))) {
-          loadCatalog().catch(error => {
-            if (!state.stopped && !state.ownerChanged && !state.ready) showConnectionError(error.message);
-          });
-        } else if (!state.ready && page.full && page.cursor) {
+        if (!state.ready && page.full && page.cursor) {
           loadCatalog({ initial: result }).catch(error => {
             if (!state.stopped && !state.ownerChanged) showConnectionError(error.message);
           });
@@ -551,6 +563,7 @@
     if (order !== state.historyOrder) {
       state.historyOrder = order;
       for (const cache of state.histories.values()) restartBoundary(cache);
+      if (state.selected && !state.stopped && !state.ownerChanged) loadHistory(state.selected, { quiet: true });
     }
     const pendingCursorApps = Array.isArray(full?.pending_cursor_apps)
       ? full.pending_cursor_apps.filter(item => typeof item === 'string' && APP_ID.test(item))
@@ -698,13 +711,19 @@
   const keepChat = key => key === state.selected || Boolean(state.drafts.get(key)) || state.sends.has(key);
   function applyCatalog(pages, cursor, mode) {
     if (state.stopped || state.ownerChanged) return;
-    const seen = new Map(); const warnings = new Set();
-    for (const page of pages) {
+    const seen = new Map();
+    const page1Warnings = new Set();
+    const moreWarnings = new Set();
+    const keepWarning = warning => !/^The catalog scan is incomplete/.test(warning);
+    pages.forEach((page, index) => {
       for (const chat of page.sessions.map(normalizeChat)) if (chat) seen.set(chat.key, chat);
-      for (const warning of page.warnings) if (!/^The catalog scan is incomplete/.test(warning)) warnings.add(warning);
-    }
+      const target = mode === 'append' || index > 0 ? moreWarnings : page1Warnings;
+      for (const warning of page.warnings) if (keepWarning(warning)) target.add(warning);
+    });
     const next = new Map(seen);
-    const complete = mode === 'replace' ? !cursor : mode === 'poll' && (!pages[0].full || !pages[0].cursor);
+    const complete = state.seenFullCatalog && !pages[0]?.full
+      ? false
+      : mode === 'replace' ? !cursor : mode === 'poll' && (!pages[0]?.full || !pages[0].cursor);
     const latestPage = pages[pages.length - 1];
     const pagePendingApps = Array.isArray(latestPage?.pendingCursorApps) ? latestPage.pendingCursorApps : null;
     for (const [key, chat] of state.chats) {
@@ -727,17 +746,21 @@
       state.pendingCursorApps = pagePendingApps;
     }
     if (mode === 'append') {
-      state.catalogWarnings = [...new Set([...state.catalogWarnings, ...warnings])];
+      state.catalogMoreWarnings = [...new Set([...state.catalogMoreWarnings, ...moreWarnings])];
+      state.catalogAppendError = '';
+    } else if (mode === 'replace') {
+      state.catalogWarnings = [...page1Warnings];
+      state.catalogMoreWarnings = [...moreWarnings];
       state.catalogAppendError = '';
     } else {
-      state.catalogWarnings = [...warnings];
-      if (mode === 'replace') state.catalogAppendError = '';
+      state.catalogWarnings = [...page1Warnings];
+      if (complete && !state.catalogCursor) state.catalogMoreWarnings = [];
     }
     state.ready = nextReady; showConnectionError('');
     $('connection-label').textContent = demo ? 'Demo' : 'Desktop connected';
     const providerSig = [...state.providers.values()].map(p => [p.id, p.display_name, p.short_name, p.direction, p.accent, p.paginates_live].join('\u0001')).join('|');
     const signature = providerSig + '\n' + [...state.chats.values()].map(chat => [chat.app, chat.session_id, chat.live, chat.status, chat.title, chat.cwd, chat.project_id, chat.entrypoint, chat.last_activity_at, chat.last_contact_at].join('\u0001')).join('\n')
-      + `\n${state.catalogCursor}\n${(state.pendingCursorApps ?? []).join(',')}\n${state.catalogWarnings.join('\n')}\n${state.catalogAppendError}`;
+      + `\n${state.catalogCursor}\n${(state.pendingCursorApps ?? []).join(',')}\n${state.catalogWarnings.join('\n')}\n${state.catalogMoreWarnings.join('\n')}\n${state.catalogAppendError}`;
     if (signature === state.catalogSignature && !readyChanged) return;
     state.catalogSignature = signature;
     renderChats(); renderConversation({ timeline: false });
@@ -771,6 +794,7 @@
       if (generation !== catalogGeneration || state.stopped || state.ownerChanged) return;
       acceptLauncher(first.data);
       const page = catalogOf(first);
+      if (!initial) rpcStrippedMeta = !page.full;
       if (quiet) return applyCatalog([page], null, 'poll');
       const more = await catalogPages(page.cursor, generation);
       if (!more || generation !== catalogGeneration) return;
@@ -782,7 +806,10 @@
       }
       // A 1.1 launch without its UI metadata lists only live sessions; ask once for the full list.
       // A 1.0 server lists archived sessions in the result itself.
-      if (initial && !page.full && !demo && page.sessions.every(chat => chat?.live === true)) loadCatalog().catch(() => {});
+      if (initial && !page.full && !demo && page.sessions.every(chat => chat?.live === true)) {
+        strippedReloadAt = Date.now();
+        loadCatalog().catch(() => {}).finally(() => { strippedReloadAt = Date.now(); });
+      }
     } catch (error) {
       if (generation !== catalogGeneration) return;
       if (!append) throw error;
@@ -917,7 +944,7 @@
     $('chat-list').replaceChildren(...nodes);
     const more = Boolean(state.catalogCursor);
     const moreNote = hasPaginatedLivePending ? 'More conversations are not listed yet.' : 'Older archived conversations are not listed yet.';
-    const notes = [...new Set([...state.catalogWarnings, ...(state.catalogAppendError ? [state.catalogAppendError] : []), ...(more ? [moreNote] : [])])];
+    const notes = [...new Set([...state.catalogWarnings, ...state.catalogMoreWarnings, ...(state.catalogAppendError ? [state.catalogAppendError] : []), ...(more ? [moreNote] : [])])];
     $('list-foot').hidden = !more && !notes.length;
     $('list-note').textContent = notes.join(' ');
     $('catalog-more').hidden = !more; $('catalog-more').disabled = state.catalogLoading || !state.ready || state.stopped || state.ownerChanged;

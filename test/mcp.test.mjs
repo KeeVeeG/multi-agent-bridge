@@ -1441,7 +1441,7 @@ test('queued Antigravity send preserves receivedAt across MCP send queue delay p
 test('bridge_doctor outputSchema exposes optional strict recent_diagnostics and MCP logs initialize at info level', async t => {
   const fixture = await nativeFixture(t);
   t.after(() => resetDiagnosticsCache());
-  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
 
   const doctorTool = TOOLS.find(item => item.name === 'bridge_doctor');
   assert.equal(doctorTool.outputSchema.required.includes('recent_diagnostics'), false, 'recent_diagnostics must remain optional');
@@ -1498,7 +1498,7 @@ test('bridge_doctor outputSchema exposes optional strict recent_diagnostics and 
 test('C4-P2#8: abortQueued classifies notifications/cancelled as cancelled and skips error logs on clean shutdown', async t => {
   const fixture = await nativeFixture(t);
   t.after(() => resetDiagnosticsCache());
-  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
 
   let releaseFirst;
   let firstStarted;
@@ -1573,10 +1573,10 @@ test('C4-P2#8: abortQueued classifies notifications/cancelled as cancelled and s
 
 test('R7-12: MULTI_AGENT_BRIDGE_CLIENT=antigravity auto-starts Antigravity host even with inherited CODEX_APP_TOOLS_PIPE_PATH', async t => {
   const fixture = await nativeFixture(t);
-  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
   const inheritedPipe = process.platform === 'win32'
     ? `\\\\.\\pipe\\inherited-codex-shell-${randomUUID()}`
-    : path.join(fixture.root, 'inherited-codex.sock');
+    : `/tmp/inherited-codex-${randomUUID().slice(0, 8)}.sock`;
   const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
 
   // 1. Explicit MULTI_AGENT_BRIDGE_CLIENT=antigravity (even with generic clientInfo & inherited CODEX_APP_TOOLS_PIPE_PATH) auto-starts host.

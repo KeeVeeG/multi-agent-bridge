@@ -607,7 +607,7 @@ test('R7-11: stop() aborts in-flight initialize startup tasks (Antigravity host 
   // 1. In-flight startAntigravityHostOnInitialize blocked on state lock aborts promptly on EOF without logging ag_host_init_failed.
   {
     const fixture = await nativeFixture(t);
-    fs.mkdirSync(fixture.stateDir, { recursive: true });
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
     const lockHeld = deferred(), releaseLock = deferred();
     t.after(() => releaseLock.resolve());
     const lockPromise = withStateLockAsync(fixture.stateDir, async () => {
@@ -646,7 +646,7 @@ test('R7-11: stop() aborts in-flight initialize startup tasks (Antigravity host 
   // 2. In-flight publishHostOnInitialize blocked on state lock aborts promptly on EOF and does not write codex-host.json.
   {
     const fixture = await nativeFixture(t);
-    fs.mkdirSync(fixture.stateDir, { recursive: true });
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
     const lockHeld = deferred(), releaseLock = deferred();
     t.after(() => releaseLock.resolve());
     const lockPromise = withStateLockAsync(fixture.stateDir, async () => {
@@ -657,7 +657,7 @@ test('R7-11: stop() aborts in-flight initialize startup tasks (Antigravity host 
 
     const pipePath = process.platform === 'win32'
       ? `\\\\.\\pipe\\codex-r7-abort-${randomUUID()}`
-      : path.join(fixture.root, 'codex-r7-abort.sock');
+      : `/tmp/codex-r7-abort-${randomUUID().slice(0, 8)}.sock`;
     const client = server(t, undefined, {
       env: {
         MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
@@ -680,5 +680,100 @@ test('R7-11: stop() aborts in-flight initialize startup tasks (Antigravity host 
 
     assert.ok(elapsedMs < 3000, `stop() must abort in-flight publishHostOnInitialize instead of waiting 5s (took ${Math.round(elapsedMs)}ms)`);
     assert.equal(fs.existsSync(path.join(fixture.stateDir, 'codex-host.json')), false, 'aborted publishHostOnInitialize must not write codex-host.json');
+  }
+});
+
+test('C9-P1-1: scripts/mcp.mjs avoids AbortSignal.any and classifies 5s initialize deadline as deadline while clean stop() stays quiet', async t => {
+  const source = fs.readFileSync(new URL('../scripts/mcp.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /\bAbortSignal\.any\b/, 'scripts/mcp.mjs must remain compatible with Node 20.0.0–20.2.0 (no AbortSignal.any)');
+
+  const { withStateLockAsync } = await import('../lib/state-lock.mjs');
+  const { readDiagnosticEvents, resetDiagnosticsCache } = await import('../lib/diagnostics.mjs');
+  t.after(() => resetDiagnosticsCache());
+
+  // 1. Real 5s initialize deadline classifies as deadline (BRIDGE_DEADLINE, not ABORT_ERR) and logs ag_host_init_failed.
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    const lockHeld = deferred(), releaseLock = deferred();
+    const lockPromise = withStateLockAsync(fixture.stateDir, async () => {
+      lockHeld.resolve();
+      await releaseLock.promise;
+    });
+    await lockHeld.promise;
+    t.after(async () => {
+      t.mock.timers.reset();
+      releaseLock.resolve();
+      await lockPromise;
+    });
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const client = server(t, undefined, {
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        MULTI_AGENT_BRIDGE_CLIENT: 'antigravity',
+        MULTI_AGENT_BRIDGE_LOG: 'warn',
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42112',
+        ANTIGRAVITY_CSRF_TOKEN: 'c9-p1-1-csrf-token',
+        CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+      },
+    });
+    client.write(request('init', 'initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'antigravity-client', version: '1' } }));
+    for (let i = 0; i < 10; i++) await turn();
+    t.mock.timers.tick(5_000);
+    const reply = await client.response('init');
+    assert.ok(reply?.result?.protocolVersion, 'initialize must resolve once the 5s startup deadline expires');
+
+    client.input.end();
+    await client.done;
+    t.mock.timers.reset();
+    releaseLock.resolve();
+    await lockPromise;
+
+    assert.equal(fs.existsSync(path.join(fixture.stateDir, 'antigravity-host.json')), false);
+    const initFails = readDiagnosticEvents({ stateDir: fixture.stateDir }).filter(e => e.detail === 'ag_host_init_failed');
+    assert.equal(initFails.length, 1, 'real 5s initialize deadline must log ag_host_init_failed');
+    assert.equal(initFails[0].reason, 'deadline', '5s initialize deadline must classify as deadline, not cancelled');
+    assert.equal(initFails[0].err_code, 'BRIDGE_DEADLINE');
+  }
+
+  // 2. Clean stop() before the 5s deadline aborts immediately without logging ag_host_init_failed.
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    const lockHeld = deferred(), releaseLock = deferred();
+    const lockPromise = withStateLockAsync(fixture.stateDir, async () => {
+      lockHeld.resolve();
+      await releaseLock.promise;
+    });
+    await lockHeld.promise;
+    t.after(async () => {
+      releaseLock.resolve();
+      await lockPromise;
+    });
+
+    const client = server(t, undefined, {
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        MULTI_AGENT_BRIDGE_CLIENT: 'antigravity',
+        MULTI_AGENT_BRIDGE_LOG: 'warn',
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42113',
+        ANTIGRAVITY_CSRF_TOKEN: 'c9-p1-1-clean-stop-token',
+        CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+      },
+    });
+    client.write(request('init', 'initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'antigravity-client', version: '1' } }));
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    const startedAt = performance.now();
+    client.input.end();
+    await client.done;
+    const elapsedMs = performance.now() - startedAt;
+    releaseLock.resolve();
+    await lockPromise;
+
+    assert.ok(elapsedMs < 3000, `clean stop() must abort immediately without waiting 5s (took ${Math.round(elapsedMs)}ms)`);
+    const initFails = readDiagnosticEvents({ stateDir: fixture.stateDir }).filter(e => e.detail === 'ag_host_init_failed');
+    assert.equal(initFails.length, 0, 'clean shutdown abort must not log ag_host_init_failed');
   }
 });

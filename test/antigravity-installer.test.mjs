@@ -3246,3 +3246,146 @@ test('R7 Item 7: concurrent first-time --antigravity install that fails before e
   assert.equal(origExists(agConfigDir), true, '~/.gemini/config created by competing installer must remain intact');
   assert.equal(typeof origReadFile, 'function');
 });
+
+test('R8 C10 P1-2: legacy 1-line v2 Antigravity backup holding LEGACY_V2_RETIRED_FILES is never auto-pruned', async t => {
+  const { homeDir } = installerFixture(t);
+  const agConfigDir = path.join(homeDir, '.gemini', 'config');
+  const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+  const agDestination = first.antigravityDestination;
+
+  // Create an older legacy 1-line v2 backup whose current runtime files all match the staged output,
+  // PLUS an edited retired file from LEGACY_V2_RETIRED_FILES (scripts/install.mjs).
+  const legacyBackupWithRetired = path.join(agConfigDir, `.${PLUGIN_NAME}.backup-20200101000000001-11111111-1111-4111-8111-111111111111`);
+  const legacyBackupClean = path.join(agConfigDir, `.${PLUGIN_NAME}.backup-20200101000000002-22222222-2222-4222-8222-222222222222`);
+  const copyDir = (src, dst) => {
+    fs.mkdirSync(dst, { recursive: true });
+    for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+      const from = path.join(src, entry.name);
+      const to = path.join(dst, entry.name);
+      if (entry.isDirectory()) copyDir(from, to);
+      else fs.copyFileSync(from, to);
+    }
+  };
+  copyDir(agDestination, legacyBackupWithRetired);
+  fs.writeFileSync(path.join(legacyBackupWithRetired, 'scripts', 'install.mjs'), '// user-edited retired file\n');
+  fs.writeFileSync(path.join(legacyBackupWithRetired, '.bridge-installed'), 'multi-agent-bridge installer v2\n');
+  assert.equal(antigravityStageKind(legacyBackupWithRetired, { allowEmptySubdirs: false }), 'owned');
+
+  copyDir(agDestination, legacyBackupClean);
+  fs.writeFileSync(path.join(legacyBackupClean, '.bridge-installed'), 'multi-agent-bridge installer v2\n');
+  assert.equal(antigravityStageKind(legacyBackupClean, { allowEmptySubdirs: false }), 'owned');
+
+  // Re-install creates a newer backup and runs pruneAntigravityBackups.
+  const second = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+  assert.ok(second.antigravityBackupDirectory && fs.existsSync(second.antigravityBackupDirectory));
+  assert.equal(fs.existsSync(legacyBackupWithRetired), true, 'legacy v2 backup with uncompared LEGACY_V2_RETIRED_FILES must NOT be auto-pruned');
+  assert.equal(fs.readFileSync(path.join(legacyBackupWithRetired, 'scripts', 'install.mjs'), 'utf8'), '// user-edited retired file\n');
+  assert.equal(fs.existsSync(legacyBackupClean), false, 'clean legacy v2 backup with exact matching runtime file count may still be pruned');
+});
+
+test('R8 C10 P2-5: POSIX in-place sync tightens destination, existing subdirectories, and unchanged files via O_NOFOLLOW + fchmodSync and checks stage files first', { skip: process.platform === 'win32' }, async t => {
+  // 1. Widened permissions on destination, existing subdirs (including unchanged-only dirs), and unchanged files are tightened via fchmodSync.
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    const assetsDir = path.join(agDestination, 'assets');
+    const unchangedFile = path.join(assetsDir, 'bridge.svg');
+    const execUnchangedFile = path.join(agDestination, 'scripts', 'mcp.mjs');
+
+    fs.chmodSync(agDestination, 0o755);
+    fs.chmodSync(assetsDir, 0o755);
+    fs.chmodSync(unchangedFile, 0o644);
+    fs.chmodSync(execUnchangedFile, 0o755);
+
+    const openCalls = [];
+    const fchmodCalls = [];
+    const chmodCalls = [];
+    hookFs(t, 'openSync', original => (file, flags, ...rest) => {
+      openCalls.push({ file: path.resolve(String(file)), flags });
+      return original(file, flags, ...rest);
+    });
+    hookFs(t, 'fchmodSync', original => (fd, mode) => {
+      fchmodCalls.push(mode);
+      return original(fd, mode);
+    });
+    hookFs(t, 'chmodSync', original => (file, mode) => {
+      chmodCalls.push({ file: path.resolve(String(file)), mode });
+      return original(file, mode);
+    });
+    hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination)) {
+        throw Object.assign(new Error('forced in-place sync for POSIX tightening test'), { code: 'EPERM' });
+      }
+      return original(from, to);
+    });
+
+    const second = await main(['--antigravity'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+      liveUpgrade: { enabled: true, dirTimeoutMs: 25, fileTimeoutMs: 500 },
+    });
+    assert.equal(second.antigravityInPlaceReplaced, true);
+    assert.equal(fs.statSync(agDestination).mode & 0o077, 0, 'destination 0o077 bits must be stripped');
+    assert.equal(fs.statSync(assetsDir).mode & 0o077, 0, 'existing subdir 0o077 bits must be stripped');
+    assert.equal(fs.statSync(unchangedFile).mode & 0o777, 0o600, 'unchanged non-exec file must be tightened to 0o600');
+    assert.equal(fs.statSync(execUnchangedFile).mode & 0o777, 0o700, 'unchanged executable file must keep owner execute bit at 0o700');
+
+    const nofollow = fs.constants.O_NOFOLLOW ?? 0;
+    for (const target of [agDestination, assetsDir, unchangedFile, execUnchangedFile]) {
+      const resolved = path.resolve(target);
+      assert.ok(
+        openCalls.some(call => call.file === resolved && (call.flags & nofollow) === nofollow),
+        `expected O_NOFOLLOW openSync on ${target}`,
+      );
+      assert.equal(
+        chmodCalls.some(call => call.file === resolved),
+        false,
+        `must not use path-based chmodSync on ${target}`,
+      );
+    }
+    assert.ok(fchmodCalls.includes(0o700) && fchmodCalls.includes(0o600));
+  }
+
+  // 2. Concurrent edit to an unchanged file before POSIX tightening is caught by checkStageFile (and fails cleanly with lockedPath context).
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    const unchangedFile = path.join(agDestination, 'assets', 'bridge.svg');
+    fs.chmodSync(unchangedFile, 0o644);
+
+    let tampered = false;
+    hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination)) {
+        throw Object.assign(new Error('forced in-place sync for checkStageFile test'), { code: 'EPERM' });
+      }
+      return original(from, to);
+    });
+    const origLstat = fs.lstatSync;
+    hookFs(t, 'lstatSync', original => (file, ...rest) => {
+      if (!tampered && path.resolve(String(file)) === path.resolve(unchangedFile) && rest[0]?.throwIfNoEntry === false) {
+        tampered = true;
+        fs.writeFileSync(unchangedFile, '<svg>concurrently edited</svg>\n');
+      }
+      return original(file, ...rest);
+    });
+    assert.equal(typeof origLstat, 'function');
+
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 25, fileTimeoutMs: 500 },
+      }),
+      /Could not update assets\/bridge\.svg in place.*stage changed/,
+    );
+    assert.equal(tampered, true);
+    assert.equal(fs.readFileSync(unchangedFile, 'utf8'), '<svg>concurrently edited</svg>\n');
+    assert.equal(fs.statSync(unchangedFile).mode & 0o777, 0o644, 'concurrently edited file must not be chmodded');
+  }
+});

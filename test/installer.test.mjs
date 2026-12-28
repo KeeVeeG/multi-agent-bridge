@@ -1239,3 +1239,265 @@ test('R7 Item 1: primary stage and backup files enforce private POSIX permission
   walkAndAssertPrivate(second.destination);
   walkAndAssertPrivate(second.backupDirectory);
 });
+
+test('R8 C10 P1-1 & IU05: writeJsonAtomic preserves prior .previous backup on target publish failure, preserves temporaryBackup on post-publish backup failure, and never retries verifyBeforePublish after linkSync/renameSync publishes on disk', t => {
+  // 1. Failed target publish must NOT clobber prior .previous backup and must clean up temporary/.prev files.
+  {
+    const { homeDir } = fixture(t);
+    const target = path.join(homeDir, 'atomic-order-fail', 'config.json');
+    const priorBackup = previousFile(target);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, '{"v":1}\n');
+    const b1 = writeJsonAtomic(target, { v: 2 }, { expectedPrevious: '{"v":1}\n', retryOptions: { enabled: false } });
+    assert.equal(b1, priorBackup);
+    assert.equal(fs.readFileSync(priorBackup, 'utf8'), '{"v":1}\n');
+    const v2Raw = fs.readFileSync(target, 'utf8');
+
+    const origRename = fs.renameSync;
+    let publishedCallbackCalled = false;
+    fs.renameSync = (src, dst) => {
+      if (path.resolve(String(dst)) === path.resolve(target)) {
+        throw Object.assign(new Error('simulated target publish failure'), { code: 'EACCES' });
+      }
+      return origRename(src, dst);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { v: 3 }, {
+          expectedPrevious: v2Raw,
+          onPublished: () => { publishedCallbackCalled = true; },
+          retryOptions: { enabled: true, timeoutMs: 50 },
+        }),
+        /simulated target publish failure/,
+      );
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(publishedCallbackCalled, false);
+    assert.equal(fs.readFileSync(target, 'utf8'), v2Raw, 'target must remain untouched');
+    assert.equal(fs.readFileSync(priorBackup, 'utf8'), '{"v":1}\n', 'prior .previous backup must NOT be clobbered when target publish fails');
+    assert.deepEqual(
+      fs.readdirSync(path.dirname(priorBackup)).sort(),
+      ['.bridge-installed', 'config.json.previous'],
+      'failed target publish must clean up temporary and .prev files',
+    );
+  }
+
+  // 2. Post-publish backup promotion failure preserves temporaryBackup (does not unlink in finally) and keeps onPublished semantics.
+  {
+    const { homeDir } = fixture(t);
+    const target = path.join(homeDir, 'atomic-backup-promote-fail', 'config.json');
+    const priorBackup = previousFile(target);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, '{"v":1}\n');
+    writeJsonAtomic(target, { v: 2 }, { expectedPrevious: '{"v":1}\n', retryOptions: { enabled: false } });
+    const v2Raw = fs.readFileSync(target, 'utf8');
+
+    const origRename = fs.renameSync;
+    let publishedCallbackCalled = false;
+    fs.renameSync = (src, dst) => {
+      if (path.resolve(String(dst)) === path.resolve(priorBackup)) {
+        throw Object.assign(new Error('simulated post-publish backup promote failure'), { code: 'EACCES' });
+      }
+      return origRename(src, dst);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { v: 3 }, {
+          expectedPrevious: v2Raw,
+          onPublished: () => { publishedCallbackCalled = true; },
+          retryOptions: { enabled: true, timeoutMs: 50 },
+        }),
+        /simulated post-publish backup promote failure/,
+      );
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(publishedCallbackCalled, true, 'onPublished must have fired before post-publish backup promotion');
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { v: 3 });
+    assert.equal(fs.readFileSync(priorBackup, 'utf8'), '{"v":1}\n', 'prior .previous remains intact');
+    const preservedPrev = fs.readdirSync(path.dirname(priorBackup)).filter(name => name.endsWith('.prev'));
+    assert.equal(preservedPrev.length, 1, 'temporaryBackup (.prev) must be preserved when post-publish promotion fails');
+    assert.equal(fs.readFileSync(path.join(path.dirname(priorBackup), preservedPrev[0]), 'utf8'), v2Raw);
+  }
+
+  // 3. Post-publish EBUSY after linkSync or renameSync succeeds on disk must NOT retry verifyBeforePublish().
+  for (const mode of ['link', 'rename']) {
+    const { homeDir } = fixture(t);
+    const target = path.join(homeDir, `atomic-post-publish-ebusy-${mode}`, 'config.json');
+    let expectedPrevious = null;
+    if (mode === 'rename') {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      expectedPrevious = '{"v":1}\n';
+      fs.writeFileSync(target, expectedPrevious);
+    }
+    const hookName = mode === 'link' ? 'linkSync' : 'renameSync';
+    const origFn = fs[hookName];
+    let calls = 0;
+    let onPublishedCalls = 0;
+    fs[hookName] = (src, dst) => {
+      const res = origFn(src, dst);
+      if (path.resolve(String(dst)) === path.resolve(target)) {
+        calls++;
+        throw Object.assign(new Error(`post-publish ${mode} EBUSY`), { code: 'EBUSY' });
+      }
+      return res;
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { v: 2 }, {
+          expectedPrevious,
+          onPublished: () => { onPublishedCalls++; },
+          retryOptions: { enabled: true, timeoutMs: 1000 },
+        }),
+        err => err?.code === 'EBUSY' && err.message === `post-publish ${mode} EBUSY`,
+      );
+    } finally {
+      fs[hookName] = origFn;
+    }
+    assert.equal(calls, 1, `${mode}: must not retry publish after inode already landed at target`);
+    assert.equal(onPublishedCalls, 1, `${mode}: onPublished must be invoked once`);
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { v: 2 });
+    if (mode === 'rename') {
+      const backupDir = path.dirname(previousFile(target));
+      const preservedPrev = fs.readdirSync(backupDir).filter(name => name.endsWith('.prev'));
+      assert.equal(preservedPrev.length, 1, 'rename post-publish error must preserve temporaryBackup');
+      assert.equal(fs.readFileSync(path.join(backupDir, preservedPrev[0]), 'utf8'), expectedPrevious);
+    }
+  }
+});
+
+test('R8 C10 P1-3: readValidatedPathEnv rejects mixed-slash UNC paths and win32 UNC resolutions, and validates MULTI_AGENT_BRIDGE_STATE_DIR before defaultStateDir', async t => {
+  // 1. Mixed-slash UNC paths rejected across all path env vars and binary/service path overrides.
+  for (const key of [
+    'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR', 'XDG_CONFIG_HOME', 'MULTI_AGENT_BRIDGE_STATE_DIR',
+    'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN',
+    'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE', 'MULTI_AGENT_BRIDGE_OPENCODE_BIN',
+  ]) {
+    for (const bad of ['\\/attacker\\share\\dir', '/\\attacker/share/dir']) {
+      const { homeDir } = fixture(t);
+      await assert.rejects(
+        main(['--claude', '--prepare-only'], { homeDir, env: { [key]: bad }, log() {}, execute() { assert.fail('no cli'); } }),
+        new RegExp(`Invalid ${key}`),
+        `${key} must reject mixed-slash UNC ${JSON.stringify(bad)}`,
+      );
+      assert.equal(fs.existsSync(path.join(homeDir, 'plugins')), false);
+    }
+  }
+
+  // 2. MULTI_AGENT_BRIDGE_STATE_DIR is validated BEFORE defaultStateDir touches fs.lstatSync.
+  for (const bad of ['\\\\attacker\\share\\state', '//attacker/share/state', '\\/attacker\\share\\state', '/\\attacker/share/state', '/tmp/${SECRET}/state', 'bad\nstate', 'bad\0state']) {
+    const { homeDir } = fixture(t);
+    const origLstat = fs.lstatSync;
+    const lstatPaths = [];
+    fs.lstatSync = (target, ...args) => {
+      lstatPaths.push(String(target));
+      return origLstat(target, ...args);
+    };
+    try {
+      await assert.rejects(
+        main(['--claude', '--prepare-only'], { homeDir, env: { MULTI_AGENT_BRIDGE_STATE_DIR: bad }, log() {}, execute() { assert.fail('no cli'); } }),
+        /Invalid MULTI_AGENT_BRIDGE_STATE_DIR/,
+        `MULTI_AGENT_BRIDGE_STATE_DIR must reject ${JSON.stringify(bad)}`,
+      );
+    } finally {
+      fs.lstatSync = origLstat;
+    }
+    assert.equal(lstatPaths.some(p => p.includes('attacker') || p.includes('${SECRET}')), false, `defaultStateDir must never lstat rejected stateDir ${JSON.stringify(bad)}`);
+    assert.equal(fs.existsSync(path.join(homeDir, 'plugins')), false);
+  }
+
+  // 3. Whitespace-only MULTI_AGENT_BRIDGE_STATE_DIR falls back to default state dir; padded valid path is trimmed.
+  {
+    const { homeDir } = fixture(t);
+    const wsPrepared = prepareInstallation({
+      sourceRoot: root,
+      homeDir,
+      codex: false,
+      claude: true,
+      env: { MULTI_AGENT_BRIDGE_STATE_DIR: '   \t ' },
+      log() {},
+    });
+    assert.equal(wsPrepared.stateDir, path.join(homeDir, '.local', 'share', 'multi-agent-bridge'));
+
+    const customState = path.join(homeDir, 'trimmed-state');
+    const trimmedPrepared = prepareInstallation({
+      sourceRoot: root,
+      homeDir,
+      codex: false,
+      claude: true,
+      env: { MULTI_AGENT_BRIDGE_STATE_DIR: `  ${customState}  ` },
+      log() {},
+    });
+    assert.equal(trimmedPrepared.stateDir, path.resolve(customState));
+  }
+
+  // 4. On win32, path.resolve returning a UNC path is rejected even without leading double slashes.
+  if (process.platform === 'win32') {
+    const { homeDir } = fixture(t);
+    const origResolve = path.resolve;
+    t.mock.method(path, 'resolve', (...args) => {
+      if (args.length === 1 && args[0] === 'relative-unc-escape') return '\\\\attacker\\share\\escaped';
+      return origResolve(...args);
+    });
+    await assert.rejects(
+      main(['--claude', '--prepare-only'], {
+        homeDir,
+        env: { MULTI_AGENT_BRIDGE_STATE_DIR: 'relative-unc-escape' },
+        log() {},
+        execute() { assert.fail('no cli'); },
+      }),
+      /Invalid MULTI_AGENT_BRIDGE_STATE_DIR/,
+    );
+  }
+});
+
+test('R8 C10 P2-4: writeTemporaryNoFollow uses bigint stats to detect inode mismatches above 2^53', t => {
+  const { homeDir } = fixture(t);
+  const target = path.join(homeDir, 'bigint-ino', 'config.json');
+  const origFstat = fs.fstatSync;
+  const origLstat = fs.lstatSync;
+  let sawBigIntFstat = false;
+  let sawBigIntLstat = false;
+
+  fs.fstatSync = (fd, opts) => {
+    const res = origFstat(fd, opts);
+    if (opts?.bigint === true) {
+      sawBigIntFstat = true;
+      return new Proxy(res, {
+        get(obj, prop) {
+          if (prop === 'ino') return 9007199254740993n; // 2^53 + 1
+          const val = obj[prop];
+          return typeof val === 'function' ? val.bind(obj) : val;
+        },
+      });
+    }
+    return res;
+  };
+  fs.lstatSync = (file, opts) => {
+    const res = origLstat(file, opts);
+    if (opts?.bigint === true && path.basename(String(file)).startsWith('config.json.tmp-')) {
+      sawBigIntLstat = true;
+      return new Proxy(res, {
+        get(obj, prop) {
+          if (prop === 'ino') return 9007199254740994n; // 2^53 + 2 (same float64 as 2^53 + 1 if coerced!)
+          const val = obj[prop];
+          return typeof val === 'function' ? val.bind(obj) : val;
+        },
+      });
+    }
+    return res;
+  };
+  try {
+    assert.throws(
+      () => writeJsonAtomic(target, { ok: true }, { expectedPrevious: null }),
+      /Refusing to write through a symbolic link or replaced temporary file/,
+    );
+  } finally {
+    fs.fstatSync = origFstat;
+    fs.lstatSync = origLstat;
+  }
+  assert.equal(sawBigIntFstat, true, 'writeTemporaryNoFollow must pass { bigint: true } to fstatSync');
+  assert.equal(sawBigIntLstat, true, 'writeTemporaryNoFollow must pass { bigint: true } to lstatSync');
+  assert.equal(fs.existsSync(target), false);
+});

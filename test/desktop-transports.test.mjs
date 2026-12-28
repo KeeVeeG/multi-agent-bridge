@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
-import { CallDeadlineError, beforeWrite, callPhaseOf, inquire, setCallPhase, startCall, stopError } from '../lib/call-time.mjs';
+import { CallDeadlineError, beforeWrite, callPhaseOf, deadlineOf, inquire, setCallPhase, startCall, stopError, throwIfStopped } from '../lib/call-time.mjs';
 import { errorOutcome, sendErrorText } from '../lib/outcome.mjs';
 import { sanitizeSingleLine } from '../lib/peer-framing.mjs';
 import { sendToClaude } from '../lib/providers/claude/sessions.mjs';
@@ -976,4 +976,116 @@ test('R7-6: inquire aborts with CallDeadlineError when outer call deadline is bi
   const countBefore = recordedDelays.length;
   await inquire(async () => 'ok', { signal: fracCall.signal, attempts: 1, attemptMs: 25.2 });
   assert.equal(recordedDelays[countBefore], 26, 'inquire must ceil fractional attempt delay');
+});
+
+test('R8 C4-P2-1: inquire single now() read avoids two-read skew and selectDesktopHost clamps deadline to call deadline', async t => {
+  // 1. Even when performance.now() advances on every single call, until === deadlineOf(signal) stays deadlineBinding.
+  let clock = 1000;
+  t.mock.method(performance, 'now', () => (clock += 0.5));
+  const call = startCall({ deadlineMs: 40 });
+  t.after(() => call.dispose());
+  setCallPhase(call.signal, 'route');
+
+  let abortCode;
+  await assert.rejects(
+    inquire(({ signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => {
+        abortCode = signal.reason?.code;
+        reject(stopError(signal));
+      }, { once: true });
+    }), { signal: call.signal, attempts: 3, attemptMs: 5_000, until: deadlineOf(call.signal) }),
+    err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
+  );
+  assert.equal(abortCode, 'BRIDGE_DEADLINE', 'until derived from deadlineOf(signal) must remain deadlineBinding despite clock progression between reads');
+
+  // 2. selectDesktopHost clamps deadline with deadlineOf(signal) so an outer call deadline aborts with BRIDGE_DEADLINE (not route_unverified).
+  t.mock.restoreAll();
+  const { config } = await desktopProbe(t, method => method === 'tools/list'); // tools/list hangs silently
+  const shortCall = startCall({ deadlineMs: 80 });
+  t.after(() => shortCall.dispose());
+  setCallPhase(shortCall.signal, 'route');
+  await assert.rejects(
+    codexProvider.list({}, { signal: shortCall.signal }, {
+      ...config,
+      desktop: { connectMs: 4_000, catalogMs: 5_000, listMs: 5_000, budgetMs: 10_000 },
+    }),
+    err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
+  );
+});
+
+test('R8 C4-P2-2: throwIfStopped(attempt.signal) distinguishes non-binding AttemptTimeoutError from binding nested CallDeadlineError', async t => {
+  let clock = 5_000;
+  t.mock.method(performance, 'now', () => clock);
+
+  // 1. Non-binding attempt timeout: throwIfStopped(attempt.signal) throws AttemptTimeoutError (transient), allowing inquire to retry.
+  const longCall = startCall({ deadlineMs: 30_000 });
+  t.after(() => longCall.dispose());
+  let attempts = 0;
+  const seenErrors = [];
+  const recovered = await inquire(async ({ signal, attempt }) => {
+    attempts = attempt;
+    if (attempt === 1) {
+      clock += 1_500; // exceed 1000 ms attemptMs, still well under 30000 ms call deadline
+      try {
+        throwIfStopped(signal);
+        assert.fail('throwIfStopped must throw on expired attempt');
+      } catch (err) {
+        seenErrors.push(err);
+        throw err;
+      }
+    }
+    return 'recovered-on-attempt-2';
+  }, { signal: longCall.signal, attempts: 2, attemptMs: 1_000 });
+  assert.equal(recovered, 'recovered-on-attempt-2');
+  assert.equal(attempts, 2);
+  assert.equal(seenErrors.length, 1);
+  assert.equal(seenErrors[0].code, 'ATTEMPT_TIMEOUT');
+  assert.equal(seenErrors[0].transient, true);
+  assert.equal(seenErrors[0] instanceof CallDeadlineError, false);
+
+  // 2. Non-binding attempt with no outer signal also throws AttemptTimeoutError (never CallDeadlineError).
+  await assert.rejects(
+    inquire(async ({ signal }) => {
+      clock += 500;
+      throwIfStopped(signal);
+    }, { attempts: 1, attemptMs: 100 }),
+    err => err.code === 'ATTEMPT_TIMEOUT' && err.inconclusive === true && !(err instanceof CallDeadlineError),
+  );
+
+  // 3. Binding nested startCall budget: throwIfStopped(attempt.signal) throws CallDeadlineError(bindingParent) preserving inner deadlineMs and root phase.
+  const outer = startCall({ deadlineMs: 40_000 });
+  const inner = startCall({ cancelSignal: outer.signal, deadlineMs: 5_000 });
+  t.after(() => { inner.dispose(); outer.dispose(); });
+  setCallPhase(inner.signal, 'precheck');
+
+  let bindingAttempts = 0;
+  await assert.rejects(
+    inquire(async ({ signal, attempt }) => {
+      bindingAttempts = attempt;
+      clock += 6_000; // exceed inner 5 s budget, still well under outer 40 s budget
+      throwIfStopped(signal);
+    }, { signal: inner.signal, attempts: 3, attemptMs: 15_000 }),
+    err => {
+      assert.ok(err instanceof CallDeadlineError);
+      assert.equal(err.code, 'BRIDGE_DEADLINE');
+      assert.equal(err.reason, 'deadline');
+      assert.equal(err.deadlineMs, 5_000, 'must preserve binding nested budget deadlineMs (5000), not outer (40000)');
+      assert.equal(err.phase, 'precheck');
+      assert.match(err.message, /5 s time limit during pre-write verification/);
+      return true;
+    },
+  );
+  assert.equal(bindingAttempts, 1, 'binding CallDeadlineError must not retry');
+
+  // 4. Nested inquire inside a non-binding outer inquire preserves AttemptTimeoutError (not CallDeadlineError).
+  const outerCall = startCall({ deadlineMs: 60_000 });
+  t.after(() => outerCall.dispose());
+  await assert.rejects(
+    inquire(async outerAttempt => inquire(async innerAttempt => {
+      clock += 2_000; // exceed outer 1 s attempt cap, well under 60 s call deadline
+      throwIfStopped(innerAttempt.signal);
+    }, { signal: outerAttempt.signal, attempts: 1, attemptMs: 5_000 }),
+    { signal: outerCall.signal, attempts: 1, attemptMs: 1_000 }),
+    err => err.code === 'ATTEMPT_TIMEOUT' && err.inconclusive === true && !(err instanceof CallDeadlineError),
+  );
 });

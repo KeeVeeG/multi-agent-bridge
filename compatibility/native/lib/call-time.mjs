@@ -17,6 +17,8 @@ const deadlines = new WeakMap();
 // Lightweight per-call phase & timing metadata keyed by root call signal.
 const callStates = new WeakMap();
 const rootSignals = new WeakMap();
+// Per-attempt signal metadata: maps attempt.signal to its binding call-deadline signal, or null for non-binding attempts.
+const attemptSignals = new WeakMap();
 
 const PHASE_LABELS = Object.freeze({
   caller: 'caller verification',
@@ -117,13 +119,14 @@ export function stopError(signal) {
   const reason = signal?.reason;
   if (reason?.code === 'BRIDGE_OUTPUT_BUSY') return reason;
   if (reason?.code === 'BRIDGE_DEADLINE') {
+    const target = attemptSignals.get(signal) ?? signal;
     return reason instanceof CallDeadlineError
       ? new CallDeadlineError({
           phase: reason.phase,
           elapsedMs: reason.elapsedMs,
-          deadlineMs: reason.deadlineMs ?? callStates.get(signal)?.deadlineMs ?? callStates.get(rootSignalOf(signal))?.deadlineMs,
+          deadlineMs: reason.deadlineMs ?? callStates.get(target)?.deadlineMs ?? callStates.get(rootSignalOf(target))?.deadlineMs,
         })
-      : new CallDeadlineError(signal);
+      : new CallDeadlineError(target);
   }
   if (reason?.code === 'ATTEMPT_TIMEOUT') return new AttemptTimeoutError();
   return cancelledError();
@@ -143,7 +146,13 @@ export function remainingMs(signal) {
 export function throwIfStopped(signal) {
   if (signal?.aborted) throw stopError(signal);
   const deadline = deadlineOf(signal);
-  if (deadline !== undefined && now() >= deadline) throw new CallDeadlineError(signal);
+  if (deadline !== undefined && now() >= deadline) {
+    if (attemptSignals.has(signal)) {
+      const bindingParent = attemptSignals.get(signal);
+      throw bindingParent ? new CallDeadlineError(bindingParent) : new AttemptTimeoutError();
+    }
+    throw new CallDeadlineError(signal);
+  }
 }
 
 /** Start the clock of one tool call. `cancelSignal` carries the client's cancellation. */
@@ -222,23 +231,32 @@ export async function inquire(step, { signal, attempts = INQUIRY_ATTEMPTS, attem
   for (let attempt = 1; attempt <= attempts; attempt++) {
     throwIfStopped(signal);
     const cap = Array.isArray(attemptMs) ? attemptMs[Math.min(attempt, attemptMs.length) - 1] : attemptMs;
-    const rem = remainingMs(signal);
-    const budgetLeft = until === undefined ? Infinity : until - now();
+    const t = now();
+    const signalDeadline = deadlineOf(signal);
+    const rem = signalDeadline === undefined ? Infinity : signalDeadline - t;
+    const budgetLeft = until === undefined ? Infinity : until - t;
     const limit = Math.min(cap, rem, budgetLeft);
     if (!(limit >= 1)) {
       // No time left for another attempt: that is the call's deadline unless a smaller budget ran out.
-      if (remainingMs(signal) < 1) throw new CallDeadlineError(signal);
+      if (rem < 1) {
+        const parentBinding = attemptSignals.has(signal) ? attemptSignals.get(signal) : signal;
+        if (parentBinding) throw new CallDeadlineError(parentBinding);
+        throw new AttemptTimeoutError();
+      }
       break;
     }
-    const deadlineBinding = deadlineOf(signal) !== undefined && rem <= cap && rem <= budgetLeft;
+    const deadlineBinding = signalDeadline !== undefined && rem <= cap && rem <= budgetLeft;
+    const bindingParent = !deadlineBinding ? null
+      : attemptSignals.has(signal) ? attemptSignals.get(signal) : signal;
     const controller = new AbortController();
-    deadlines.set(controller.signal, Math.min(now() + limit, deadlineOf(signal) ?? Infinity));
+    deadlines.set(controller.signal, deadlineBinding ? signalDeadline : Math.min(t + limit, signalDeadline ?? Infinity));
+    attemptSignals.set(controller.signal, bindingParent);
     if (signal) rootSignals.set(controller.signal, rootSignalOf(signal));
     const onParent = () => controller.abort(signal.reason);
     signal?.addEventListener('abort', onParent, { once: true });
     if (signal?.aborted) onParent();
     const timer = setTimeout(
-      () => controller.abort(deadlineBinding ? new CallDeadlineError(signal) : new AttemptTimeoutError()),
+      () => controller.abort(bindingParent ? new CallDeadlineError(bindingParent) : new AttemptTimeoutError()),
       Math.ceil(limit),
     );
     const stopped = abortPromise(controller.signal, 12);
@@ -249,7 +267,10 @@ export async function inquire(step, { signal, attempts = INQUIRY_ATTEMPTS, attem
       const result = await Promise.race([work, stopped.promise]);
       throwIfStopped(signal);
       if (controller.signal.reason?.code === 'BRIDGE_DEADLINE') throw stopError(controller.signal);
-      if (now() >= deadlineOf(controller.signal)) throw new AttemptTimeoutError();
+      if (now() >= deadlineOf(controller.signal)) {
+        if (bindingParent) throw new CallDeadlineError(bindingParent);
+        throw new AttemptTimeoutError();
+      }
       return result;
     } catch (error) {
       if (error?.reason === 'access_denied') throw error;

@@ -4773,7 +4773,6 @@ test('R7-4/R7-5/R7-10/R7-11/R7-12: _meta conversation_id & unmatched toolCallId 
         host = await startAntigravityHostServer({ stateDir: runStateDir, lsAddress: ls.lsAddress, csrfToken, env: {} });
         t.after(() => host.close());
       }
-      const now = Date.now();
       for (const [toolName, args] of allFourTools) {
         await invokeCallerHook({
           hookEventName: 'PreToolUse',
@@ -4789,7 +4788,7 @@ test('R7-4/R7-5/R7-10/R7-11/R7-12: _meta conversation_id & unmatched toolCallId 
             env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
             toolName,
             args,
-            now: now + 50,
+            now: Date.now() + 50,
           }),
           isSubagentDenied,
           `subagent denied-*.json must block _meta conversation_id for ${toolName} (withLiveHost=${withLiveHost})`,
@@ -4877,7 +4876,7 @@ test('R7-4/R7-5/R7-10/R7-11/R7-12: _meta conversation_id & unmatched toolCallId 
     }
   }
 
-  // 2. R7-5: Unmatched _meta.toolCallId cannot evade denied-*.json across all 4 tools,
+  // 2. R7-5: Unmatched _meta.toolCallId cannot evade an ID-less denied-*.json across all 4 tools,
   //    while a legitimate main call matching its own ptu-*.json by toolCallId still succeeds!
   {
     const fixture = await nativeFixture(t);
@@ -4889,13 +4888,12 @@ test('R7-4/R7-5/R7-10/R7-11/R7-12: _meta conversation_id & unmatched toolCallId 
       const argsHash = hashAntigravityArgs(args);
       recordDeniedAntigravityCall({
         stateDir: fixture.stateDir,
-        toolCallId: `tc-sub-hook-${toolName}`,
         toolName,
         argsHash,
         now: now + 1,
       });
 
-      // Unmatched _meta.toolCallId (with env fallback) must still hit denied-*.json!
+      // Unmatched _meta.toolCallId (with env fallback) must still hit ID-less denied-*.json!
       await assert.rejects(
         resolveAntigravityCaller({
           stateDir: fixture.stateDir,
@@ -4906,13 +4904,12 @@ test('R7-4/R7-5/R7-10/R7-11/R7-12: _meta conversation_id & unmatched toolCallId 
           now: now + 5,
         }),
         isSubagentDenied,
-        `unmatched _meta.toolCallId must not evade denied-*.json for ${toolName}`,
+        `unmatched _meta.toolCallId must not evade ID-less denied-*.json for ${toolName}`,
       );
 
-      // Re-record denial and verify unmatched _meta.toolCallId WITH _meta.conversation_id also fails!
+      // Re-record ID-less denial and verify unmatched _meta.toolCallId WITH _meta.conversation_id also fails!
       recordDeniedAntigravityCall({
         stateDir: fixture.stateDir,
-        toolCallId: `tc-sub-hook2-${toolName}`,
         toolName,
         argsHash,
         now: now + 6,
@@ -4930,14 +4927,13 @@ test('R7-4/R7-5/R7-10/R7-11/R7-12: _meta conversation_id & unmatched toolCallId 
           now: now + 10,
         }),
         isSubagentDenied,
-        `unmatched _meta.toolCallId + conversation_id must not evade denied-*.json for ${toolName}`,
+        `unmatched _meta.toolCallId + conversation_id must not evade ID-less denied-*.json for ${toolName}`,
       );
 
       // Meanwhile, a valid main call whose toolCallId matches its OWN ptu-*.json STILL SUCCEEDS
-      // even when a subagent's denied-*.json with the exact same (toolName, argsHash) exists!
+      // even when a subagent's ID-less denied-*.json with the exact same (toolName, argsHash) exists!
       recordDeniedAntigravityCall({
         stateDir: fixture.stateDir,
-        toolCallId: `tc-sub-concurrent-${toolName}`,
         toolName,
         argsHash,
         now: now + 11,
@@ -5046,5 +5042,281 @@ test('R7-4/R7-5/R7-10/R7-11/R7-12: _meta conversation_id & unmatched toolCallId 
     );
     assert.equal(doc.diagnosis?.reason, 'route_unavailable');
     assert.match(doc.diagnosis?.next_action ?? '', /Claude Code, Codex, and OpenCode/);
+  }
+});
+
+test('R8-1 & R8-2: exact-ID subagent denial strips toolName/argsHash without poisoning ID-less main calls, and Step 1/Step 2 claim races fail closed', async t => {
+  const isSubagentDenied = err => err?.reason === 'access_denied' && err?.subagent === true;
+
+  // 1a. Distinct non-empty toolCallId does not collide with another call's denied-*.json;
+  // 1b. Exact-ID denial in metaToolCallId (resolveAntigravityCaller) strips toolName/argsHash in place
+  //     so a follow-up main call with NO tool_call_id succeeds while exact-ID retries stay denied.
+  {
+    const fixture = await nativeFixture(t);
+    const now = Date.now();
+    const args = { app: 'claude', target_id: 'claude-1', message: 'hello' };
+    const argsHash = hashAntigravityArgs(args);
+    const env = { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'ag-main-r8-1' };
+
+    recordDeniedAntigravityCall({
+      stateDir: fixture.stateDir,
+      toolCallId: 'tc-sub-exact-1',
+      toolName: 'send',
+      argsHash,
+      now,
+    });
+
+    // Distinct non-empty toolCallId is provably a different call and succeeds.
+    const unrelated = await resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      env,
+      toolName: 'send',
+      args,
+      metadata: { 'antigravity.google/tool_call_id': 'tc-main-other-1' },
+      now: now + 1,
+    });
+    assert.equal(unrelated.conversationId, 'ag-main-r8-1');
+
+    // Exact-ID subagent rejection strips toolName & argsHash atomically while keeping toolCallId & recordedAt.
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        env,
+        toolName: 'send',
+        args,
+        metadata: { 'antigravity.google/tool_call_id': 'tc-sub-exact-1' },
+        now: now + 2,
+      }),
+      isSubagentDenied,
+    );
+
+    const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+    const deniedFiles = fs.readdirSync(callersDir).filter(name => name.startsWith('denied-'));
+    assert.equal(deniedFiles.length, 1);
+    const rewritten = JSON.parse(fs.readFileSync(path.join(callersDir, deniedFiles[0]), 'utf8'));
+    assert.equal(rewritten.toolCallId, 'tc-sub-exact-1');
+    assert.equal(rewritten.recordedAt, now);
+    assert.equal(Object.hasOwn(rewritten, 'toolName'), false, 'toolName must be stripped after exact-ID denial');
+    assert.equal(Object.hasOwn(rewritten, 'argsHash'), false, 'argsHash must be stripped after exact-ID denial');
+
+    // Retrying the exact denied call ID is still rejected!
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        env,
+        toolName: 'send',
+        args,
+        metadata: { 'antigravity.google/tool_call_id': 'tc-sub-exact-1' },
+        now: now + 3,
+      }),
+      isSubagentDenied,
+    );
+
+    // Follow-up main call with NO tool_call_id succeeds (no 30s poisoning)!
+    const followUpMain = await resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      env,
+      toolName: 'send',
+      args,
+      metadata: {},
+      now: now + 4,
+    });
+    assert.equal(followUpMain.conversationId, 'ag-main-r8-1');
+  }
+
+  // 1c. Exact-ID denial in direct lookupAntigravityCaller also strips toolName/argsHash (when consume:true)
+  //     and preserves the file when consume:false.
+  {
+    const fixture = await nativeFixture(t);
+    const now = Date.now();
+    const argsHash = hashAntigravityArgs({ limit: 5 });
+    recordDeniedAntigravityCall({
+      stateDir: fixture.stateDir,
+      toolCallId: 'tc-sub-lookup-1',
+      toolName: 'list_deliveries',
+      argsHash,
+      now,
+    });
+    const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+    const deniedFile = path.join(callersDir, fs.readdirSync(callersDir).find(name => name.startsWith('denied-')));
+
+    assert.throws(
+      () => lookupAntigravityCaller({
+        stateDir: fixture.stateDir,
+        toolCallId: 'tc-sub-lookup-1',
+        toolName: 'list_deliveries',
+        argsHash,
+        now: now + 1,
+        consume: false,
+      }),
+      isSubagentDenied,
+    );
+    const beforeConsume = JSON.parse(fs.readFileSync(deniedFile, 'utf8'));
+    assert.equal(beforeConsume.toolName, 'list_deliveries', 'consume:false must not mutate denied-*.json');
+
+    assert.throws(
+      () => lookupAntigravityCaller({
+        stateDir: fixture.stateDir,
+        toolCallId: 'tc-sub-lookup-1',
+        toolName: 'list_deliveries',
+        argsHash,
+        now: now + 2,
+        consume: true,
+      }),
+      isSubagentDenied,
+    );
+    const afterConsume = JSON.parse(fs.readFileSync(deniedFile, 'utf8'));
+    assert.equal(afterConsume.toolCallId, 'tc-sub-lookup-1');
+    assert.equal(Object.hasOwn(afterConsume, 'toolName'), false);
+    assert.equal(Object.hasOwn(afterConsume, 'argsHash'), false);
+
+    // Follow-up ID-less lookup with a fresh main PreToolUse entry succeeds.
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'ag-main-lookup-ok',
+      toolName: 'list_deliveries',
+      argsHash,
+      event: 'PreToolUse',
+      now: now + 3,
+    });
+    const matched = lookupAntigravityCaller({
+      stateDir: fixture.stateDir,
+      toolName: 'list_deliveries',
+      argsHash,
+      now: now + 4,
+      allowSessionFallback: false,
+    });
+    assert.deepEqual(matched, { conversationId: 'ag-main-lookup-ok', match: 'toolArgs' });
+  }
+
+  // 2a. Step 2 toolArgs claim race fails closed with caller_unverified (WITHOUT unidentified:true)
+  //     and never falls through to Step 3 session or ANTIGRAVITY_CONVERSATION_ID!
+  {
+    const fixture = await nativeFixture(t);
+    const now = Date.now();
+    const args = { app: 'claude' };
+    const argsHash = hashAntigravityArgs(args);
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'ag-session-owner',
+      event: 'SessionStart',
+      now,
+    });
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'ag-step2-owner',
+      toolName: 'list_conversations',
+      argsHash,
+      event: 'PreToolUse',
+      now: now + 1,
+    });
+
+    const realRename = fs.renameSync;
+    const mockRename = t.mock.method(fs, 'renameSync', function (src, dst) {
+      if (typeof src === 'string' && path.basename(src).startsWith('ptu-')) {
+        throw Object.assign(new Error('already claimed'), { code: 'ENOENT' });
+      }
+      return realRename.call(this, src, dst);
+    });
+    try {
+      assert.throws(
+        () => lookupAntigravityCaller({
+          stateDir: fixture.stateDir,
+          toolName: 'list_conversations',
+          argsHash,
+          now: now + 2,
+          allowSessionFallback: true,
+        }),
+        err => err?.reason === 'caller_unverified' && err?.unidentified !== true,
+        'Step 2 claim race in lookupAntigravityCaller must throw caller_unverified without falling through to Step 3',
+      );
+      await assert.rejects(
+        resolveAntigravityCaller({
+          stateDir: fixture.stateDir,
+          env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'ag-env-fallback' },
+          toolName: 'list_conversations',
+          args,
+          metadata: {},
+          now: now + 3,
+          allowSessionFallback: true,
+        }),
+        err => err?.reason === 'caller_unverified' && err?.unidentified !== true,
+        'Step 2 claim race in resolveAntigravityCaller must fail closed without ANTIGRAVITY_CONVERSATION_ID fallback',
+      );
+    } finally {
+      mockRename.mock.restore();
+    }
+  }
+
+  // 2b. Step 1 toolCallId claim race fails closed in resolveAntigravityCaller (even with ANTIGRAVITY_CONVERSATION_ID set)
+  //     and in lookupAntigravityCaller({ throwOnClaimRace: true }), while direct lookupAntigravityCaller default returns null.
+  {
+    const fixture = await nativeFixture(t);
+    const now = Date.now();
+    const args = { app: 'claude', target_id: 'c1', message: 'hi' };
+    const argsHash = hashAntigravityArgs(args);
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'ag-step1-owner',
+      toolCallId: 'tc-step1-race',
+      toolName: 'send',
+      argsHash,
+      event: 'PreToolUse',
+      now,
+    });
+
+    const realRename = fs.renameSync;
+    const mockRename = t.mock.method(fs, 'renameSync', function (src, dst) {
+      if (typeof src === 'string' && path.basename(src).startsWith('ptu-')) {
+        throw Object.assign(new Error('already claimed'), { code: 'ENOENT' });
+      }
+      return realRename.call(this, src, dst);
+    });
+    try {
+      assert.equal(
+        lookupAntigravityCaller({
+          stateDir: fixture.stateDir,
+          toolCallId: 'tc-step1-race',
+          toolName: 'send',
+          argsHash,
+          now: now + 1,
+          allowSessionFallback: true,
+        }),
+        null,
+        'default direct lookupAntigravityCaller preserves null return on Step 1 claim race',
+      );
+      assert.throws(
+        () => lookupAntigravityCaller({
+          stateDir: fixture.stateDir,
+          toolCallId: 'tc-step1-race',
+          toolName: 'send',
+          argsHash,
+          now: now + 1,
+          allowSessionFallback: true,
+          throwOnClaimRace: true,
+        }),
+        err => err?.reason === 'caller_unverified' && err?.unidentified !== true,
+        'lookupAntigravityCaller({ throwOnClaimRace: true }) throws caller_unverified without unidentified',
+      );
+      for (const env of [
+        { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'ag-step1-owner' },
+        { ANTIGRAVITY_CONVERSATION_ID: 'ag-step1-owner' },
+      ]) {
+        await assert.rejects(
+          resolveAntigravityCaller({
+            stateDir: fixture.stateDir,
+            env,
+            toolName: 'send',
+            args,
+            metadata: { 'antigravity.google/tool_call_id': 'tc-step1-race' },
+            now: now + 2,
+          }),
+          err => err?.reason === 'caller_unverified' && err?.unidentified !== true,
+          `Step 1 claim race via resolveAntigravityCaller must never fall back to ANTIGRAVITY_CONVERSATION_ID (${JSON.stringify(env)})`,
+        );
+      }
+    } finally {
+      mockRename.mock.restore();
+    }
   }
 });

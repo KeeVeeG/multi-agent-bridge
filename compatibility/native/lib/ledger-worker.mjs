@@ -56,8 +56,12 @@ async function run({ id, method, args, stop, until }) {
     parentPort.postMessage({ id, value });
   } catch (e) {
     cached = undefined;
-    parentPort.postMessage({ id, error: { message: e.syscall ? 'Bridge storage could not be read or saved. Check space and permissions and run bridge_doctor.' : e.message,
-      code: e.code, reason: e.reason ?? 'state_unavailable', record: e.record, outcome: e.outcome } });
+    const isStorageError = Boolean(e?.syscall) || ['EROFS', 'ENOSPC', 'EDQUOT'].includes(e?.code);
+    const reason = e?.reason ?? (isStorageError ? 'state_unavailable' : undefined);
+    parentPort.postMessage({ id, error: {
+      message: e?.syscall ? 'Bridge storage could not be read or saved. Check space and permissions and run bridge_doctor.' : e?.message,
+      code: e?.code, ...(reason !== undefined ? { reason } : {}), record: e?.record, outcome: e?.outcome,
+    } });
   }
 }
 let work = Promise.resolve();

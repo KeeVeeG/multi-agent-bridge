@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -2113,7 +2114,9 @@ test('v2.1.1: /health version mismatch detection, backgroundIndex backfill on ho
   );
   assert.equal(buildMetaDoc.checks.some(c => c.name === 'antigravity_host_version'), false);
 
-  // 2. Older or pre-2.1.1 host triggers antigravity_host_version warning with version_mismatch!
+  // 2. Older or pre-2.1.1 host triggers antigravity_host_version warning with version_mismatch,
+  //    facts-only check.detail (zero repair verbs), and actionable diagnosis.next_action!
+  const repairVerbRe = /\b(?:restart|update|reinstall|retry|relaunch|open|run|install|start|stop|enable|check)\b/i;
   for (const staleVersion of ['2.0.0', null]) {
     const staleDoc = await antigravityProvider.doctor(
       { signal: undefined },
@@ -2136,6 +2139,9 @@ test('v2.1.1: /health version mismatch detection, backgroundIndex backfill on ho
     const check = staleDoc.checks.find(c => c.name === 'antigravity_host_version');
     assert.equal(check?.status, 'warning');
     assert.equal(check?.reason, 'version_mismatch');
+    assert.doesNotMatch(check?.detail ?? '', repairVerbRe, `antigravity_host_version check.detail must be facts-only: ${check?.detail}`);
+    assert.equal(staleDoc.diagnosis?.reason, 'version_mismatch');
+    assert.match(staleDoc.diagnosis?.next_action ?? '', /restart/i);
   }
 
   // 3. backgroundIndex: warmList + subsequent /list resolves both top and deep roots cleanly
@@ -4595,4 +4601,128 @@ test('R7-3 & R7-9: forCaller:true caps /get timeout at 6s across host/direct pat
   const mainSent = await sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: mainId, text: 'hello main' });
   assert.equal(mainSent.status, 'submitted');
   assert.equal(sendRpcCount, 1);
+});
+
+test('R8-7 & R8-9: host server raises TLS/header timeouts, pre-write HTTP 408 maps to route_unverified, and ANTIGRAVITY_NON_LOOPBACK avoids hostState timeout', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = 'csrf-r8-host';
+
+  // 1. R8-7a (C2 P2-4): startAntigravityHostServer configures handshakeTimeout=10_000 and headersTimeout=15_000.
+  {
+    const origCreateServer = https.createServer;
+    let capturedOpts = null;
+    let capturedServer = null;
+    const spyCreate = t.mock.method(https, 'createServer', (opts, ...rest) => {
+      capturedOpts = opts;
+      capturedServer = origCreateServer.call(https, opts, ...rest);
+      return capturedServer;
+    });
+    const hostStateDir = path.join(fixture.root, 'host-timeouts');
+    const host = await startAntigravityHostServer({
+      stateDir: hostStateDir,
+      lsAddress: '127.0.0.1:45558',
+      csrfToken,
+      env: {},
+    });
+    spyCreate.mock.restore();
+    t.after(() => host.close());
+    assert.equal(capturedOpts?.handshakeTimeout, 10_000, 'startAntigravityHostServer must set handshakeTimeout: 10_000');
+    assert.equal(capturedServer?.headersTimeout, 15_000, 'startAntigravityHostServer must set server.headersTimeout = 15_000');
+  }
+
+  // 2. R8-7b (C2 P2-4): Pre-write HTTP 408 (empty body as emitted by Node headersTimeout) maps to route_unverified, NOT protocol_incompatible;
+  //    post-write HTTP 408 on /send still maps to delivery_unconfirmed (deliveryUnknown: true).
+  {
+    const dir408 = path.join(fixture.root, 'host-408');
+    await registerTestHost(t, {
+      stateDir: dir408,
+      lsAddress: '127.0.0.1:45559',
+      csrfToken,
+      respond(req, res) {
+        if (req.url === '/send' && req.headers.expect === '100-continue') {
+          // Reject before 100-continue body write (pre-write 408).
+          res.writeHead(408, { Connection: 'close' });
+          res.end();
+          return;
+        }
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(408, { Connection: 'close' });
+          res.end();
+        });
+      },
+    });
+
+    const probed408 = await probeAntigravityHost({ stateDir: dir408, env: {} });
+    assert.equal(probed408.reachable, false);
+    assert.equal(probed408.reason, 'route_unverified', 'pre-write HTTP 408 on /health must map to route_unverified');
+
+    await assert.rejects(
+      listAntigravityConversations({ stateDir: dir408, env: {}, limit: 10 }),
+      err => err?.reason === 'route_unverified' && err?.deliveryUnknown === false,
+      'pre-write HTTP 408 on /list must map to route_unverified',
+    );
+
+    // Small /send writes body after secureConnect -> wrote=true -> HTTP 408 stays delivery_unconfirmed (deliveryUnknown: true).
+    await assert.rejects(
+      sendToAntigravity({ stateDir: dir408, env: {}, conversationId: 'conv-408', text: 'short body' }),
+      err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true,
+      'post-write HTTP 408 on /send must remain delivery_unconfirmed',
+    );
+
+    // Large /send (> EXPECT_CONTINUE_BYTES = 16_384) rejected with 408 before 100-continue -> !wrote -> route_unverified (deliveryUnknown: false).
+    await assert.rejects(
+      sendToAntigravity({ stateDir: dir408, env: {}, conversationId: 'conv-408', text: 'x'.repeat(20_000) }),
+      err => err?.reason === 'route_unverified' && err?.deliveryUnknown === false,
+      'pre-write Expect: 100-continue HTTP 408 on /send must map to route_unverified (deliveryUnknown: false)',
+    );
+  }
+
+  // 3. R8-9a (C2 P2-6): ANTIGRAVITY_NON_LOOPBACK in probeAntigravityHost (direct and host mode) never sets hostState:'timeout'.
+  {
+    const origLookup = dns.lookup;
+    const poisonLookup = t.mock.method(dns, 'lookup', (host, opts, cb) => {
+      if (String(host).toLowerCase() !== 'localhost') {
+        return origLookup(host, opts, cb);
+      }
+      const callback = typeof opts === 'function' ? opts : cb;
+      const options = typeof opts === 'function' ? {} : (opts || {});
+      if (options.all) callback(null, [{ address: '198.51.100.7', family: 4 }]);
+      else callback(null, '198.51.100.7', 4);
+    });
+    try {
+      const directProbe = await probeAntigravityHost({
+        stateDir: fixture.stateDir,
+        env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:45560', ANTIGRAVITY_CSRF_TOKEN: csrfToken },
+      });
+      assert.equal(directProbe.reachable, false);
+      assert.equal(directProbe.reason, 'route_unverified');
+      assert.equal(directProbe.hostState, 'non_loopback', 'direct ANTIGRAVITY_NON_LOOPBACK must not set hostState: timeout');
+
+      const directDoc = await antigravityProvider.doctor(
+        { signal: undefined },
+        { stateDir: fixture.stateDir, env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:45560', ANTIGRAVITY_CSRF_TOKEN: csrfToken } },
+        { who: { kind: 'codex', transport: 'desktop', threadId: 't1' } },
+      );
+      assert.equal(directDoc.diagnosis?.reason, 'route_unverified');
+      assert.match(directDoc.diagnosis?.next_action ?? '', /127\.0\.0\.1|localhost/i);
+      assert.doesNotMatch(directDoc.diagnosis?.next_action ?? '', /busy under load/i);
+
+      // Registered host whose LS address is localhost:<port> also surfaces hostState:'non_loopback' (NOT 'timeout').
+      const nonLoopHostDir = path.join(fixture.root, 'host-non-loopback');
+      const host = await startAntigravityHostServer({
+        stateDir: nonLoopHostDir,
+        lsAddress: 'localhost:45560',
+        csrfToken,
+        env: {},
+      });
+      t.after(() => host.close());
+      const hostProbe = await probeAntigravityHost({ stateDir: nonLoopHostDir, env: {} });
+      assert.equal(hostProbe.reachable, false);
+      assert.equal(hostProbe.reason, 'route_unverified');
+      assert.equal(hostProbe.hostState, 'non_loopback', 'host-mode ANTIGRAVITY_NON_LOOPBACK must not set hostState: timeout');
+    } finally {
+      poisonLookup.mock.restore();
+    }
+  }
 });

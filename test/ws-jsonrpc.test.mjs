@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { FrameDecoder, MAX_MESSAGE_BYTES, encodeClose, encodePong, encodeText, upgradeRequest } from '../lib/providers/codex/ws-jsonrpc.mjs';
+import { FrameDecoder, MAX_MESSAGE_BYTES, encodeClose, encodePong, encodeText, readFrameLength, upgradeRequest } from '../lib/providers/codex/ws-jsonrpc.mjs';
 
 const UPGRADED = 'HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n';
 
@@ -171,4 +171,50 @@ test('R7-2: upgrade/framing/UTF-8 errors carry protocol_incompatible and reject 
   secondHdr[1] = 127;
   secondHdr.writeBigUInt64BE(BigInt(half), 2);
   assert.throws(() => bigFrag.push(secondHdr), isProto(/exceeds 8 MiB/));
+});
+
+test('R8 C3-P2-4: 2-byte invalid headers with extended length indicators fail immediately and non-minimal RFC 6455 lengths are rejected', () => {
+  const isProto = pattern => err => err.reason === 'protocol_incompatible' && pattern.test(err.message);
+  const fresh = () => new FrameDecoder({ upgraded: true });
+
+  // 1. 2-byte-only headers with extended length indicators (126/127) must fail immediately instead of stalling for length bytes.
+  assert.throws(() => fresh().push(Buffer.from([0x89, 126])), isProto(/invalid control frame/));
+  assert.throws(() => fresh().push(Buffer.from([0x89, 127])), isProto(/invalid control frame/));
+  assert.throws(() => fresh().push(Buffer.from([0x09, 126])), isProto(/invalid control frame/));
+  assert.throws(() => fresh().push(Buffer.from([0x8b, 126])), isProto(/invalid control frame/));
+  assert.throws(() => fresh().push(Buffer.from([0x8b, 127])), isProto(/invalid control frame/));
+  assert.throws(() => fresh().push(Buffer.from([0x82, 126])), isProto(/unsupported binary frame/));
+  assert.throws(() => fresh().push(Buffer.from([0x82, 127])), isProto(/unsupported binary frame/));
+  assert.throws(() => fresh().push(Buffer.from([0x83, 127])), isProto(/unsupported frame type/));
+  assert.throws(() => fresh().push(Buffer.from([0x80, 126])), isProto(/unexpected continuation frame/));
+  assert.throws(() => fresh().push(Buffer.from([0x80, 127])), isProto(/unexpected continuation frame/));
+
+  const midFrag = fresh();
+  assert.deepEqual(midFrag.push(serverFrame(1, 'part', { fin: false })), []);
+  assert.throws(() => midFrag.push(Buffer.from([0x81, 126])), isProto(/new message before finishing/));
+  assert.throws(() => midFrag.push(Buffer.from([0x81, 127])), isProto(/new message before finishing/));
+
+  // 2. Non-minimal RFC 6455 payload lengths (126 encoding < 126, 127 encoding < 65536) are rejected with protocol_incompatible.
+  for (const len of [0, 1, 125]) {
+    const hdr16 = Buffer.from([0x81, 126, len >> 8, len & 0xff]);
+    assert.throws(() => readFrameLength(hdr16, 'too large'), isProto(/Non-minimal/), `short=126 len=${len}`);
+    assert.throws(() => fresh().push(Buffer.concat([hdr16, Buffer.alloc(len, 0x61)])), isProto(/Non-minimal/), `decoder short=126 len=${len}`);
+  }
+  for (const len of [0n, 125n, 126n, 65535n]) {
+    const hdr64 = Buffer.alloc(10);
+    hdr64[0] = 0x81;
+    hdr64[1] = 127;
+    hdr64.writeBigUInt64BE(len, 2);
+    assert.throws(() => readFrameLength(hdr64, 'too large'), isProto(/Non-minimal/), `short=127 len=${len}`);
+    assert.throws(() => fresh().push(hdr64), isProto(/Non-minimal/), `decoder short=127 len=${len}`);
+  }
+
+  // 3. Minimal boundary encodings (126 via 16-bit, 65536 via 64-bit) remain valid.
+  const min16 = Buffer.from([0x81, 126, 0x00, 126]);
+  assert.deepEqual(readFrameLength(min16, 'too large'), { length: 126, offset: 4 });
+  const min64 = Buffer.alloc(10);
+  min64[0] = 0x81;
+  min64[1] = 127;
+  min64.writeBigUInt64BE(65536n, 2);
+  assert.deepEqual(readFrameLength(min64, 'too large'), { length: 65536, offset: 10 });
 });

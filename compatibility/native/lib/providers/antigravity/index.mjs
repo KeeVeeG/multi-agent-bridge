@@ -305,15 +305,17 @@ export async function doctor(context, config, state = {}) {
       ? 'Antigravity requests are blocked while unsafe NODE_DEBUG or NODE_DEBUG_NATIVE tracing is active.'
       : probe.detail);
   add('antigravity_host', hostStatus, hostDetail, hostReason);
+  let hostVersionMismatch = null;
   if (probe.reachable && probe.mode === 'host' && probe.hostVersion !== undefined) {
     const reportedBase = baseVersion(probe.hostVersion);
     if (reportedBase !== runtimeBaseVersion) {
+      hostVersionMismatch = { reportedBase };
       add(
         'antigravity_host_version',
         'warning',
         reportedBase
-          ? `A registered Antigravity host is running bridge ${reportedBase}, while this server runs ${runtimeBaseVersion}. Restart the Antigravity bridge host (or Antigravity App/IDE) so both run the same version.`
-          : `A registered Antigravity host did not report a bridge version (older than ${runtimeBaseVersion}). Update the Antigravity plugin and restart the Antigravity bridge host (or Antigravity App/IDE).`,
+          ? `A registered Antigravity host is running bridge ${reportedBase}, while this server runs ${runtimeBaseVersion}.`
+          : `A registered Antigravity host did not report a bridge version (older than ${runtimeBaseVersion}).`,
         'version_mismatch',
       );
     }
@@ -333,7 +335,9 @@ export async function doctor(context, config, state = {}) {
     } else if (hostReason === 'state_busy') {
       next_action = 'Retry the same call.';
     } else if (hostReason === 'route_unverified') {
-      next_action = 'Antigravity or its bridge host appears busy under load and did not answer the health probe in time. Wait a few seconds and retry bridge_doctor (no host restart is needed unless timeouts persist).';
+      next_action = probe.hostState === 'non_loopback'
+        ? 'Check your hosts file or local DNS settings so localhost resolves strictly to 127.0.0.1 or ::1 (or configure ANTIGRAVITY_LS_ADDRESS with 127.0.0.1 directly), then retry bridge_doctor.'
+        : 'Antigravity or its bridge host appears busy under load and did not answer the health probe in time. Wait a few seconds and retry bridge_doctor (no host restart is needed unless timeouts persist).';
     } else if (hostReason === 'access_denied') {
       next_action = probe.mode === 'host'
         ? 'The registered Antigravity bridge host is alive, but its Language Server denied access (stale CSRF token/auth or unsafe NODE_DEBUG/NODE_DEBUG_NATIVE tracing). Unset NODE_DEBUG and NODE_DEBUG_NATIVE if set, stop the stale host process, and relaunch node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs as a background daemon from a current Antigravity chat shell (or restart Antigravity App if using multi-agent-bridge-host under "sidecars" in ~/.gemini/config/config.json), then retry bridge_doctor.'
@@ -356,6 +360,13 @@ export async function doctor(context, config, state = {}) {
     diagnosis = {
       reason: 'route_unavailable',
       next_action: 'Install the Antigravity CLI (agy/agentapi) or set MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN.',
+    };
+  } else if (hostVersionMismatch) {
+    diagnosis = {
+      reason: 'version_mismatch',
+      next_action: hostVersionMismatch.reportedBase
+        ? 'Restart the Antigravity bridge host (or Antigravity App/IDE) so both run the same bridge version.'
+        : 'Update the Antigravity plugin and restart the Antigravity bridge host (or Antigravity App/IDE).',
     };
   }
   return { checks, reachable: Boolean(probe.reachable), binaryAvailable: Boolean(probe.binaryAvailable), diagnosis };

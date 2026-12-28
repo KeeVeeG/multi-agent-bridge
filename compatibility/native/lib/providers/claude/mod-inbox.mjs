@@ -3,7 +3,7 @@ import https from 'node:https';
 import path from 'node:path';
 import timers from 'node:timers/promises';
 import { constants, randomUUID } from 'node:crypto';
-import { beforeWrite, CallDeadlineError, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
+import { beforeWrite, CallDeadlineError, deadlineOf, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../../node-debug.mjs';
 import { ensureStateDirectory, resolveStateDirectory } from '../../state-directory.mjs';
 import { readBoundedJson, replaceTextSync } from '../../state-files.mjs';
@@ -486,9 +486,11 @@ export async function sendToClaudeMod({ stateDir, endpoint, message, from, signa
         ...(from === undefined ? {} : { 'X-Bridge-From': Buffer.from(from).toString('base64url') }) } });
     const failConnection = () => failure('Could not authenticate the selected Claude mod inbox.', 'target_unverified');
     const abort = () => finish(writing ? uncertain() : stopError(signal));
+    const rem = remainingMs(signal);
+    const deadlineBinding = deadlineOf(signal) !== undefined && rem <= timeoutMs;
     // An authenticated sender still without its 100 Continue is waiting behind earlier deliveries.
     const timer = setTimeout(() => {
-      if (!writing && (signal?.aborted || remainingMs(signal) <= 0)) {
+      if (!writing && (signal?.aborted || deadlineBinding || remainingMs(signal) <= 0)) {
         return finish(signal?.aborted ? stopError(signal) : new CallDeadlineError(signal));
       }
       finish(
@@ -497,7 +499,7 @@ export async function sendToClaudeMod({ stateDir, endpoint, message, from, signa
         : authenticated ? failure('The Claude mod is still handling earlier bridge deliveries. Nothing was sent.', 'target_busy')
         : failConnection(),
       );
-    }, Math.max(0, Math.min(timeoutMs, remainingMs(signal))));
+    }, Math.ceil(Math.max(0, Math.min(timeoutMs, rem))));
     timer.unref?.();
     req.on('socket', socket => socket.once('secureConnect', () => { authenticated = true; }));
     function finish(error, value) {

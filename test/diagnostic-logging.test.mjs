@@ -1379,3 +1379,64 @@ test('R2-C4-P2#10b: diagnostics delegates unsafe NODE_DEBUG check solely to hasU
     assert.equal(readDiagnosticEvents({ stateDir }).length, 1);
   }
 });
+
+test('R8 C8-P2-4: rollover probe lstatSync errors invalidate segment cache and rescan cleanly without throwing', t => {
+  const stateDir = makeTempDir(t);
+  const fixedNow = Date.UTC(2026, 11, 28, 12, 0, 0);
+  const env = { MULTI_AGENT_BRIDGE_LOG: 'debug' };
+
+  // 1. Seed segment 00 to populate segmentCache.
+  diagEvent(
+    { comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'seed_seg_00' },
+    { stateDir, env, now: () => fixedNow },
+  );
+  const diagDir = path.join(stateDir, 'diagnostics');
+  const nextSegPath = path.join(diagDir, 'bridge-20261228-01.jsonl');
+
+  // 2. Unexpected lstatSync error on segment 01 rollover probe invalidates cache and falls through to rescan cleanly.
+  const origLstat = fs.lstatSync;
+  const origReaddir = fs.readdirSync;
+  let probeHits = 0;
+  let readdirHits = 0;
+  t.mock.method(fs, 'lstatSync', (target, opts) => {
+    if (opts?.throwIfNoEntry === false && path.resolve(String(target)) === path.resolve(nextSegPath)) {
+      probeHits++;
+      throw Object.assign(new Error('Simulated stat EBUSY'), { code: 'EBUSY', syscall: 'lstat' });
+    }
+    return origLstat(target, opts);
+  });
+  t.mock.method(fs, 'readdirSync', (...args) => {
+    readdirHits++;
+    return origReaddir(...args);
+  });
+
+  assert.doesNotThrow(() => {
+    diagEvent(
+      { comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'after_probe_ebusy' },
+      { stateDir, env, now: () => fixedNow + 100 },
+    );
+  });
+  assert.equal(probeHits, 1, 'next-segment rollover probe must have been invoked');
+  assert.ok(readdirHits >= 1, 'probe error must invalidate cache and trigger full rescan');
+  const afterFirst = readDiagnosticEvents({ stateDir, limit: 20 });
+  assert.deepEqual(afterFirst.map(ev => ev.detail), ['seed_seg_00', 'after_probe_ebusy']);
+
+  // 3. If segment 01 was externally created and its probe throws EACCES, rescan discovers 01 and appends there.
+  fs.writeFileSync(
+    nextSegPath,
+    `${JSON.stringify({ v: 1, ts: '2026-12-28T12:00:01.000Z', pid: 1, comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'external_seg_01' })}\n`,
+    { mode: 0o600 },
+  );
+  probeHits = 0;
+  readdirHits = 0;
+  assert.doesNotThrow(() => {
+    diagEvent(
+      { comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'landed_in_seg_01' },
+      { stateDir, env, now: () => fixedNow + 200 },
+    );
+  });
+  assert.equal(probeHits, 1);
+  assert.ok(readdirHits >= 1);
+  const seg01Lines = fs.readFileSync(nextSegPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(seg01Lines.map(ev => ev.detail), ['external_seg_01', 'landed_in_seg_01']);
+});

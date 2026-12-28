@@ -132,7 +132,7 @@ function readValidatedPathEnv(env, key) {
   }
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  if (/^(\\\\|\/\/)/.test(trimmed) || trimmed.includes('${')) {
+  if (/^[\\/]{2}/.test(trimmed) || (process.platform === 'win32' && /^\\\\/.test(path.resolve(trimmed))) || trimmed.includes('${')) {
     throw new InstallerError(`Invalid ${key}: must be a local path without UNC prefixes or template expansions.`);
   }
   return trimmed;
@@ -152,6 +152,55 @@ function restrictCopiedFile(target, sourceStat) {
   if (process.platform === 'win32') return;
   const stat = sourceStat ?? fs.lstatSync(target);
   fs.chmodSync(target, (stat.mode & 0o100) ? 0o700 : 0o600);
+}
+
+function tightenPosixFile(filePath) {
+  if (process.platform === 'win32') return;
+  const existing = fs.lstatSync(filePath, { bigint: true });
+  if (existing.isSymbolicLink() || !existing.isFile()) {
+    throw new InstallerError('Refusing to replace symbolic link or non-regular file.');
+  }
+  if ((existing.mode & 0o077n) === 0n) return;
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    const linked = fs.lstatSync(filePath, { bigint: true });
+    if (!opened.isFile() || !linked.isFile() || linked.isSymbolicLink() ||
+        opened.dev !== existing.dev || opened.ino !== existing.ino ||
+        opened.dev !== linked.dev || opened.ino !== linked.ino) {
+      throw new InstallerError('Refusing to replace symbolic link or non-regular file.');
+    }
+    if ((opened.mode & 0o077n) !== 0n) {
+      fs.fchmodSync(fd, (opened.mode & 0o100n) !== 0n ? 0o700 : 0o600);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function tightenPosixDirectory(dirPath) {
+  if (process.platform === 'win32') return;
+  const existing = fs.lstatSync(dirPath, { bigint: true });
+  if (existing.isSymbolicLink() || !existing.isDirectory()) {
+    throw new InstallerError('Refusing to traverse symbolic link or non-directory.');
+  }
+  if ((existing.mode & 0o077n) === 0n) return;
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(dirPath, flags);
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    const linked = fs.lstatSync(dirPath, { bigint: true });
+    if (!opened.isDirectory() || !linked.isDirectory() || linked.isSymbolicLink() ||
+        opened.dev !== existing.dev || opened.ino !== existing.ino ||
+        opened.dev !== linked.dev || opened.ino !== linked.ino) {
+      throw new InstallerError('Refusing to traverse symbolic link or non-directory.');
+    }
+    if ((opened.mode & 0o077n) !== 0n) {
+      fs.fchmodSync(fd, 0o700);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function copyPrivateFile(source, target, sourceStat) {
@@ -448,6 +497,7 @@ function ensureDirectoryNoLinks(baseDir, relativeDir, createdDirs) {
       const stat = fs.lstatSync(current);
       if (stat.isSymbolicLink()) throw new InstallerError('Refusing to traverse symbolic link.');
       if (!stat.isDirectory()) throw new InstallerError('Expected a directory in the staging tree.');
+      if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) tightenPosixDirectory(current);
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
       fs.mkdirSync(current, { mode: 0o700 });
@@ -698,6 +748,26 @@ function syncStageInPlace({ sourceDir, srcTree, destination, destTree, retryOpti
   for (const dir of srcTree.dirs) srcDirsByFolded.set(fold(dir), dir);
   unlinkCaseChangedFiles(srcFilesByFolded, destTree, destination, retryOptions);
   renameCaseChangedDirs(srcTree, destTree, destination, retryOptions);
+  if (process.platform !== 'win32') {
+    try {
+      retryOptions.checkParent();
+      tightenPosixDirectory(destination);
+    } catch (error) {
+      throw attachLockedPath(error, destination);
+    }
+    const orderedSrcDirs = [...srcTree.dirs].sort((a, b) => a.split('/').length - b.split('/').length || (a < b ? -1 : a > b ? 1 : 0));
+    for (const dir of orderedSrcDirs) {
+      const dirPath = path.join(destination, dir);
+      if (!contained(destination, dirPath)) throw new InstallerError('Invalid target directory path.');
+      try {
+        retryOptions.checkParent();
+        if (!verifyAncestorsNoLinks(destination, dir, { allowMissing: true })) continue;
+        if (fs.lstatSync(dirPath, { throwIfNoEntry: false })) tightenPosixDirectory(dirPath);
+      } catch (error) {
+        throw attachLockedPath(error, dirPath);
+      }
+    }
+  }
   const { regular, triggers } = partitionSyncFiles(srcTree.files.keys());
 
   const moveStagedFile = rel => {
@@ -706,13 +776,13 @@ function syncStageInPlace({ sourceDir, srcTree, destination, destTree, retryOpti
     const destPath = path.join(destination, rel);
     if (previous?.equals(bytes)) {
       if (process.platform !== 'win32') {
-        retryOptions.checkParent();
-        verifyAncestorsNoLinks(destination, rel);
-        const existingStat = fs.lstatSync(destPath);
-        if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
-          throw new InstallerError('Refusing to replace symbolic link or non-regular file.');
+        try {
+          retryOptions.checkParent();
+          checkStageFile(destination, rel, previous);
+          tightenPosixFile(destPath);
+        } catch (error) {
+          throw attachLockedPath(error, destPath);
         }
-        if ((existingStat.mode & 0o077) !== 0) restrictCopiedFile(destPath, existingStat);
       }
       return;
     }
@@ -816,6 +886,7 @@ function inPlacePublisher(sourceDir, destination, fileRetryOptions, checkParent)
       const matches = (candidate, names, allowEmptySubdirs) => {
         if (!stageKind(candidate, { allowEmptySubdirs })) return false;
         try {
+          if (collectRegularTree(candidate).files.size !== allFiles.length) return false;
           for (const rel of names) checkStageFile(candidate, rel, staged.files.get(rel));
           return true;
         } catch { return false; }
@@ -1106,7 +1177,8 @@ function opencodeConfigDir(homeDir, env = process.env) {
   }
   const explicit = rawExplicit.trim();
   if (explicit) {
-    if (!isLocalAbsolutePath(explicit, process.platform) || /^(\\\\|\/\/)/.test(explicit) || explicit.includes('${')) {
+    if (!isLocalAbsolutePath(explicit, process.platform) || /^[\\/]{2}/.test(explicit) ||
+        (process.platform === 'win32' && /^\\\\/.test(path.resolve(explicit))) || explicit.includes('${')) {
       throw new InstallerError('OPENCODE_CONFIG_DIR must be a local absolute path.');
     }
     return path.resolve(explicit);
@@ -1342,8 +1414,8 @@ function writeTemporaryNoFollow(filename, text, { existing, mode }) {
     : (fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL)) | (fs.constants.O_NOFOLLOW ?? 0);
   const fd = fs.openSync(filename, flags, mode);
   try {
-    const opened = fs.fstatSync(fd);
-    const linked = fs.lstatSync(filename);
+    const opened = fs.fstatSync(fd, { bigint: true });
+    const linked = fs.lstatSync(filename, { bigint: true });
     if (!opened.isFile() || !linked.isFile() || linked.isSymbolicLink() ||
         opened.dev !== linked.dev || opened.ino !== linked.ino) {
       throw new InstallerError('Refusing to write through a symbolic link or replaced temporary file.');
@@ -1380,6 +1452,7 @@ function writeTextAtomic(filename, next, { expectedPrevious, label = 'marketplac
       throw new InstallerError(`The ${label} changed before replacement. The newer file was preserved; retry installation.`);
     }
   };
+  let preserveTemporaryBackup = false;
   try {
     privateBackupFolder(dir, temporary, previous === null ? null : filename);
     checkParent?.();
@@ -1394,33 +1467,56 @@ function writeTextAtomic(filename, next, { expectedPrevious, label = 'marketplac
       refuseLink(backup);
       fs.writeFileSync(temporaryBackup, previous, { flag: 'wx', mode });
     }
-    if (backup) {
-      retryOnSharingError(() => {
-        verifyBeforePublish();
-        refuseLink(backup);
-        fs.renameSync(temporaryBackup, backup);
-      }, publishRetryOptions);
-    }
-    const staged = onPublished && fs.lstatSync(temporary, { bigint: true });
+    const staged = fs.lstatSync(temporary, { bigint: true });
     try {
       retryOnSharingError(() => {
         verifyBeforePublish();
-        if (previous === null) fs.linkSync(temporary, filename);
-        else fs.renameSync(temporary, filename);
+        try {
+          if (previous === null) fs.linkSync(temporary, filename);
+          else fs.renameSync(temporary, filename);
+        } catch (publishErr) {
+          if (staged?.ino) {
+            let current = null;
+            try { current = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false }); } catch {}
+            if (current?.ino === staged.ino && current.dev === staged.dev) {
+              throw { __alreadyPublished: true, error: publishErr };
+            }
+          }
+          throw publishErr;
+        }
       }, publishRetryOptions);
     } catch (error) {
+      if (error && typeof error === 'object' && error.__alreadyPublished) {
+        if (backup) preserveTemporaryBackup = true;
+        onPublished?.();
+        throw error.error;
+      }
       // If publication reported an error, only the staged file's identity proves it reached the destination.
       // Identical JSON from a competing writer (e.g. EEXIST on first creation) is not ours to undo.
       if (staged?.ino) {
-        const current = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false });
-        if (current?.ino === staged.ino && current.dev === staged.dev) onPublished();
+        let current = null;
+        try { current = fs.lstatSync(filename, { bigint: true, throwIfNoEntry: false }); } catch {}
+        if (current?.ino === staged.ino && current.dev === staged.dev) {
+          if (backup) preserveTemporaryBackup = true;
+          onPublished?.();
+        }
       }
       throw error;
     }
     onPublished?.();
+    if (backup) {
+      preserveTemporaryBackup = true;
+      retryOnSharingError(() => {
+        checkParent?.();
+        refuseLink(backup);
+        fs.renameSync(temporaryBackup, backup);
+      }, publishRetryOptions);
+      preserveTemporaryBackup = false;
+    }
   } finally {
     // After publication a leftover name in the private folder is not a failed write; before it, the first error stands.
-    for (const file of [temporary, temporaryBackup]) { try { checkParent?.(); fs.unlinkSync(file); } catch {} }
+    const cleanupFiles = preserveTemporaryBackup ? [temporary] : [temporary, temporaryBackup];
+    for (const file of cleanupFiles) { try { checkParent?.(); fs.unlinkSync(file); } catch {} }
   }
   return backup;
 }
@@ -3002,7 +3098,17 @@ function resolveInstallEnv({ bundle, homeDir, env, log = () => {} }) {
   const rawSourceConfig = bundle.native && supplied?.MULTI_AGENT_BRIDGE_INSTALL_ROOT ? {} : { ...(supplied ?? {}) };
   delete rawSourceConfig.MULTI_AGENT_BRIDGE_CLIENT;
   const sourceConfig = rawSourceConfig;
-  const stateDir = path.resolve(defaultStateDir({ homeDir, env: { ...sourceConfig, ...env }, log }));
+  const stateEnv = { ...sourceConfig, ...env };
+  const configuredStateDir = readValidatedPathEnv(stateEnv, 'MULTI_AGENT_BRIDGE_STATE_DIR');
+  if (process.platform === 'win32') {
+    for (const key of Object.keys(stateEnv)) {
+      if (key.toUpperCase() === 'MULTI_AGENT_BRIDGE_STATE_DIR') delete stateEnv[key];
+    }
+  } else {
+    delete stateEnv.MULTI_AGENT_BRIDGE_STATE_DIR;
+  }
+  if (configuredStateDir) stateEnv.MULTI_AGENT_BRIDGE_STATE_DIR = configuredStateDir;
+  const stateDir = path.resolve(defaultStateDir({ homeDir, env: stateEnv, log }));
   const baseEnv = { ...sourceConfig, MULTI_AGENT_BRIDGE_STATE_DIR: stateDir };
   if (sshAlias !== undefined) baseEnv.MULTI_AGENT_BRIDGE_SSH_HOST = sshAlias;
   if (baseEnv.MULTI_AGENT_BRIDGE_SSH_HOST !== undefined) {
@@ -3022,7 +3128,8 @@ function resolveInstallEnv({ bundle, homeDir, env, log = () => {} }) {
     const openCode = key.startsWith('MULTI_AGENT_BRIDGE_OPENCODE_');
     const candidate = openCode ? raw.trim() || baseEnv[key]?.trim() : raw || baseEnv[key];
     if (/[\r\n\0]/.test(raw) || (candidate && (!isLocalAbsolutePath(candidate) ||
-        /^(\\\\|\/\/)/.test(candidate) || candidate.includes('${') || /[\r\n\0]/.test(candidate)))) {
+        /^[\\/]{2}/.test(candidate) || (process.platform === 'win32' && /^\\\\/.test(path.resolve(candidate))) ||
+        candidate.includes('${') || /[\r\n\0]/.test(candidate)))) {
       throw new InstallerError(`Invalid ${key}: must be a local absolute path.`);
     }
     if (candidate) {

@@ -1,12 +1,17 @@
 import { storedDelivery } from './public-helpers.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { PassThrough } from 'node:stream';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
+import { currentTraceId, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { publishCodexHost } from '../lib/providers/codex/host.mjs';
+import { listSshCodexChats, sendSshCodex } from '../lib/providers/codex/ssh.mjs';
+import { FrameDecoder } from '../lib/providers/codex/ws-jsonrpc.mjs';
 import { prepareInstallation } from '../scripts/install.mjs';
 import { nativeFixture, mockPipe, encodeFrame, messageTool } from './native-helpers.mjs';
 import { fakeDaemon, fakeQueue } from './codex-daemon-helpers.mjs';
@@ -319,4 +324,225 @@ test('R5-P1-1: macOS bridge_doctor preserves ssh_auth_denied diagnosis even when
     reason: 'ssh_auth_denied',
     next_action: 'Check authorized noninteractive authentication for the selected alias.',
   });
+});
+
+function makeCustomSshSpawn({ onHandshake, onRequest, onBeforeReply } = {}) {
+  function wsTextFrame(obj) {
+    const payload = Buffer.from(JSON.stringify(obj));
+    const header = payload.length < 126
+      ? Buffer.from([0x81, payload.length])
+      : Buffer.from([0x81, 126, payload.length >> 8, payload.length & 0xff]);
+    return Buffer.concat([header, payload]);
+  }
+  const seenMethods = [];
+  const spawnImpl = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => { child.stdin.destroy(); return true; };
+    const decoder = new FrameDecoder({ upgraded: true, clientFrames: true });
+    let buf = Buffer.alloc(0);
+    let upgraded = false;
+    child.stdin.on('data', chunk => {
+      let data = chunk;
+      if (!upgraded) {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        upgraded = true;
+        const headers = buf.subarray(0, end).toString('latin1');
+        const key = /Sec-WebSocket-Key: ([^\r]+)/i.exec(headers)?.[1]?.trim();
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        if (onHandshake) {
+          onHandshake(child, accept);
+          return;
+        }
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+        data = buf.subarray(end + 4);
+        if (!data.length) return;
+      }
+      for (const ev of decoder.push(data)) {
+        if (ev.type !== 'text') continue;
+        const req = JSON.parse(ev.text);
+        seenMethods.push(req.method);
+        if (req.id === undefined) continue;
+        if (onRequest) {
+          const action = onRequest(req, child, wsTextFrame);
+          if (action === false) continue;
+          if (action) { child.stdout.write(wsTextFrame({ id: req.id, ...action })); continue; }
+        }
+        if (req.method === 'initialize') {
+          child.stdout.write(wsTextFrame({ id: req.id, result: { userAgent: 'ssh-r8-test' } }));
+        } else if (req.method === 'thread/read') {
+          const frame = wsTextFrame({ id: req.id, result: { thread: { id: req.params.threadId, status: { type: 'idle' } } } });
+          onBeforeReply?.(req, child);
+          child.stdout.write(frame);
+        } else if (req.method === 'turn/start') {
+          child.stdout.write(wsTextFrame({ id: req.id, result: { turn: { id: 'turn-1' } } }));
+        }
+      }
+    });
+    return child;
+  };
+  return { spawnImpl, seenMethods };
+}
+
+test('R8 C3-P1-2: post-upgrade SSH stdin error fails promptly and ended/destroyed stdin rejects pre-write without deliveryUnknown', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+
+  // 1. Post-upgrade child.stdin error during read fails immediately as route_unavailable (not hanging until timeout).
+  const readErr = makeCustomSshSpawn({
+    onRequest(req, child) {
+      if (req.method === 'thread/read') {
+        queueMicrotask(() => child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })));
+        return false;
+      }
+    },
+  });
+  const tRead = performance.now();
+  await assert.rejects(
+    sendSshCodex({ sshHostAlias: 'codex-test-host', threadId: 't-read', message: 'hello', messageId: 'm-1', spawnImpl: readErr.spawnImpl, timeoutMs: 5000 }),
+    err => err.reason === 'route_unavailable' && !err.deliveryUnknown && /Could not write/.test(err.message),
+  );
+  assert.ok(performance.now() - tRead < 1500, 'post-upgrade stdin error must fail promptly');
+
+  // 2. Post-upgrade child.stdin error after writing turn/start marks deliveryUnknown while failing immediately.
+  const writeErr = makeCustomSshSpawn({
+    onRequest(req, child) {
+      if (req.method === 'turn/start') {
+        queueMicrotask(() => child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })));
+        return false;
+      }
+    },
+  });
+  const tWrite = performance.now();
+  await assert.rejects(
+    sendSshCodex({ sshHostAlias: 'codex-test-host', threadId: 't-write', message: 'hello', messageId: 'm-2', spawnImpl: writeErr.spawnImpl, timeoutMs: 5000 }),
+    err => err.reason === 'route_unavailable' && err.deliveryUnknown === true,
+  );
+  assert.ok(performance.now() - tWrite < 1500);
+
+  // 3. Stdin already ended or destroyed before turn/start rejects pre-write (wrote: false, route_unavailable, !deliveryUnknown).
+  for (const mode of ['end', 'destroy']) {
+    const preClosed = makeCustomSshSpawn({
+      onBeforeReply(req, child) {
+        if (req.method === 'thread/read') {
+          if (mode === 'end') child.stdin.end();
+          else child.stdin.destroy();
+        }
+      },
+    });
+    let trace;
+    await assert.rejects(
+      runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'send', app: 'codex' }, () => {
+        trace = currentTraceId();
+        return sendSshCodex({
+          sshHostAlias: 'codex-test-host',
+          threadId: 't-pre',
+          message: 'must not write',
+          messageId: `m-pre-${mode}`,
+          spawnImpl: preClosed.spawnImpl,
+          timeoutMs: 3000,
+        });
+      }),
+      err => err.reason === 'route_unavailable' && !err.deliveryUnknown,
+      `stdin.${mode}() before turn/start must reject pre-write`,
+    );
+    assert.equal(preClosed.seenMethods.includes('turn/start'), false, `stdin.${mode}(): turn/start must never be written`);
+    const turnSpan = readDiagnosticEvents({ stateDir: fixture.stateDir, trace, limit: 50 })
+      .find(e => e.comp === 'codex' && e.phase === 'ssh_rpc' && e.detail === 'ssh_closed');
+    assert.ok(turnSpan, `stdin.${mode}(): expected ssh_closed diagnostic span`);
+    assert.equal(turnSpan.wrote, false);
+    assert.equal(turnSpan.reason, 'route_unavailable');
+  }
+});
+
+test('R8 C3-P2-4: SSH rejects 2-byte invalid headers with extended length indicators and non-minimal RFC 6455 frame lengths immediately', async () => {
+  const cases = [
+    ['2-byte oversize ping (126)', Buffer.from([0x89, 126]), /frame length/],
+    ['2-byte oversize ping (127)', Buffer.from([0x89, 127]), /frame length/],
+    ['2-byte reserved control (126)', Buffer.from([0x8b, 126]), /frame length/],
+    ['2-byte binary (126)', Buffer.from([0x82, 126]), /Unsupported/],
+    ['2-byte binary (127)', Buffer.from([0x82, 127]), /Unsupported/],
+    ['2-byte stray continuation (127)', Buffer.from([0x80, 127]), /Unsupported/],
+    ['2-byte nested text while fragmenting (126)', Buffer.concat([Buffer.from([0x01, 2, 0x7b, 0x22]), Buffer.from([0x81, 126])]), /fragmented message/],
+    ['non-minimal 16-bit length (125)', Buffer.from([0x81, 126, 0x00, 125]), /Non-minimal/],
+    ['non-minimal 64-bit length (65535)', (() => { const b = Buffer.alloc(10); b[0] = 0x81; b[1] = 127; b.writeBigUInt64BE(65535n, 2); return b; })(), /Non-minimal/],
+  ];
+  for (const [label, wire, pattern] of cases) {
+    const custom = makeCustomSshSpawn({
+      onHandshake(child, accept) {
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+        child.stdout.write(wire);
+      },
+    });
+    const started = performance.now();
+    await assert.rejects(
+      sendSshCodex({ sshHostAlias: 'codex-test-host', threadId: 't-proto', message: 'hi', messageId: `proto-${label}`, spawnImpl: custom.spawnImpl, timeoutMs: 3000 }),
+      err => err.reason === 'protocol_incompatible' && pattern.test(err.message),
+      label,
+    );
+    assert.ok(performance.now() - started < 1500, `${label}: must reject immediately without waiting for timeout`);
+  }
+});
+
+test('R8 C3-P2-5: SSH classifies HTTP 401/403 upgrade refusals and WebSocket Close 1008 as access_denied', async () => {
+  // 1. HTTP 401 and 403 upgrade refusals (even with duplicate headers) -> access_denied.
+  for (const status of ['401 Unauthorized', '403 Forbidden']) {
+    const custom = makeCustomSshSpawn({
+      onHandshake(child) {
+        child.stdout.write(`HTTP/1.1 ${status}\r\nWWW-Authenticate: Bearer\r\nWWW-Authenticate: Basic\r\n\r\n`);
+      },
+    });
+    await assert.rejects(
+      listSshCodexChats({ sshHostAlias: 'codex-test-host', spawnImpl: custom.spawnImpl, timeoutMs: 2000 }),
+      err => err.reason === 'access_denied' && /denied/i.test(err.message),
+      status,
+    );
+  }
+
+  // 2. WebSocket Close code 1008 (0x03 0xf0) -> access_denied (pre-write read: !deliveryUnknown; post-write turn: deliveryUnknown).
+  const close1008 = Buffer.from([0x88, 2, 0x03, 0xf0]);
+  const readDenied = makeCustomSshSpawn({
+    onRequest(req, child) {
+      if (req.method === 'thread/read') {
+        child.stdout.write(close1008);
+        return false;
+      }
+    },
+  });
+  await assert.rejects(
+    sendSshCodex({ sshHostAlias: 'codex-test-host', threadId: 't-1008', message: 'hi', messageId: 'm-1008-r', spawnImpl: readDenied.spawnImpl, timeoutMs: 2000 }),
+    err => err.reason === 'access_denied' && !err.deliveryUnknown,
+  );
+
+  const writeDenied = makeCustomSshSpawn({
+    onRequest(req, child) {
+      if (req.method === 'turn/start') {
+        child.stdout.write(close1008);
+        return false;
+      }
+    },
+  });
+  await assert.rejects(
+    sendSshCodex({ sshHostAlias: 'codex-test-host', threadId: 't-1008', message: 'hi', messageId: 'm-1008-w', spawnImpl: writeDenied.spawnImpl, timeoutMs: 2000 }),
+    err => err.reason === 'access_denied' && err.deliveryUnknown === true,
+  );
+
+  // 3. Normal Close code 1000 (0x03 0xe8) stays route_unavailable.
+  const close1000 = Buffer.from([0x88, 2, 0x03, 0xe8]);
+  const readClosed = makeCustomSshSpawn({
+    onRequest(req, child) {
+      if (req.method === 'thread/read') {
+        child.stdout.write(close1000);
+        return false;
+      }
+    },
+  });
+  await assert.rejects(
+    sendSshCodex({ sshHostAlias: 'codex-test-host', threadId: 't-1000', message: 'hi', messageId: 'm-1000', spawnImpl: readClosed.spawnImpl, timeoutMs: 2000 }),
+    err => err.reason === 'route_unavailable' && !err.deliveryUnknown,
+  );
 });

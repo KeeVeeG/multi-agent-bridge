@@ -354,11 +354,13 @@ function validateEventRecord(value, kind) {
     if (!toolCallId && !(toolName && argsHash)) {
       throw failure('Invalid denied Antigravity call record.', 'state_unavailable');
     }
+    const deniedEvent = typeof value.event === 'string' && value.event.trim() ? value.event.trim() : undefined;
     return {
       schemaVersion: 1,
       ...(toolCallId ? { toolCallId } : {}),
       ...(toolName ? { toolName } : {}),
       ...(argsHash ? { argsHash } : {}),
+      ...(deniedEvent ? { event: deniedEvent } : {}),
       recordedAt: value.recordedAt,
     };
   }
@@ -791,7 +793,7 @@ function findMatchingPtuByToolArgs(ptuEntries, { requestedToolCallId, toolName, 
     .sort((left, right) => left.recordedAt - right.recordedAt || left.filename.localeCompare(right.filename));
 }
 
-function findMatchingDenialsByToolArgs(denials, { toolName, argsHash, toolArgsNow }) {
+function findMatchingDenialsByToolArgs(denials, { requestedToolCallId, toolName, argsHash, toolArgsNow }) {
   if (typeof toolName !== 'string' || !toolName.trim() || typeof argsHash !== 'string' || !argsHash) return [];
   const normalizedTool = normalizeBridgeToolName(toolName);
   if (!normalizedTool) return [];
@@ -799,9 +801,28 @@ function findMatchingDenialsByToolArgs(denials, { toolName, argsHash, toolArgsNo
     .filter(entry =>
       isFresh(entry, toolArgsNow, TOOL_ARGS_TTL_MS) &&
       matchesToolName(entry.toolName, normalizedTool) &&
-      entry.argsHash === argsHash,
+      entry.argsHash === argsHash &&
+      (!requestedToolCallId || !entry.toolCallId || entry.toolCallId === requestedToolCallId),
     )
     .sort((left, right) => left.recordedAt - right.recordedAt || left.filename.localeCompare(right.filename));
+}
+
+function stripDenialToolArgs(entries) {
+  for (const entry of entries) {
+    if (!entry?.filePath || !entry.filename || !entry.toolCallId) continue;
+    if (entry.toolName === undefined && entry.argsHash === undefined) continue;
+    const stripped = {
+      schemaVersion: 1,
+      toolCallId: entry.toolCallId,
+      ...(typeof entry.event === 'string' && entry.event ? { event: entry.event } : {}),
+      recordedAt: entry.recordedAt,
+    };
+    try {
+      writeEventFileAtomic(path.dirname(entry.filePath), entry.filename, `${JSON.stringify(stripped)}\n`);
+    } catch {
+      // Best-effort strip; the exact-ID subagent denial still proceeds.
+    }
+  }
 }
 
 function resolveToolArgsDenialCollision(matchingDenials, matchingPtu, consume) {
@@ -838,6 +859,7 @@ export function lookupAntigravityCaller({
   signal,
   allowSessionFallback = true,
   consume = true,
+  throwOnClaimRace = false,
 } = {}) {
   throwIfStopped(signal);
   const entries = callerEntriesAtReceipt(stateDir, signal, now, receivedAt);
@@ -847,12 +869,24 @@ export function lookupAntigravityCaller({
 
   // 1. Exact toolCallId match (atomic single-use consumption on match)
   if (requestedToolCallId) {
-    if (callerEntriesAtReceipt(stateDir, signal, now, receivedAt, true).some(entry => entry.toolCallId === requestedToolCallId)) {
+    const exactDenials = callerEntriesAtReceipt(stateDir, signal, now, receivedAt, true)
+      .filter(entry => entry.toolCallId === requestedToolCallId);
+    if (exactDenials.length > 0) {
+      if (consume) stripDenialToolArgs(exactDenials);
       throw subagentDenied();
     }
     const exactResult = matchExactToolCallId(ptuEntries, requestedToolCallId, toolName, consume);
     if (exactResult.matched) return exactResult.matched;
-    if (exactResult.consumedByRace) return null;
+    if (exactResult.consumedByRace) {
+      if (throwOnClaimRace) {
+        throw failure(
+          'Antigravity caller evidence was already consumed by a concurrent call.',
+          'caller_unverified',
+          { application: 'antigravity' },
+        );
+      }
+      return null;
+    }
   }
 
   // 2. Fresh PreToolUse match on (toolName, argsHash) within tighter TOOL_ARGS_TTL_MS (atomic single-use)
@@ -865,6 +899,7 @@ export function lookupAntigravityCaller({
     });
     const denials = callerEntriesAtReceipt(stateDir, signal, now, receivedAt, true);
     const matchingDenials = findMatchingDenialsByToolArgs(denials, {
+      requestedToolCallId,
       toolName,
       argsHash,
       toolArgsNow,
@@ -885,7 +920,12 @@ export function lookupAntigravityCaller({
           return { conversationId: validateConversationOwner(distinct[0]), match: 'toolArgs' };
         }
       }
-      // Every matching file was already consumed by a concurrent call.
+      // Every matching file was already consumed by a concurrent call; fail closed.
+      throw failure(
+        'Antigravity caller evidence was already consumed by a concurrent call.',
+        'caller_unverified',
+        { application: 'antigravity' },
+      );
     }
   }
 
@@ -922,7 +962,10 @@ function metaToolCallId(metadata, { stateDir, signal, now, receivedAt } = {}) {
     if (id) ids.add(id);
   }
   if (ids.size === 0) return undefined;
-  if (callerEntriesAtReceipt(stateDir, signal, now, receivedAt, true).some(entry => entry.toolCallId && ids.has(entry.toolCallId))) {
+  const exactDenials = callerEntriesAtReceipt(stateDir, signal, now, receivedAt, true)
+    .filter(entry => entry.toolCallId && ids.has(entry.toolCallId));
+  if (exactDenials.length > 0) {
+    stripDenialToolArgs(exactDenials);
     throw subagentDenied();
   }
   if (ids.size > 1) {
@@ -1029,6 +1072,7 @@ function consumeMatchingDeniedCall({ stateDir, toolCallId, toolName, argsHash, n
   const denials = callerEntriesAtReceipt(stateDir, signal, now, receivedAt, true);
   if (denials.length === 0) return false;
   const matchingDenials = findMatchingDenialsByToolArgs(denials, {
+    requestedToolCallId,
     toolName: normalizedTool,
     argsHash,
     toolArgsNow,
@@ -1173,6 +1217,7 @@ export async function resolveAntigravityCaller({
       receivedAt,
       signal,
       allowSessionFallback: effectiveSessionFallback,
+      throwOnClaimRace: true,
     });
     if (matched) {
       // Check env.ANTIGRAVITY_CONVERSATION_ID conflict across ALL hook match modes (toolCallId, toolArgs, AND session).

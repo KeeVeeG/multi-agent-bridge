@@ -2861,3 +2861,210 @@ test('R7-10: state.ready false -> true transition re-renders timeline so disable
   assert.equal(timelineButton(h, 'Load earlier messages').disabled, false);
   assert.equal(timelineButton(h, 'Post the copy again').disabled, false);
 });
+
+test('C9-P2-2: _meta-stripped tool-result does not cancel active catalogLoading, preserves catalogCursor via quiet reload, and guards against reload loops', async () => {
+  const strippedNotification = () => ({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/tool-result',
+    params: {
+      structuredContent: {
+        ...panel,
+        sessions: panel.sessions.filter(chat => chat.live),
+      },
+    },
+  });
+
+  // 1. Active catalogLoading (#catalog-more append) is NOT canceled by a _meta-stripped notification, and no competing RPC is sent.
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { cursor: 'c1' }) });
+    await flush();
+    for (let i = 1; i <= 5; i++) {
+      h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { cursor: `c${i + 1}` }));
+      await flush();
+    }
+    await h.bootstrap;
+
+    h.node('catalog-more').dispatch('click');
+    await flush();
+    const appendReq = h.requests('bridge_panel').at(-1);
+    assert.equal(appendReq.message.params.arguments.cursor, 'c6');
+    const callsDuringAppend = h.requests('bridge_panel').length;
+
+    // Host emits a _meta-stripped tool-result while append is still in-flight.
+    h.emit(strippedNotification());
+    await flush();
+    assert.equal(h.requests('bridge_panel').length, callsDuringAppend, 'stripped notification must not cancel active append or issue a competing RPC');
+
+    // Original append completes cleanly across its 5-page batch and adds its archived row while advancing cursor to 'c11'.
+    const extra = { session_id: 'old-p7', title: 'Page 7 Archive', cwd: 'C:/projects/p7', live: false, last_activity_at: 100, last_contact_at: null };
+    h.result(appendReq, launcher([extra], { cursor: 'c7' }));
+    await flush();
+    for (let i = 7; i <= 10; i++) {
+      h.result(h.requests('bridge_panel').at(-1), launcher([], { cursor: `c${i + 1}` }));
+      await flush();
+    }
+    h.node('tab-all').dispatch('click');
+    assert.ok(h.node('chat-list').children.some(n => n.dataset.sessionId === 'old-p7'), 'in-flight append result must still apply');
+
+    // 2. Post-startup stripped notification triggers ONE quiet reload (page 1 only, cursor NOT rewound from 'c11'), and echoed stripped notifications do not loop!
+    const callsBeforeReload = h.requests('bridge_panel').length;
+    h.emit(strippedNotification());
+    await flush();
+    assert.equal(h.requests('bridge_panel').length, callsBeforeReload + 1, 'post-startup stripped notification triggers one reload');
+    const reloadReq = h.requests('bridge_panel').at(-1);
+    assert.deepEqual(reloadReq.message.params.arguments, {});
+
+    // Reply with full page 1 (which itself reports cursor: 'c1'). Because reload was quiet, state.catalogCursor stays 'c11' (not rewound to 'c1' or 'c6')!
+    h.result(reloadReq, launcher(panel.sessions, { cursor: 'c1' }));
+    await flush();
+    assert.equal(h.requests('bridge_panel').length, callsBeforeReload + 1, 'quiet reload must not fetch pages 2..6');
+
+    // Immediate echoed _meta-stripped notifications after reload settles must NOT trigger an infinite reload loop!
+    h.emit(strippedNotification());
+    h.emit(strippedNotification());
+    await flush();
+    assert.equal(h.requests('bridge_panel').length, callsBeforeReload + 1, 'echoed stripped notifications must not cause a reload loop');
+
+    // Clicking #catalog-more proves state.catalogCursor remained 'c11' (not rewound!).
+    h.node('catalog-more').dispatch('click');
+    await flush();
+    assert.equal(h.requests('bridge_panel').at(-1).message.params.arguments.cursor, 'c11', 'quiet reload must preserve state.catalogCursor');
+  }
+
+  // 3. When the bridge_panel RPC itself strips _meta, future stripped notifications never re-trigger loadCatalog even after cooldown elapses.
+  {
+    let clock = 10_000;
+    const h = await live(harness('', { now: clock }));
+    const callsBefore = h.requests('bridge_panel').length;
+    h.emit(strippedNotification());
+    await flush();
+    assert.equal(h.requests('bridge_panel').length, callsBefore + 1);
+    // RPC responds WITHOUT _meta.
+    h.reply(h.requests('bridge_panel').at(-1), { ...panel, sessions: panel.sessions.filter(chat => chat.live) });
+    await flush();
+    // Archived chat 'c' is preserved (C9-P2-5) and subsequent stripped notifications do not loop!
+    assert.ok(h.node('chat-list').children.some(n => n.dataset.sessionId === 'c'));
+    h.emit(strippedNotification());
+    await flush();
+    assert.equal(h.requests('bridge_panel').length, callsBefore + 1, 'permanently _meta-stripped RPC must not loop on subsequent notifications');
+  }
+});
+
+test('C9-P2-3: switching historyOrder in catalogOf reloads selected chat history when panel is active', async () => {
+  // 1. Active panel with a selected chat: tool-result switches history_order -> 'commit', restarting boundary and quietly reloading panel_history.
+  {
+    const h = await live();
+    await h.choose('a', [record('m1', 'Recent')], { has_more: true, next_cursor: 'civil-older' });
+    assert.ok(timelineButton(h, 'Load earlier messages'));
+    const histCallsBefore = h.requests('panel_history').length;
+
+    const commitCatalog = launcher();
+    commitCatalog._meta[CATALOG].history_order = 'commit';
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: commitCatalog });
+    await flush();
+
+    assert.equal(h.requests('panel_history').length, histCallsBefore + 1, 'historyOrder switch must reload selected chat history');
+    const reload = h.requests('panel_history').at(-1);
+    assert.equal(reload.message.params.arguments.session_id, 'a');
+    assert.equal(reload.message.params.arguments.history_order, 'commit');
+    assert.equal(reload.message.params.arguments.cursor, undefined);
+
+    h.reply(reload, { session_id: 'a', messages: [record('m1', 'Recent')], has_more: true, next_cursor: 'commit-older', warnings: [] });
+    await flush();
+    timelineButton(h, 'Load earlier messages').dispatch('click');
+    await flush();
+    assert.equal(h.requests('panel_history').at(-1).message.params.arguments.cursor, 'commit-older');
+  }
+
+  // 2. No selected chat: switching historyOrder does not issue panel_history.
+  {
+    const h = await live();
+    const commitCatalog = launcher();
+    commitCatalog._meta[CATALOG].history_order = 'commit';
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: commitCatalog });
+    await flush();
+    assert.equal(h.requests('panel_history').length, 0);
+  }
+});
+
+test('C9-P2-4: 12s quiet poll preserves continuation warnings (pages 2+ / append) while updating page-1 warnings', async () => {
+  const h = harness();
+  h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+  await flush();
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { cursor: 'c1', warnings: ['Page 1 warning.'] }) });
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { cursor: 'c2', warnings: ['Page 2 warning.'] }));
+  await flush();
+  for (let i = 2; i <= 5; i++) {
+    h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { cursor: `c${i + 1}` }));
+    await flush();
+  }
+  await h.bootstrap;
+  assert.match(h.node('list-note').textContent, /Page 1 warning\./);
+  assert.match(h.node('list-note').textContent, /Page 2 warning\./);
+
+  // Append page 7..11 batch with page-7 warning and remaining cursor 'c11'.
+  const extra = { session_id: 'old-p7', title: 'Old P7', cwd: 'C:/projects/p7', live: false, last_activity_at: 100, last_contact_at: null };
+  h.node('catalog-more').dispatch('click');
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), launcher([extra], { cursor: 'c7', warnings: ['Page 7 warning.'] }));
+  await flush();
+  for (let i = 7; i <= 10; i++) {
+    h.result(h.requests('bridge_panel').at(-1), launcher([], { cursor: `c${i + 1}` }));
+    await flush();
+  }
+  assert.match(h.node('list-note').textContent, /Page 1 warning\./);
+  assert.match(h.node('list-note').textContent, /Page 2 warning\./);
+  assert.match(h.node('list-note').textContent, /Page 7 warning\./);
+
+  // 12s quiet poll returns clean page 1 (warnings: []) with cursor: 'c1' -> page-1 warning clears, continuation warnings SURVIVE!
+  h.intervals[0]();
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { cursor: 'c1', warnings: [] }));
+  await flush();
+  assert.doesNotMatch(h.node('list-note').textContent, /Page 1 warning\./);
+  assert.match(h.node('list-note').textContent, /Page 2 warning\./, 'quiet poll must preserve page-2 continuation warning');
+  assert.match(h.node('list-note').textContent, /Page 7 warning\./, 'quiet poll must preserve append continuation warning');
+
+  // Finish append (cursor -> null); next partial poll still preserves continuation warnings while page 2+ rows stay active.
+  h.node('catalog-more').dispatch('click');
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), launcher([], { cursor: null, warnings: [] }));
+  await flush();
+  h.intervals[0]();
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { cursor: 'c1', warnings: [] }));
+  await flush();
+  assert.match(h.node('list-note').textContent, /Page 2 warning\./);
+  assert.match(h.node('list-note').textContent, /Page 7 warning\./);
+
+  // Once a poll returns a complete page 1 (full: true, cursor: null) with no active catalogCursor, stale continuation warnings clear.
+  h.intervals[0]();
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { cursor: null, warnings: [] }));
+  await flush();
+  assert.equal(h.node('list-foot').hidden, true);
+  assert.equal(h.node('list-note').textContent, '');
+});
+
+test('C9-P2-5: _meta-stripped bridge_panel RPC responses never drop previously visible archived chats', async () => {
+  const h = await live();
+  assert.ok(h.node('chat-list').children.some(n => n.dataset.sessionId === 'c'), 'archived chat c must be visible initially');
+
+  // 1. Quiet 12s poll returns a _meta-stripped response containing only live sessions.
+  h.intervals[0]();
+  await flush();
+  h.reply(h.requests('bridge_panel').at(-1), { ...panel, sessions: panel.sessions.filter(chat => chat.live) });
+  await flush();
+  assert.ok(h.node('chat-list').children.some(n => n.dataset.sessionId === 'c'), 'quiet poll with stripped _meta must keep archived chat c');
+
+  // 2. Manual refresh (replace mode) returns a _meta-stripped response containing only live sessions.
+  h.node('refresh').dispatch('click');
+  await flush();
+  h.reply(h.requests('bridge_panel').at(-1), { ...panel, sessions: panel.sessions.filter(chat => chat.live) });
+  await flush();
+  assert.ok(h.node('chat-list').children.some(n => n.dataset.sessionId === 'c'), 'manual refresh with stripped _meta must keep archived chat c');
+});

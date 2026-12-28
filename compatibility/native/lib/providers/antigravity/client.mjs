@@ -710,7 +710,8 @@ function toPublicListConversation(record) {
 }
 
 function isFatalLsError(error) {
-  return typeof error?.reason === 'string' && FATAL_LS_REASONS.has(error.reason);
+  return (typeof error?.reason === 'string' && FATAL_LS_REASONS.has(error.reason)) ||
+    error?.code === 'ANTIGRAVITY_NON_LOOPBACK';
 }
 
 const NOT_FOUND_SENTINEL = Object.freeze({ __notFound: true });
@@ -923,8 +924,8 @@ async function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeo
     if (signal?.aborted) return onAbort();
     const onSocket = socket => {
       const verifyAndSend = () => {
-        if (settled) return;
-        if (socket.remoteAddress && !isStrictLoopbackIp(socket.remoteAddress)) {
+        if (settled || socket.destroyed || socket.errored) return;
+        if (!isStrictLoopbackIp(socket.remoteAddress)) {
           span.annotate({ err_code: 'ANTIGRAVITY_NON_LOOPBACK', detail: 'ls_non_loopback' });
           const err = failure(`Antigravity Language Server connection for ${method} resolved to a non-loopback address.`, 'route_unverified', { deliveryUnknown: false });
           err.code = 'ANTIGRAVITY_NON_LOOPBACK';
@@ -932,6 +933,7 @@ async function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeo
         }
         req.end(body);
       };
+      if (socket.destroyed || socket.errored) return;
       if (socket.connecting === false) verifyAndSend();
       else socket.once('connect', verifyAndSend);
     };
@@ -1062,7 +1064,9 @@ async function scanDiskBackedConversations({
       await waitForIdle(idleController.signal);
       return false;
     } catch (error) {
-      if (softStopped && !parentSignal?.aborted) return true;
+      if (signal?.aborted) throw stopError(signal);
+      if (parentSignal?.aborted) throw stopError(parentSignal);
+      if (softStopped) return true;
       throw error;
     } finally {
       clearTimeout(timer);
@@ -1620,7 +1624,8 @@ export async function listAntigravityConversationsDirect({
     try {
       return await fn(discController.signal);
     } catch (error) {
-      if (softStopped && !signal?.aborted) throw DISCOVERY_SOFT_STOP;
+      if (signal?.aborted) throw stopError(signal);
+      if (softStopped) throw DISCOVERY_SOFT_STOP;
       throw error;
     } finally {
       clearTimeout(timer);
@@ -1767,9 +1772,21 @@ export async function listAntigravityConversationsDirect({
   }
 
   // Rule B: try ListConversations first; only fall back to disk-ID scan on route_unverified timeout.
+  throwIfStopped(signal);
+  const ruleBRemaining = Math.min(hardDeadline - performance.now(), remainingMs(signal));
+  if (ruleBRemaining <= 50) {
+    const stale = state.snapshotIfFresh(SNAPSHOT_TTL_MS);
+    if (stale) {
+      return annotateListCounts(
+        { conversations: stale.slice(0, limit), warnings: [ANTIGRAVITY_STALE_LIST_WARNING] },
+        { scanned: 0, skipped: 0, cacheHit: true, partial: true },
+      );
+    }
+    throw failure('Antigravity Language Server did not answer in time.', 'route_unverified');
+  }
   const probeTimeoutMs = hasDiskCandidates
-    ? Math.max(1, Math.min(3_500, Math.floor(effectiveBudgetMs * 0.4)))
-    : effectiveBudgetMs;
+    ? Math.max(1, Math.min(3_500, Math.floor(ruleBRemaining * 0.4)))
+    : Math.max(1, ruleBRemaining);
   const rpcMetrics = { scanned: 0, skipped: 0 };
   try {
     const rpcResult = await listViaRpc({ lsAddress, csrfToken, limit, signal, timeoutMs: probeTimeoutMs, state, metrics: rpcMetrics });
@@ -1969,6 +1986,10 @@ export async function probeAntigravityLsHealth({
     return true;
   } catch (error) {
     throwIfStopped(signal);
+    if (isFatalLsError(error)) {
+      listState?.clearSnapshot();
+      throw error;
+    }
     if (error?.reason === 'route_unverified') {
       if (listState) listState.preferDiskIndexUntil = performance.now() + PREFER_DISK_TTL_MS;
       const remaining = Math.min(budget - (performance.now() - start), remainingMs(signal));
@@ -1977,7 +1998,6 @@ export async function probeAntigravityLsHealth({
       }
       throw error;
     }
-    if (isFatalLsError(error)) listState?.clearSnapshot();
     throw error;
   }
 }
@@ -2255,8 +2275,8 @@ async function sendViaConnectRpc({
 
     const onSocket = socket => {
       const writeBody = () => {
-        if (settled || responseReceived) return;
-        if (socket.remoteAddress && !isStrictLoopbackIp(socket.remoteAddress)) {
+        if (settled || responseReceived || socket.destroyed || socket.errored) return;
+        if (!isStrictLoopbackIp(socket.remoteAddress)) {
           span.annotate({ err_code: 'ANTIGRAVITY_NON_LOOPBACK', detail: 'ls_non_loopback' });
           const err = failure(
             `Antigravity Language Server connection for SendAgentMessage resolved to a non-loopback address${statusNote}.`,
@@ -2274,6 +2294,7 @@ async function sendViaConnectRpc({
         wrote = true;
         req.end(body);
       };
+      if (socket.destroyed || socket.errored) return;
       if (socket.connecting === false) writeBody();
       else socket.once('connect', writeBody);
     };

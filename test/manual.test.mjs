@@ -12,7 +12,7 @@ import { setImmediate as turn, setTimeout as delay } from 'node:timers/promises'
 import { startCall, CALL_DEADLINE_MS, deadlineOf } from '../lib/call-time.mjs';
 import { manualSend, retryManualNotice, readManualRecords, testing as manualTesting } from '../lib/manual-service.mjs';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
-import { getSession } from '../lib/store.mjs';
+import { createSession, finishMessage, getSession, recordMessage } from '../lib/store.mjs';
 import { nativeFixture, mockPipe, encodeFrame, messageTool } from './native-helpers.mjs';
 
 const windowsOnly = { skip: process.platform !== 'win32' && 'Manual native messaging requires verified Windows Desktop sessions.' };
@@ -1541,5 +1541,137 @@ test('R7-5: doManualSend claim failures preserve unclaimed notice_retryable, que
     assert.equal(sent.notice_status, 'submitted');
     assert.equal(userFrames(f.claude).length, 1);
     assert.equal(f.notices.length, 1);
+  });
+});
+
+test('R8 C8-P1-2: doManualSend read-only fallback reconciles proven primary failed records onto non-live shadows without clobbering live shadows', windowsOnly, async t => {
+  const seedPair = (f, { primaryStatus = 'failed', primaryReason = 'target_unavailable', primaryRetry, shadow }) => {
+    const route = { from: { kind: 'codex', id: f.owner }, to: { kind: 'claude', id: f.args.session_id } };
+    const session = createSession({ stateDir: f.stateDir, threadId: f.owner, cwd: f.cwd });
+    recordMessage(session, { id: f.args.message_id, direction: 'to_claude', route, message: f.args.message, manual: true });
+    finishMessage(session, f.args.message_id, {
+      status: primaryStatus,
+      route,
+      ...(primaryReason ? { reason: primaryReason } : {}),
+      ...(primaryRetry ? { retry: primaryRetry } : {}),
+      error: 'Primary recorded failure.',
+    });
+    const record = {
+      message_id: f.args.message_id,
+      session_id: f.args.session_id,
+      fingerprint: hash(JSON.stringify({ direction: 'to_claude', message: f.args.message, route })),
+      manual: true,
+      send_status: 'sending',
+      notice_status: 'pending',
+      notice_attempted: false,
+      notice_retryable: false,
+      sender_pid: 2_147_483_647,
+      writer_id: randomUUID(),
+      attempt_id: randomUUID(),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      ...shadow,
+    };
+    fs.mkdirSync(path.dirname(f.ledgerFile), { recursive: true });
+    fs.writeFileSync(f.ledgerFile, JSON.stringify({
+      schemaVersion: 1,
+      owner_thread_id: f.owner,
+      records: { [recordKey(f.args)]: record },
+    }, null, 2) + '\n');
+  };
+
+  const blockShadowLockErofs = (sub, f) => {
+    const lockDir = path.dirname(f.ledgerFile);
+    const origLink = fs.linkSync;
+    return sub.mock.method(fs, 'linkSync', (src, dst) => {
+      if (path.dirname(dst) === lockDir) throw fault('EROFS');
+      return origLink(src, dst);
+    });
+  };
+
+  // 1. Stale interrupted 'sending' shadow + proven retryable primary 'failed' ->
+  //    reconciles to retryable 'failed' (throws EROFS on retry_failed: true; returns primary failure on replay).
+  await t.test('interrupted sending shadow yields to proven retryable primary failure', async sub => {
+    const f = await setup(sub);
+    seedPair(f, { primaryReason: 'target_unavailable', shadow: { send_status: 'sending', sender_pid: 2_147_483_647 } });
+    blockShadowLockErofs(sub, f);
+
+    await assert.rejects(
+      manualSend({ ...f.args, retry_failed: true }, f.context),
+      { reason: 'state_unavailable' },
+    );
+    const replay = await manualSend(f.args, f.context);
+    assert.equal(replay.delivery.status, 'failed');
+    assert.equal(replay.outcome.reason, 'target_unavailable');
+    assert.equal(replay.outcome.delivered, false);
+    assert.equal(replay.outcome.retry, 'after_fix');
+    assert.equal(userFrames(f.claude).length, 0);
+  });
+
+  // 2. Stale reasonless 'failed' shadow + proven retryable primary 'failed' ->
+  //    reconciles to retryable 'failed' (surfaces EROFS on retry_failed: true instead of prior_failed).
+  await t.test('stale reasonless failed shadow yields to proven retryable primary failure', async sub => {
+    const f = await setup(sub);
+    seedPair(f, { primaryReason: 'target_busy', shadow: { send_status: 'failed', sender_pid: process.pid } });
+    blockShadowLockErofs(sub, f);
+
+    await assert.rejects(
+      manualSend({ ...f.args, retry_failed: true }, f.context),
+      { reason: 'state_unavailable' },
+    );
+    const replay = await manualSend(f.args, f.context);
+    assert.equal(replay.delivery.status, 'failed');
+    assert.equal(replay.outcome.reason, 'target_busy');
+    assert.equal(replay.outcome.retry, 'same_id');
+    assert.equal(userFrames(f.claude).length, 0);
+  });
+
+  // 3. Stale retryable 'failed' shadow + proven non-retryable primary 'failed' (new_id / queued_message_too_long) ->
+  //    reconciles to non-retryable primary so read-only retry_failed: true returns the non-retryable failure cleanly.
+  await t.test('stale retryable shadow yields to proven non-retryable primary failure', async sub => {
+    for (const [primaryReason, primaryRetry] of [['queued_message_too_long', undefined], ['target_unavailable', 'new_id']]) {
+      const f = await setup(sub);
+      seedPair(f, {
+        primaryReason,
+        primaryRetry,
+        shadow: { send_status: 'failed', send_reason: 'target_unavailable', sender_pid: process.pid },
+      });
+      const mock = blockShadowLockErofs(sub, f);
+      const replay = await manualSend({ ...f.args, retry_failed: true }, f.context);
+      mock.mock.restore();
+      assert.equal(replay.delivery.status, 'failed');
+      assert.equal(replay.outcome.reason, primaryReason);
+      assert.equal(replay.outcome.retry, 'new_id');
+      assert.equal(userFrames(f.claude).length, 0);
+    }
+  });
+
+  // 4. Live 'sending' shadow + older proven primary 'failed' ->
+  //    preserves live in_flight slot (never overwrites live retry with older primary failure).
+  await t.test('live sending shadow is not overwritten by older primary failure', async sub => {
+    const f = await setup(sub);
+    seedPair(f, {
+      primaryReason: 'target_unavailable',
+      shadow: { send_status: 'sending', sender_pid: process.pid, writer_id: randomUUID(), attempt_id: randomUUID() },
+    });
+    blockShadowLockErofs(sub, f);
+
+    const replay = await manualSend({ ...f.args, retry_failed: true }, f.context);
+    assert.equal(replay.delivery.status, 'sending');
+    assert.equal(replay.outcome.reason, 'in_flight');
+    assert.equal(userFrames(f.claude).length, 0);
+  });
+
+  // 5. Stale interrupted 'sending' shadow + legacy reasonless primary 'failed' ->
+  //    not proven no-delivery, so stays prior_uncertain (never treated as retryable).
+  await t.test('unproven legacy primary failure without reason does not mark shadow retryable', async sub => {
+    const f = await setup(sub);
+    seedPair(f, { primaryReason: null, shadow: { send_status: 'sending', sender_pid: 2_147_483_647 } });
+    blockShadowLockErofs(sub, f);
+
+    const replay = await manualSend({ ...f.args, retry_failed: true }, f.context);
+    assert.equal(replay.delivery.status, 'uncertain');
+    assert.equal(replay.outcome.reason, 'prior_uncertain');
+    assert.equal(userFrames(f.claude).length, 0);
   });
 });

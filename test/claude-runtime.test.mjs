@@ -1243,3 +1243,561 @@ test('R7#8: macProcessStart requires exit code 1 with !killed, !signal, empty st
     syncBuiltinESMExports();
   }
 });
+
+test('R8 [C7 P1-1]: WindowsProcessHelper killOnAbort:false splices queued jobs, abandons active jobs without restart, preserves 1:1 framing, and caps stalled placeholders', async () => {
+  // 1. Queued job with killOnAbort:false splices out immediately without killing helper or writing its PID.
+  {
+    const written = [];
+    const pendingReplies = [];
+    const spawned = [];
+    const helper = new testing.WindowsProcessHelper({
+      idleMs: 60_000,
+      spawnImpl() {
+        const child = new EventEmitter();
+        child.pid = 9000 + spawned.length + 1;
+        child.stdout = new EventEmitter();
+        child.stdout.setEncoding = () => {};
+        child.stdin = new EventEmitter();
+        child.stdin.end = () => {};
+        child.killed = false;
+        child.refCount = 0;
+        child.ref = () => { child.refCount++; };
+        child.unref = () => { child.refCount = Math.max(0, child.refCount - 1); };
+        child.kill = () => { child.killed = true; };
+        child.stdin.write = line => {
+          const pid = Number(line.trim());
+          written.push(pid);
+          pendingReplies.push(() => child.stdout.emit('data', `S:${pid}000\r\n`));
+        };
+        spawned.push(child);
+        queueMicrotask(() => child.stdout.emit('data', 'R\r\n'));
+        return child;
+      },
+    });
+    try {
+      const q1 = helper.query(101);
+      const ac2 = new AbortController();
+      const q2 = helper.query(102, ac2.signal, { killOnAbort: false });
+      const q3 = helper.query(103);
+      await new Promise(setImmediate); // Helper ready and 101 written.
+      assert.deepEqual(written, [101]);
+
+      const reason = new Error('lock released');
+      ac2.abort(reason);
+      await assert.rejects(q2, err => err.transient === true && err.cause === reason);
+      assert.equal(spawned.length, 1);
+      assert.equal(spawned[0].killed, false);
+
+      // Flush reply for 101; 103 must be written next (102 was spliced out and never written).
+      pendingReplies.shift()();
+      assert.deepEqual(await q1, { start: '101000' });
+      assert.deepEqual(written, [101, 103]);
+      pendingReplies.shift()();
+      assert.deepEqual(await q3, { start: '103000' });
+      assert.equal(spawned.length, 1);
+      assert.equal(spawned[0].killed, false);
+    } finally { helper.stop(); }
+  }
+
+  // 2. Active in-flight job with killOnAbort:false settles immediately without killing helper,
+  //    silently discards its late reply line, and aligns 1:1 framing for the next queued query!
+  {
+    const written = [];
+    const pendingReplies = [];
+    const spawned = [];
+    const helper = new testing.WindowsProcessHelper({
+      idleMs: 60_000,
+      abandonedMs: 5_000,
+      spawnImpl() {
+        const child = new EventEmitter();
+        child.pid = 9100 + spawned.length + 1;
+        child.stdout = new EventEmitter();
+        child.stdout.setEncoding = () => {};
+        child.stdin = new EventEmitter();
+        child.stdin.end = () => {};
+        child.killed = false;
+        child.refCalls = 0;
+        child.unrefCalls = 0;
+        child.ref = () => { child.refCalls++; };
+        child.unref = () => { child.unrefCalls++; };
+        child.kill = () => { child.killed = true; };
+        child.stdin.write = line => {
+          const pid = Number(line.trim());
+          written.push(pid);
+          pendingReplies.push(() => child.stdout.emit('data', `S:${pid}000\r\n`));
+        };
+        spawned.push(child);
+        queueMicrotask(() => child.stdout.emit('data', 'R\r\n'));
+        return child;
+      },
+    });
+    try {
+      const ac1 = new AbortController();
+      const q1 = helper.query(201, ac1.signal, { killOnAbort: false });
+      await new Promise(setImmediate); // 201 is now active and written to stdin.
+      assert.deepEqual(written, [201]);
+      const unrefsBefore = spawned[0].unrefCalls;
+
+      // Abort active 201 with killOnAbort:false while queue is empty -> settles immediately, unrefs child, does NOT kill.
+      ac1.abort();
+      await assert.rejects(q1, { transient: true });
+      assert.equal(spawned.length, 1);
+      assert.equal(spawned[0].killed, false);
+      assert.ok(spawned[0].unrefCalls > unrefsBefore, 'abandoned placeholder with empty queue must unref child');
+
+      // Enqueue 202 while 201's reply is still in-flight -> must NOT write 202 until 201's reply line is consumed!
+      const refsBefore = spawned[0].refCalls;
+      const q2 = helper.query(202);
+      assert.deepEqual(written, [201]);
+      assert.ok(spawned[0].refCalls > refsBefore, 'queued follower behind abandoned placeholder must re-ref child');
+
+      // Emit late reply for abandoned 201 -> silently discarded, immediately writes 202!
+      pendingReplies.shift()();
+      assert.deepEqual(written, [201, 202]);
+
+      // Emit reply for 202 -> delivered cleanly to q2 with zero restart!
+      pendingReplies.shift()();
+      assert.deepEqual(await q2, { start: '202000' });
+      assert.equal(spawned.length, 1);
+      assert.equal(spawned[0].killed, false);
+      assert.equal(spawned[0].pid, 9101);
+    } finally { helper.stop(); }
+  }
+
+  // 3. Stalled abandoned placeholder hits abandonedMs safety cap, kills stalled helper, fails queued follower, and allows respawn.
+  {
+    let stallFirst = true;
+    const spawned = [];
+    const helper = new testing.WindowsProcessHelper({
+      idleMs: 60_000,
+      abandonedMs: 40,
+      spawnImpl() {
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stdout.setEncoding = () => {};
+        child.stdin = new EventEmitter();
+        child.stdin.end = () => {};
+        child.killed = false;
+        child.kill = () => { child.killed = true; };
+        child.stdin.write = line => {
+          const pid = Number(line.trim());
+          if (!stallFirst) queueMicrotask(() => child.stdout.emit('data', `S:${pid}000\r\n`));
+        };
+        spawned.push(child);
+        queueMicrotask(() => child.stdout.emit('data', 'R\r\n'));
+        return child;
+      },
+    });
+    try {
+      const ac = new AbortController();
+      const q1 = helper.query(301, ac.signal, { killOnAbort: false });
+      await new Promise(setImmediate);
+      ac.abort();
+      await assert.rejects(q1, { transient: true });
+      assert.equal(spawned[0].killed, false);
+
+      const q2 = helper.query(302);
+      await assert.rejects(q2, { transient: true });
+      assert.equal(spawned[0].killed, true, 'stalled abandoned placeholder must kill helper after safety cap');
+
+      stallFirst = false;
+      assert.deepEqual(await helper.query(303), { start: '303000' });
+      assert.equal(spawned.length, 2);
+    } finally { helper.stop(); }
+  }
+
+  // 4. Malformed reply to an abandoned placeholder kills helper and recovers cleanly on next query.
+  {
+    let badOnce = true;
+    const spawned = [];
+    const pendingReplies = [];
+    const helper = new testing.WindowsProcessHelper({
+      idleMs: 60_000,
+      spawnImpl() {
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stdout.setEncoding = () => {};
+        child.stdin = new EventEmitter();
+        child.stdin.end = () => {};
+        child.killed = false;
+        child.kill = () => { child.killed = true; };
+        child.stdin.write = line => {
+          const pid = Number(line.trim());
+          if (badOnce) {
+            badOnce = false;
+            pendingReplies.push(() => child.stdout.emit('data', 'CORRUPT_LINE\r\n'));
+          } else {
+            queueMicrotask(() => child.stdout.emit('data', `S:${pid}000\r\n`));
+          }
+        };
+        spawned.push(child);
+        queueMicrotask(() => child.stdout.emit('data', 'R\r\n'));
+        return child;
+      },
+    });
+    try {
+      const ac = new AbortController();
+      const q1 = helper.query(401, ac.signal, { killOnAbort: false });
+      await new Promise(setImmediate);
+      ac.abort();
+      await assert.rejects(q1, { transient: true });
+      pendingReplies.shift()();
+      assert.equal(spawned[0].killed, true);
+      assert.deepEqual(await helper.query(402), { start: '402000' });
+      assert.equal(spawned.length, 2);
+    } finally { helper.stop(); }
+  }
+});
+
+test('R8 [C5 P2-5]: WindowsProcessHelper.start catches invalid SystemRoot as permanent error without synchronous throw or transient retry', async () => {
+  const prevEntries = Object.keys(process.env)
+    .filter(k => k.toUpperCase() === 'SYSTEMROOT')
+    .map(k => [k, process.env[k]]);
+  for (const [k] of prevEntries) delete process.env[k];
+  process.env.SystemRoot = 'relative\\bad\\root';
+  let spawnCalls = 0;
+  const helper = new testing.WindowsProcessHelper({
+    spawnImpl() {
+      spawnCalls++;
+      throw new Error('spawnImpl must not be called when pinnedPowerShellPath fails');
+    },
+  });
+  try {
+    await assert.rejects(
+      helper.query(process.pid),
+      err => err.permanent === true && err.transient !== true && err.message === 'PowerShell path is unavailable.',
+    );
+    assert.equal(spawnCalls, 0);
+
+    // verifyClaudeProcess maps the permanent failure directly to kind: 'unavailable' in 1 attempt (no retries).
+    let attempts = 0;
+    await assert.rejects(
+      verifyClaudeProcess(windowsRecord, {
+        platform: 'win32',
+        hostName: 'fixture',
+        probe: (pid, opts) => {
+          attempts++;
+          return helper.query(pid, opts?.signal);
+        },
+      }),
+      err => err.kind === 'unavailable',
+    );
+    assert.equal(attempts, 1);
+  } finally {
+    helper.stop();
+    delete process.env.SystemRoot;
+    for (const [k, v] of prevEntries) process.env[k] = v;
+  }
+});
+
+test('R8 [C5 P2-2]: listClaudeConversations rewinds next_cursor when an earlier project fails final verification so no project is skipped or repeated', async t => {
+  const fixture = await nativeFixture(t);
+  const projectsDir = path.join(fixture.root, 'projects-r8-order');
+  const registryDir = path.join(fixture.root, 'empty-reg-r8');
+  fs.mkdirSync(projectsDir, { recursive: true });
+  fs.mkdirSync(registryDir, { recursive: true });
+
+  // Pick two project directory names and order them by sha256 key (keyA < keyB).
+  const names = ['proj-alpha', 'proj-beta']
+    .map(name => ({ name, key: createHash('sha256').update(name).digest('hex') }))
+    .sort((a, b) => (a.key < b.key ? -1 : 1));
+  const [projA, projB] = names;
+  const dirA = path.join(projectsDir, projA.name);
+  const dirB = path.join(projectsDir, projB.name);
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+
+  const idA1 = '00000000-0000-4000-8000-000000000101';
+  const idB1 = '00000000-0000-4000-8000-000000000201';
+  const idB2 = '00000000-0000-4000-8000-000000000202';
+  const fileA1 = path.join(dirA, `${idA1}.jsonl`);
+  const fileB1 = path.join(dirB, `${idB1}.jsonl`);
+  const fileB2 = path.join(dirB, `${idB2}.jsonl`);
+  for (const [id, file, label] of [[idA1, fileA1, 'A1'], [idB1, fileB1, 'B1'], [idB2, fileB2, 'B2']]) {
+    fs.writeFileSync(file, `${JSON.stringify({ type: 'custom-title', sessionId: id, customTitle: label, cwd: fixture.cwd })}\n`);
+  }
+
+  const baseArgs = {
+    projectsDir,
+    registryDir,
+    stateDir: fixture.stateDir,
+    ownerThreadId: 'owner-r8-order',
+    exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+  };
+  const decodeCursor = token => JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
+
+  // Scan finishes projA, reads fileB1 and hits stopAt before fileB2 (so next = { project: projB.key, file: idB2.jsonl }).
+  // Then during final verifyDirectory, projA (keyA < next.project!) fails verification.
+  let now = performance.now();
+  let failFinalProjA = false;
+  let alsoFailProjB = false;
+  const nowMock = t.mock.method(performance, 'now', () => now);
+  const origOpen = fsPromises.open;
+  const origLstat = fsPromises.lstat;
+  const origReaddirSync = fs.readdirSync;
+
+  const openMock = t.mock.method(fsPromises, 'open', async (target, ...rest) => {
+    const handle = await origOpen.call(fsPromises, target, ...rest);
+    if (String(target) === fileB1) now += 30_000; // Stop scanNative right after fileB1 -> next points to projB/fileB2.
+    return handle;
+  });
+  const readdirMock = t.mock.method(fs, 'readdirSync', (target, ...rest) => {
+    if (String(target) === registryDir) failFinalProjA = true;
+    return origReaddirSync.call(fs, target, ...rest);
+  });
+  const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...rest) => {
+    if (failFinalProjA && String(target) === dirA) {
+      throw Object.assign(new Error('earlier project disappeared before final verify'), { code: 'ENOENT' });
+    }
+    if (alsoFailProjB && failFinalProjA && String(target) === dirB) {
+      throw Object.assign(new Error('later project also disappeared'), { code: 'ENOENT' });
+    }
+    return origLstat.call(fsPromises, target, ...rest);
+  });
+  try {
+    // 1. Only earlier project A fails final verification -> next_cursor must rewind to projA (not stay on projB!).
+    const page1 = await listClaudeConversations(baseArgs);
+    assert.deepEqual(page1.conversations.map(c => c.session_id), [idB1]);
+    assert.ok(page1.next_cursor);
+    assert.deepEqual(
+      { project: decodeCursor(page1.next_cursor).project, file: decodeCursor(page1.next_cursor).file },
+      { project: projA.key, file: '' },
+    );
+
+    // 2. Both projA and projB fail final verification -> next_cursor must stay at the earliest failed project (projA).
+    // Rewrite fileB1 so metadataCache does not bypass fsPromises.open on the second scan.
+    fs.writeFileSync(fileB1, `${JSON.stringify({ type: 'custom-title', sessionId: idB1, customTitle: 'B1-v2', cwd: fixture.cwd })}\n`);
+    failFinalProjA = false;
+    alsoFailProjB = true;
+    const pageBoth = await listClaudeConversations(baseArgs);
+    assert.deepEqual(pageBoth.conversations, []);
+    assert.ok(pageBoth.next_cursor);
+    assert.deepEqual(
+      { project: decodeCursor(pageBoth.next_cursor).project, file: decodeCursor(pageBoth.next_cursor).file },
+      { project: projA.key, file: '' },
+    );
+
+    // 3. Resuming from rewound cursor cleanly yields all remaining projects without skipping projA or repeating after disappearance.
+    lstatMock.mock.restore();
+    readdirMock.mock.restore();
+    openMock.mock.restore();
+    nowMock.mock.restore();
+
+    const resumedRestored = await listClaudeConversations({ ...baseArgs, cursor: page1.next_cursor });
+    assert.deepEqual(resumedRestored.conversations.map(c => c.session_id).sort(), [idA1, idB1, idB2]);
+    assert.equal(resumedRestored.next_cursor, null);
+
+    // If projA actually disappeared between pages, resuming from projA.key advances cleanly to projB without skipping projB.
+    fs.rmSync(dirA, { recursive: true, force: true });
+    const resumedDeleted = await listClaudeConversations({ ...baseArgs, cursor: page1.next_cursor });
+    assert.deepEqual(resumedDeleted.conversations.map(c => c.session_id).sort(), [idB1, idB2]);
+    assert.equal(resumedDeleted.next_cursor, null);
+  } finally {
+    lstatMock.mock.restore();
+    readdirMock.mock.restore();
+    openMock.mock.restore();
+    nowMock.mock.restore();
+  }
+});
+
+test('R8 [C5 P2-3]: historyMetadata re-verifies projectIdentity on sidecar DIRECTORY_CHANGED and before trailing lstat(file)', async t => {
+  const fixture = await nativeFixture(t);
+  const registryDir = path.join(fixture.root, 'empty-reg-sidecar');
+  fs.mkdirSync(registryDir, { recursive: true });
+  const sessionId = '00000000-0000-4000-8000-000000000301';
+
+  // 1. Project directory changes during sidecarTitle -> propagates DIRECTORY_CHANGED (project warning only, no sidecar fallback warning).
+  {
+    const projectsDir = path.join(fixture.root, 'projects-sidecar-proj-changed');
+    const projectDir = path.join(projectsDir, 'proj-1');
+    const sidecarDir = path.join(projectDir, sessionId);
+    fs.mkdirSync(sidecarDir, { recursive: true });
+    const jsonlFile = path.join(projectDir, `${sessionId}.jsonl`);
+    fs.writeFileSync(jsonlFile, `${JSON.stringify({ type: 'custom-title', sessionId, customTitle: 'Fallback', cwd: fixture.cwd })}\n`);
+    fs.writeFileSync(path.join(sidecarDir, 'custom-title.json'), JSON.stringify({ customTitle: 'Sidecar' }));
+
+    let openedJsonl = false;
+    const origOpen = fsPromises.open;
+    const origLstat = fsPromises.lstat;
+    const openMock = t.mock.method(fsPromises, 'open', async (target, ...rest) => {
+      if (String(target) === jsonlFile) openedJsonl = true;
+      return origOpen.call(fsPromises, target, ...rest);
+    });
+    const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...rest) => {
+      if (openedJsonl && String(target) === projectDir) {
+        throw Object.assign(new Error('project gone during sidecar'), { code: 'ENOENT' });
+      }
+      return origLstat.call(fsPromises, target, ...rest);
+    });
+    try {
+      const res = await listClaudeConversations({
+        projectsDir,
+        registryDir,
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-sidecar-1',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.deepEqual(res.conversations, []);
+      assert.ok(res.warnings.some(w => /project metadata directories changed/.test(w)));
+      assert.equal(res.warnings.some(w => /custom title metadata/.test(w)), false, 'project DIRECTORY_CHANGED must not emit sidecar title warning');
+    } finally {
+      lstatMock.mock.restore();
+      openMock.mock.restore();
+    }
+  }
+
+  // 2. Only the <sessionId> sidecar subfolder changes while projectIdentity stays intact -> keeps fallback title + sidecar warning.
+  {
+    const projectsDir = path.join(fixture.root, 'projects-sidecar-folder-changed');
+    const projectDir = path.join(projectsDir, 'proj-2');
+    const sidecarDir = path.join(projectDir, sessionId);
+    fs.mkdirSync(sidecarDir, { recursive: true });
+    const jsonlFile = path.join(projectDir, `${sessionId}.jsonl`);
+    fs.writeFileSync(jsonlFile, `${JSON.stringify({ type: 'custom-title', sessionId, customTitle: 'Fallback OK', cwd: fixture.cwd })}\n`);
+    fs.writeFileSync(path.join(sidecarDir, 'custom-title.json'), JSON.stringify({ customTitle: 'Sidecar' }));
+
+    let sidecarLstats = 0;
+    const origLstat = fsPromises.lstat;
+    const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...rest) => {
+      if (String(target) === sidecarDir) {
+        sidecarLstats++;
+        // First lstat succeeds (directoryIdentity initial stat); second lstat (verifyDirectory(folderIdentity)) fails -> DIRECTORY_CHANGED on sidecar folder only!
+        if (sidecarLstats >= 2) throw Object.assign(new Error('sidecar folder vanished'), { code: 'ENOENT' });
+      }
+      return origLstat.call(fsPromises, target, ...rest);
+    });
+    try {
+      const res = await listClaudeConversations({
+        projectsDir,
+        registryDir,
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-sidecar-2',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.equal(res.conversations.length, 1);
+      assert.equal(res.conversations[0].title, 'Fallback OK');
+      assert.ok(res.warnings.some(w => /custom title metadata/.test(w)));
+      assert.equal(res.warnings.some(w => /project metadata directories changed/.test(w)), false);
+    } finally {
+      lstatMock.mock.restore();
+    }
+  }
+
+  // 3. Project directory disappears after sidecarTitle throws ENOENT -> verifyDirectory(projectIdentity)
+  //    runs BEFORE trailing fs.lstat(file), reporting project DIRECTORY_CHANGED instead of file-skipped warning.
+  {
+    const projectsDir = path.join(fixture.root, 'projects-sidecar-trailing-lstat');
+    const projectDir = path.join(projectsDir, 'proj-3');
+    fs.mkdirSync(projectDir, { recursive: true });
+    const jsonlFile = path.join(projectDir, `${sessionId}.jsonl`);
+    fs.writeFileSync(jsonlFile, `${JSON.stringify({ type: 'custom-title', sessionId, customTitle: 'Title', cwd: fixture.cwd })}\n`);
+
+    let sidecarFolderChecked = false;
+    let trailingFileLstatCalled = false;
+    const sidecarDir = path.join(projectDir, sessionId);
+    const origLstat = fsPromises.lstat;
+    const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...rest) => {
+      if (String(target) === sidecarDir) {
+        sidecarFolderChecked = true;
+        throw Object.assign(new Error('no sidecar'), { code: 'ENOENT' });
+      }
+      if (sidecarFolderChecked && String(target) === projectDir) {
+        throw Object.assign(new Error('project removed before trailing file lstat'), { code: 'ENOENT' });
+      }
+      if (sidecarFolderChecked && String(target) === jsonlFile) {
+        trailingFileLstatCalled = true;
+      }
+      return origLstat.call(fsPromises, target, ...rest);
+    });
+    try {
+      const res = await listClaudeConversations({
+        projectsDir,
+        registryDir,
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-sidecar-3',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.deepEqual(res.conversations, []);
+      assert.equal(trailingFileLstatCalled, false, 'trailing lstat(file) must not run after projectIdentity disappeared');
+      assert.ok(res.warnings.some(w => /project metadata directories changed/.test(w)));
+      assert.equal(res.warnings.some(w => /conversation metadata was unreadable/.test(w)), false);
+    } finally {
+      lstatMock.mock.restore();
+    }
+  }
+});
+
+test('R8 [C5 P2-4]: sendToClaude checks throwIfStopped(signal) after mod-inbox fallback before opening native socket', {
+  skip: !['win32', 'darwin'].includes(process.platform) && 'Native Claude process identity supports Windows and macOS.',
+}, async t => {
+  const fixture = await nativeFixture(t);
+  const registryDir = path.join(fixture.root, 'sessions-r8-fallback');
+  fs.mkdirSync(registryDir, { recursive: true });
+  const pipe = await mockPipe(t);
+  const sessionId = randomUUID();
+  const token = '7'.repeat(32);
+  const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
+  const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({
+    pid: process.pid,
+    sessionId,
+    entrypoint: 'cli',
+    procStart,
+    pidDomain,
+    messagingSocketPath: pipe.pipePath,
+    cwd: fixture.cwd,
+    name: 'Fallback Stop Check',
+    status: 'idle',
+    statusUpdatedAt: Date.now(),
+  }));
+  const keyHash = createHash('sha256').update(canonicalClaudeSocket(pipe.pipePath)).digest('hex');
+  fs.writeFileSync(path.join(registryDir, `${process.pid}.${keyHash}.key`), JSON.stringify({
+    peerToken: token,
+    [process.platform === 'win32' ? 'procStartFt' : 'procStart']: procStart,
+    pidDomain,
+  }));
+  // Create empty claude-mod-inbox directory so sendToClaudeMod checks registration and returns null (fallback).
+  const modDir = path.join(fixture.stateDir, 'claude-mod-inbox');
+  fs.mkdirSync(modDir, { recursive: true, mode: 0o700 });
+
+  const resolved = await resolveClaudeSession(sessionId, {
+    registryDir,
+    probe: async () => ({ start: procStart }),
+  });
+
+  let now = 50_000;
+  const nowMock = t.mock.method(performance, 'now', () => now);
+  const call = startCall({ deadlineMs: 10_000, startedAt: now });
+  let nativeSocketConnects = 0;
+  const origConnect = net.connect;
+  const connectMock = t.mock.method(net, 'connect', (...args) => {
+    nativeSocketConnects++;
+    return origConnect.apply(net, args);
+  });
+  const origLstatSync = fs.lstatSync;
+  const lstatMock = t.mock.method(fs, 'lstatSync', (target, ...rest) => {
+    // Advance monotonic clock past deadline right as sendToClaudeMod probes modDir (so it returns null with signal.aborted still false!).
+    if (String(target) === modDir) now += 15_000;
+    return origLstatSync.call(fs, target, ...rest);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      sendToClaude({
+        ...resolved,
+        message: 'Must not fall back after deadline',
+        signal: call.signal,
+        stateDir: fixture.stateDir,
+        probe: async () => ({ start: procStart }),
+      }),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+    );
+    assert.equal(nativeSocketConnects, 0, 'native socket must never be opened when signal expired during mod fallback');
+  } finally {
+    lstatMock.mock.restore();
+    connectMock.mock.restore();
+    syncBuiltinESMExports();
+    call.dispose();
+    nowMock.mock.restore();
+  }
+});

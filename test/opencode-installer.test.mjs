@@ -2424,3 +2424,50 @@ test('R7 Item 8: OpenCode validates XDG_CONFIG_HOME and ignores whitespace-only 
   });
   assert.equal(prepared.opencodeConfigDir, path.join(homeDir, '.config', 'opencode'));
 });
+
+test('R8 C10 P1-2 & P1-3: legacy 1-line v2 OpenCode backup holding LEGACY_V2_RETIRED_FILES is preserved, and mixed-slash UNC OPENCODE_CONFIG_DIR is rejected', async t => {
+  // 1. Mixed-slash UNC OPENCODE_CONFIG_DIR rejected before creating config dir.
+  for (const bad of ['\\/attacker\\share\\oc', '/\\attacker/share/oc']) {
+    const { homeDir } = installerFixture(t);
+    await assert.rejects(
+      main(['--opencode'], { homeDir, env: { OPENCODE_CONFIG_DIR: bad }, log() {}, execute() { assert.fail('no cli'); } }),
+      /OPENCODE_CONFIG_DIR must be a local absolute path/,
+      `OPENCODE_CONFIG_DIR must reject ${JSON.stringify(bad)}`,
+    );
+    assert.equal(fs.existsSync(path.join(homeDir, '.config')), false);
+  }
+
+  // 2. Legacy 1-line v2 OpenCode backup holding extra LEGACY_V2_RETIRED_FILES is NOT auto-pruned.
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('no cli'); } });
+    const ocConfigDir = first.opencodeConfigDir;
+    const ocDestination = first.opencodeDestination;
+
+    const legacyBackupWithRetired = path.join(ocConfigDir, `.${PLUGIN_NAME}.backup-20200101000000001-11111111-1111-4111-8111-111111111111`);
+    const legacyBackupClean = path.join(ocConfigDir, `.${PLUGIN_NAME}.backup-20200101000000002-22222222-2222-4222-8222-222222222222`);
+    const copyDir = (src, dst) => {
+      fs.mkdirSync(dst, { recursive: true });
+      for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+        const from = path.join(src, entry.name);
+        const to = path.join(dst, entry.name);
+        if (entry.isDirectory()) copyDir(from, to);
+        else fs.copyFileSync(from, to);
+      }
+    };
+    copyDir(ocDestination, legacyBackupWithRetired);
+    fs.writeFileSync(path.join(legacyBackupWithRetired, 'scripts', 'manifests.mjs'), '// edited legacy retired manifest\n');
+    fs.writeFileSync(path.join(legacyBackupWithRetired, '.bridge-installed'), 'multi-agent-bridge installer v2\n');
+    assert.equal(opencodeStageKind(legacyBackupWithRetired, { allowEmptySubdirs: false }), 'owned');
+
+    copyDir(ocDestination, legacyBackupClean);
+    fs.writeFileSync(path.join(legacyBackupClean, '.bridge-installed'), 'multi-agent-bridge installer v2\n');
+    assert.equal(opencodeStageKind(legacyBackupClean, { allowEmptySubdirs: false }), 'owned');
+
+    const second = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('no cli'); } });
+    assert.ok(second.opencodeBackupDirectory && fs.existsSync(second.opencodeBackupDirectory));
+    assert.equal(fs.existsSync(legacyBackupWithRetired), true, 'legacy v2 OpenCode backup with LEGACY_V2_RETIRED_FILES must NOT be auto-pruned');
+    assert.equal(fs.readFileSync(path.join(legacyBackupWithRetired, 'scripts', 'manifests.mjs'), 'utf8'), '// edited legacy retired manifest\n');
+    assert.equal(fs.existsSync(legacyBackupClean), false, 'clean legacy v2 OpenCode backup without extra files may still be pruned');
+  }
+});

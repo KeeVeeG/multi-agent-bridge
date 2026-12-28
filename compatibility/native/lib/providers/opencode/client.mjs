@@ -188,11 +188,17 @@ async function resolveListPage({ discovery, cursor, ...options }) {
     candidates = page.cursor ? [all[index]] : all.slice(index + 1);
     if (!hasLive(candidates)) throw stale();
   }
-  const service = await resolveLiveOpenCodeService({
-    ...options,
-    discovery: { ...discovered, registrations: candidates },
-    expectedService: page?.cursor ? page.service : undefined,
-  });
+  let service;
+  try {
+    service = await resolveLiveOpenCodeService({
+      ...options,
+      discovery: { ...discovered, registrations: candidates },
+      expectedService: page?.cursor ? page.service : undefined,
+    });
+  } catch (error) {
+    if (page?.cursor && error?.serviceChanged) throw stale();
+    throw error;
+  }
   const hasMoreChannels = hasLive(all.slice(registrationIndex(all, service) + 1));
   return { service, upstreamCursor: page?.cursor, hasMoreChannels };
 }

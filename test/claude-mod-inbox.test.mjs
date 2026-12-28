@@ -837,3 +837,94 @@ test('R7#5: sendToClaudeMod timer honors signal deadlines and reports verify() t
     }
   }
 });
+
+test('R8 [C5 P2-1]: sendToClaudeMod rounds tight deadlines up with Math.ceil and classifies deadlineBinding expiries as CallDeadlineError', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+
+  // 1. Tight fractional deadline (< 1ms remaining) must use Math.ceil (1ms, not 0ms) and even if the
+  //    timer fires slightly early before remainingMs(signal) <= 0, deadlineBinding reports CallDeadlineError.
+  {
+    let now = 10_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 50.4, startedAt: now });
+    const origSetTimeout = globalThis.setTimeout;
+    const recordedDelays = [];
+    let earlyTimerCallback = null;
+    const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      recordedDelays.push(delay);
+      // Capture sendToClaudeMod's timer (51ms = Math.ceil(50.4)) and fire it slightly early while rem > 0!
+      if (delay === 51 && !earlyTimerCallback) {
+        earlyTimerCallback = fn;
+        return origSetTimeout(() => {
+          // Advance clock by only 49ms so remainingMs(signal) is still +1.4ms > 0 and signal.aborted is false.
+          now += 49;
+          fn();
+        }, 15);
+      }
+      return origSetTimeout(fn, delay, ...rest);
+    });
+    try {
+      await assert.rejects(
+        f.send({
+          signal: call.signal,
+          timeoutMs: 50_000,
+          verify: () => new Promise(() => {}),
+        }),
+        error => error instanceof CallDeadlineError && error.code === 'BRIDGE_DEADLINE' && error.reason === 'deadline',
+      );
+      assert.ok(recordedDelays.includes(51), `expected Math.ceil(50.4)=51ms delay, saw ${JSON.stringify(recordedDelays)}`);
+      assert.ok(earlyTimerCallback, 'sendToClaudeMod timer must have been armed with ceiled deadline delay');
+    } finally {
+      timeoutMock.mock.restore();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 2. Sub-millisecond remaining deadline (0.4ms) rounds up to 1ms rather than 0ms.
+  {
+    let now = 20_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 0.4, startedAt: now });
+    const origSetTimeout = globalThis.setTimeout;
+    const recordedDelays = [];
+    const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      recordedDelays.push(delay);
+      return origSetTimeout(fn, delay, ...rest);
+    });
+    try {
+      await assert.rejects(
+        f.send({
+          signal: call.signal,
+          timeoutMs: 50_000,
+          verify: () => new Promise(() => {}),
+        }),
+        error => error instanceof CallDeadlineError && error.code === 'BRIDGE_DEADLINE' && error.reason === 'deadline',
+      );
+      assert.ok(recordedDelays.includes(1), `expected Math.ceil(0.4)=1ms delay, saw ${JSON.stringify(recordedDelays)}`);
+      assert.equal(recordedDelays.includes(0), false, 'tight deadline must not round down to 0ms');
+    } finally {
+      timeoutMock.mock.restore();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 3. When timeoutMs < remainingMs(signal), deadlineBinding is false so verify() timeout still reports target_unverified.
+  {
+    const call = startCall({ deadlineMs: 5_000 });
+    try {
+      await assert.rejects(
+        f.send({
+          signal: call.signal,
+          timeoutMs: 250,
+          verify: () => new Promise(() => {}),
+        }),
+        error => error.reason === 'target_unverified' && !error.deliveryUnknown && /verify/i.test(error.message),
+      );
+    } finally {
+      call.dispose();
+    }
+  }
+});

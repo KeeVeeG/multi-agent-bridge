@@ -1,12 +1,13 @@
 // Codex provider facade: Desktop pipe, local daemon/CLI queue, and macOS SSH discovery, delivery, and diagnostics.
 // Wraps Codex transports and task identity behind the standard provider contract.
 
-import { beforeWrite, INQUIRY_ATTEMPT_MS, inquire, isCancelledError, monotonicNow, remainingMs, setCallPhase, stopError, throwIfStopped, WRITE_RESERVE_MS } from '../../call-time.mjs';
+import { beforeWrite, deadlineOf, INQUIRY_ATTEMPT_MS, inquire, isCancelledError, monotonicNow, remainingMs, setCallPhase, stopError, throwIfStopped, WRITE_RESERVE_MS } from '../../call-time.mjs';
 import { annotateDiag } from '../../diagnostics.mjs';
 import { canonicalLocalSocket, localSocketPresence } from '../../local-socket.mjs';
 import { failure, REASONS } from '../../outcome.mjs';
 import { codexPeerContent, collaboratorNotice, formatSenderLabel, quoted, sanitizeSingleLine } from '../../peer-framing.mjs';
 import { ownerId } from '../../store.mjs';
+import { readEnv } from './binary.mjs';
 import {
   ABNORMAL_CLOSE, DaemonUnavailableError, listTerminalThreads, normalizeCodexThreadId, NOT_RUNNING_MESSAGE,
   openDaemon, queueRefusal, queueTargetRefusal, queueToTerminalThread, readDaemonVersions, readTerminalPlan,
@@ -145,11 +146,13 @@ export function codexIdentity(metadata = {}, env = process.env) {
   return { threadId, pipePath: env.CODEX_APP_TOOLS_PIPE_PATH };
 }
 
+const MISSING_CODEX_BIN_RE = /^The Codex executable was not found\b/i;
+
 /** A Desktop-only user, without the Codex CLI or a running daemon, should not see a terminal warning on every listing;
  * bridge_doctor still reports it. */
 export function shouldReportTerminalUnavailable(error, desktopSucceeded) {
   return !(desktopSucceeded === true && error instanceof DaemonUnavailableError &&
-    (/executable was not found/i.test(error.message) || error.message === NOT_RUNNING_MESSAGE));
+    (MISSING_CODEX_BIN_RE.test(error.message) || error.message === NOT_RUNNING_MESSAGE));
 }
 
 export function classifyError(error) {
@@ -190,7 +193,7 @@ const isExpectedOptionalDaemonSkip = (error, env) =>
   error instanceof DaemonUnavailableError && (
     /^Codex terminal support is disabled/.test(error.message) ||
     error.message === NOT_RUNNING_MESSAGE ||
-    (!env?.MULTI_AGENT_BRIDGE_CODEX_BIN && /executable was not found/i.test(error.message))
+    (!readEnv(env, 'MULTI_AGENT_BRIDGE_CODEX_BIN') && MISSING_CODEX_BIN_RE.test(error.message))
   );
 
 /** Run `action` on a new daemon connection and close it, unless `keep(result, connection)` takes it over. */
@@ -327,7 +330,7 @@ async function terminalPlan(held, config, threadId, signal) {
  */
 async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, collect = false, compatible = desktopCompatible, bypassCatalogCache = false } = {}) {
   const timeouts = { ...DESKTOP_TIMEOUTS, ...(config.desktop ?? {}) };
-  const deadline = monotonicNow() + Math.min(timeouts.budgetMs, remainingMs(signal));
+  const deadline = Math.min(monotonicNow() + timeouts.budgetMs, deadlineOf(signal) ?? Infinity);
   // Only connect timeouts (wrote === false) are retried; once Desktop accepted the pipe and received
   // the request (wrote === true), wait once for the full attempt budget instead of piling duplicate RPCs.
   const read = (rpc, cap, action) => {

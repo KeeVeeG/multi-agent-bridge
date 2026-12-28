@@ -11,8 +11,9 @@ export const ANTIGRAVITY_MAX_ARG_UNITS = 16_000;
 export const ANTIGRAVITY_MAX_WIN32_CMDLINE_UNITS = 32_000;
 
 const SHELL_METACHARS = /[&|<>^;!\0`]/;
+const QUOTED_TARGET_FORBIDDEN = /[|<>%\0`*?]/;
 const HARMLESS_BAT_LINE = /^(?:@?echo\s+off|@?setlocal|@?endlocal|rem(?:\s.*)?|::.*)$/i;
-const BAT_COMMAND_LINE = /^@?(?:"([^"\r\n\0]+)"|((?:[A-Za-z]:|%~?dp0%?)\\[^\s"\r\n\0()]+))(?:\s+(agentapi))?(?:\s+%\*)?\s*$/i;
+const BAT_COMMAND_LINE = /^@?(?:"([^"\r\n\0]+)"|((?:[A-Za-z]:\\|%~?dp0%?\\?)[^\s"\r\n\0()]+))(?:\s+(agentapi))?(?:\s+%\*)?\s*$/i;
 
 function defaultFileProbe(platform) {
   return candidate => {
@@ -68,22 +69,29 @@ function parseBatShim(shimPath, { exists, read }) {
   for (const rawLine of content.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || HARMLESS_BAT_LINE.test(line)) continue;
-    if (SHELL_METACHARS.test(line)) return null;
     if (matched) return null; // Refuse multi-command shims.
     const execMatch = BAT_COMMAND_LINE.exec(line);
     if (!execMatch) return null;
-    matched = { rawTarget: execMatch[1] ?? execMatch[2], hasAgentapiToken: Boolean(execMatch[3]) };
+    const isQuoted = execMatch[1] !== undefined;
+    if (!isQuoted && SHELL_METACHARS.test(line)) return null;
+    matched = {
+      rawTarget: isQuoted ? execMatch[1] : execMatch[2],
+      isQuoted,
+      hasAgentapiToken: Boolean(execMatch[3]),
+    };
   }
   if (!matched) return null;
   let target = matched.rawTarget;
   if (/^%~?dp0%?/i.test(target)) {
     const shimDir = path.win32.dirname(shimPath);
     const rest = target.replace(/^%~?dp0%?[\\/]*/i, '');
-    if (!rest || rest.includes('%') || SHELL_METACHARS.test(rest) || /^[A-Za-z]:/.test(rest) || path.win32.isAbsolute(rest)) {
+    if (!rest || QUOTED_TARGET_FORBIDDEN.test(rest) || SHELL_METACHARS.test(rest) || /^[A-Za-z]:/.test(rest) || path.win32.isAbsolute(rest)) {
       return null;
     }
     target = path.win32.resolve(shimDir, rest);
-  } else if (target.includes('%') || SHELL_METACHARS.test(target)) {
+  } else if (matched.isQuoted
+    ? QUOTED_TARGET_FORBIDDEN.test(target)
+    : (QUOTED_TARGET_FORBIDDEN.test(target) || SHELL_METACHARS.test(target))) {
     return null;
   }
   if (target.includes('\0')) return null;

@@ -849,7 +849,7 @@ test('R7#3: requestBounded preserves complete early 409/200 responses when large
     );
   }
 
-  // 2. Deterministic EPIPE / ECONNRESET during active 409, active 200, and truncated 409 response streams.
+  // 2. Deterministic EPIPE / ECONNRESET during active 409, active 200, EOF-delimited 409, and incomplete-end streams.
   {
     const sessionId = 'ses_early_epipe';
     let mode;
@@ -860,28 +860,39 @@ test('R7#3: requestBounded preserves complete early 409/200 responses when large
         const socket = { remoteAddress: '127.0.0.1' };
         req.emit('socket', socket);
         if (options.path === '/api/info') {
-          onResponse(Object.assign(Readable.from([JSON.stringify({ version: '2.5.0', pid: process.pid })]), {
-            socket, complete: true, statusCode: 200,
+          const infoBody = JSON.stringify({ version: '2.5.0', pid: process.pid });
+          onResponse(Object.assign(Readable.from([infoBody]), {
+            socket,
+            complete: true,
+            statusCode: 200,
+            headers: { 'content-length': String(Buffer.byteLength(infoBody)) },
           }));
           return;
         }
+        const body = mode.status === 200
+          ? JSON.stringify({ data: { id: JSON.parse(payload).id, sessionID: sessionId } })
+          : JSON.stringify({ error: { code: 'session_busy', message: 'Busy' } });
         const res = new EventEmitter();
         res.socket = socket;
         res.complete = false;
         res.destroy = () => {};
         res.statusCode = mode.status;
+        res.headers = mode.headers ?? { 'content-length': String(Buffer.byteLength(body)) };
         onResponse(res);
         // Simulate write-side EPIPE / ECONNRESET arriving while response body is still being read.
         queueMicrotask(() => {
-          req.emit('error', Object.assign(new Error(`write ${mode.errCode}`), { code: mode.errCode }));
+          if (mode.errCode) {
+            req.emit('error', Object.assign(new Error(`write ${mode.errCode}`), { code: mode.errCode }));
+          }
           queueMicrotask(() => {
             if (mode.truncated) {
               res.emit('data', Buffer.from('{"error":'));
               res.emit('close');
+            } else if (mode.incompleteEnd) {
+              res.emit('data', Buffer.from(body));
+              res.complete = false;
+              res.emit('end');
             } else {
-              const body = mode.status === 200
-                ? JSON.stringify({ data: { id: JSON.parse(payload).id, sessionID: sessionId } })
-                : JSON.stringify({ error: { code: 'session_busy', message: 'Busy' } });
               res.emit('data', Buffer.from(body));
               res.complete = true;
               res.emit('end');
@@ -898,7 +909,7 @@ test('R7#3: requestBounded preserves complete early 409/200 responses when large
         await assert.rejects(
           sendOpenCodePrompt({ sessionId, messageId: `msg-409-${errCode}`, text: 'hello', opencode }),
           err => err.reason === 'target_busy' && err.deliveryUnknown === false,
-          `409 with write ${errCode} must still read complete 409 body`,
+          `409 with explicit Content-Length and write ${errCode} must still read complete 409 body`,
         );
 
         mode = { status: 200, errCode, truncated: false };
@@ -907,14 +918,187 @@ test('R7#3: requestBounded preserves complete early 409/200 responses when large
         assert.equal(ack.acknowledged, true);
       }
 
+      // Explicit Transfer-Encoding: chunked also permits safe EPIPE/ECONNRESET deferral.
+      mode = { status: 409, errCode: 'ECONNRESET', headers: { 'transfer-encoding': 'chunked' }, truncated: false };
+      await assert.rejects(
+        sendOpenCodePrompt({ sessionId, messageId: 'msg-409-chunked', text: 'hello', opencode }),
+        err => err.reason === 'target_busy' && err.deliveryUnknown === false,
+      );
+
       // Genuinely truncated 409 after ECONNRESET must still fail as delivery_unconfirmed.
       mode = { status: 409, errCode: 'ECONNRESET', truncated: true };
       await assert.rejects(
         sendOpenCodePrompt({ sessionId, messageId: 'msg-trunc-409', text: 'hello', opencode }),
         err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true,
       );
+
+      // R8 [C6 P1-1]: EOF-delimited 409 (no Content-Length / Transfer-Encoding) must NEVER defer ECONNRESET/EPIPE.
+      for (const errCode of ['EPIPE', 'ECONNRESET']) {
+        mode = { status: 409, errCode, headers: {}, truncated: false };
+        await assert.rejects(
+          sendOpenCodePrompt({ sessionId, messageId: `msg-eof-409-${errCode}`, text: 'hello', opencode }),
+          err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true,
+          `EOF-delimited 409 with ${errCode} must fail closed as delivery_unconfirmed`,
+        );
+      }
+
+      // R8 [C6 P1-1]: res.on('end') with res.complete === false must reject, never return truncated text.
+      mode = { status: 409, errCode: null, incompleteEnd: true };
+      await assert.rejects(
+        sendOpenCodePrompt({ sessionId, messageId: 'msg-incomplete-end-409', text: 'hello', opencode }),
+        err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true,
+      );
     } finally {
       mock.mock.restore();
     }
   }
+
+  // 3. R8 [C6 P1-1]: Real TCP socket simulating an EOF-delimited HTTP 409 (no Content-Length/Transfer-Encoding)
+  //    followed by TCP RST (socket.resetAndDestroy) must reject as delivery_unconfirmed, never id_conflict/target_busy.
+  {
+    const sockets = new Set();
+    const server = net.createServer(socket => {
+      sockets.add(socket);
+      socket.setNoDelay(true);
+      socket.on('error', () => {});
+      socket.once('close', () => sockets.delete(socket));
+      let headers = '';
+      const onData = chunk => {
+        headers += chunk.toString('latin1');
+        if (!headers.includes('\r\n\r\n')) return;
+        socket.off('data', onData);
+        socket.resume();
+        const requestLine = headers.slice(0, headers.indexOf('\r\n'));
+        if (requestLine.startsWith('GET /api/info ')) {
+          const body = JSON.stringify({ version: '2.5.0', pid: process.pid });
+          socket.end(
+            'HTTP/1.1 200 OK\r\n' +
+            'Content-Type: application/json\r\n' +
+            `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+            'Connection: close\r\n\r\n' +
+            body,
+          );
+          return;
+        }
+        if (requestLine.startsWith('POST /api/session/ses_eof_rst/prompt ')) {
+          // EOF-delimited HTTP 409 (intentionally omits Content-Length and Transfer-Encoding) + truncated body,
+          // then abruptly reset with TCP RST once headers & partial body have reached the client.
+          socket.write(
+            'HTTP/1.1 409 Conflict\r\n' +
+            'Content-Type: application/json\r\n' +
+            'Connection: close\r\n\r\n' +
+            '{"error":{"code":"session_',
+            () => {
+              setTimeout(() => {
+                if (!socket.destroyed) socket.resetAndDestroy();
+              }, 25);
+            },
+          );
+          return;
+        }
+        socket.end('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      };
+      socket.on('data', onData);
+    });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); });
+    });
+    t.after(async () => {
+      for (const s of sockets) s.destroy();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+    });
+
+    const url = `http://127.0.0.1:${server.address().port}`;
+    for (const [label, text] of [['small_post', 'hello'], ['large_post', 'y'.repeat(512 * 1024)]]) {
+      await assert.rejects(
+        sendOpenCodePrompt({
+          sessionId: 'ses_eof_rst',
+          messageId: `msg-eof-rst-${label}`,
+          text,
+          opencode: { url },
+        }),
+        err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true,
+        `${label}: EOF-delimited HTTP 409 + TCP RST must fail closed as delivery_unconfirmed`,
+      );
+    }
+  }
+});
+
+test('R8 [C6 P2-2]: mid-pagination MULTI_AGENT_BRIDGE_OPENCODE_URL restart converts serviceChanged into stale invalid_argument cursor', async t => {
+  const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r8-page-'));
+  t.after(() => fs.rmSync(emptyHome, { recursive: true, force: true }));
+
+  let info = { version: '2.6.0', pid: 41001 };
+  const stub = await startOpenCodeStub(t, (req, res) => {
+    if (req.url === '/api/info') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(info));
+      return;
+    }
+    if (req.url === '/api/session/active') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+      return;
+    }
+    if (req.url.startsWith('/api/session?')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        data: [{ id: 'ses_page1_item', title: 'Page 1' }],
+        cursor: { next: 'upstream_page_2' },
+      }));
+      return;
+    }
+    if (req.url === '/api/session/ses_page1_item') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: { id: 'ses_page1_item', title: 'Page 1' } }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const env = {
+    MULTI_AGENT_BRIDGE_OPENCODE_URL: stub.url,
+    HOME: emptyHome,
+    USERPROFILE: emptyHome,
+    LOCALAPPDATA: emptyHome,
+    XDG_STATE_HOME: emptyHome,
+    XDG_DATA_HOME: emptyHome,
+  };
+
+  const page1 = await listOpenCodeSessions({ env, homeDir: emptyHome, fallbackToOsHome: false });
+  assert.ok(page1.nextCursor);
+  const { serviceIdentity } = await getOpenCodeSession({
+    sessionId: 'ses_page1_item', env, homeDir: emptyHome, fallbackToOsHome: false,
+  });
+
+  // Simulate OpenCode restarting on the same MULTI_AGENT_BRIDGE_OPENCODE_URL with a new PID.
+  info = { version: '2.6.0', pid: 42002 };
+  await assert.rejects(
+    listOpenCodeSessions({ env, homeDir: emptyHome, fallbackToOsHome: false, cursor: page1.nextCursor }),
+    err => err.reason === 'invalid_argument' && /cursor/i.test(err.message),
+    'mid-pagination PID restart on env URL must throw stale invalid_argument',
+  );
+
+  // Version change on the same URL also converts to stale invalid_argument.
+  info = { version: '2.7.0', pid: 41001 };
+  await assert.rejects(
+    listOpenCodeSessions({ env, homeDir: emptyHome, fallbackToOsHome: false, cursor: page1.nextCursor }),
+    err => err.reason === 'invalid_argument' && /cursor/i.test(err.message),
+    'mid-pagination version change on env URL must throw stale invalid_argument',
+  );
+
+  // Non-pagination expectedService check (sendOpenCodePrompt) preserves route_unverified + serviceChanged: true.
+  await assert.rejects(
+    sendOpenCodePrompt({
+      sessionId: 'ses_page1_item',
+      expectedService: serviceIdentity,
+      messageId: 'msg-r8-service-changed',
+      text: 'Do not send to restarted service',
+      env,
+      homeDir: emptyHome,
+      fallbackToOsHome: false,
+    }),
+    err => err.reason === 'route_unverified' && err.deliveryUnknown === false && err.serviceChanged === true,
+  );
 });

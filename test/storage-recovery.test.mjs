@@ -843,4 +843,120 @@ test('R7-7: state-lock retries external lockDir ENOENT with symlink safety, avoi
     });
     assert.equal(res.stderr, '');
   }
+
+  // 7d. R8 [C7 P1-1]: probeWhileHeld aborts its non-killing probe controller immediately on lock release
+  //     (clearing inquire's timer and splicing queued jobs without killing WindowsProcessHelper),
+  //     keeping 1:1 stdio framing aligned on the same helper PID for both in-flight and queued aborts!
+  if (process.platform === 'win32') {
+    const root = await nativeFixture(t);
+    const lockDir = path.join(root.root, 'r8-c7-probe-while-held-framing');
+    fs.mkdirSync(lockDir, { recursive: true });
+    const helperFile = path.join(root.root, 'pid-echo-helper.mjs');
+    fs.writeFileSync(helperFile, `
+      import { createInterface } from 'node:readline';
+      process.stdout.write('R\\n');
+      createInterface({ input: process.stdin }).on('line', line => {
+        const pid = Number(line.trim());
+        const delayMs = pid === Number(process.argv[2]) ? 160 : (pid === 777777 ? 160 : 5);
+        setTimeout(() => {
+          process.stdout.write('S:1337000000' + String(pid).padStart(8, '0') + '\\n');
+        }, delayMs);
+      });
+    `);
+    const script = `
+      import assert from 'node:assert/strict';
+      import childProcess from 'node:child_process';
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { syncBuiltinESMExports } from 'node:module';
+      const [lockDir, helperFile] = process.argv.slice(1);
+      const origSpawn = childProcess.spawn;
+      let helperSpawns = 0;
+      let helperKills = 0;
+      let helperPid = null;
+      const writtenPids = [];
+      childProcess.spawn = (command, args, options) => {
+        if (typeof command === 'string' && path.basename(command).toLowerCase() === 'powershell.exe' && args.at(-1)?.includes("WriteLine('R')")) {
+          helperSpawns++;
+          const child = origSpawn(process.execPath, [helperFile, String(process.ppid)], options);
+          helperPid = child.pid;
+          const origWrite = child.stdin.write.bind(child.stdin);
+          child.stdin.write = (chunk, ...wargs) => {
+            writtenPids.push(Number(String(chunk).trim()));
+            return origWrite(chunk, ...wargs);
+          };
+          const origKill = child.kill.bind(child.kill);
+          child.kill = (...kargs) => { helperKills++; return origKill(...kargs); };
+          return child;
+        }
+        return origSpawn(command, args, options);
+      };
+      syncBuiltinESMExports();
+      const { withStateLockAsync } = await import(${JSON.stringify(new URL('../lib/state-lock.mjs', import.meta.url).href)});
+      const { readProcessStart, stopProcessProbe } = await import(${JSON.stringify(new URL('../lib/providers/claude/process.mjs', import.meta.url).href)});
+      try {
+        const expectedFt = pid => '1337000000' + String(pid).padStart(8, '0');
+        // Warm helper once.
+        await withStateLockAsync(lockDir, async () => {});
+        assert.equal(helperSpawns, 1);
+        assert.equal(helperKills, 0);
+        const firstHelperPid = helperPid;
+        assert.ok(Number.isInteger(firstHelperPid) && firstHelperPid > 0);
+
+        // Case A: In-flight probeWhileHeld query is aborted non-destructively when lock releases.
+        const lockFile = path.join(lockDir, 'state.lock');
+        fs.writeFileSync(lockFile, JSON.stringify({
+          pid: process.ppid,
+          token: 'foreign-inflight',
+          createdAt: Date.now(),
+          procStartFt: expectedFt(process.ppid),
+        }));
+        const releaseA = setTimeout(() => { try { fs.unlinkSync(lockFile); } catch {} }, 45);
+        let followUpDuringAbandoned;
+        try {
+          const got = await withStateLockAsync(lockDir, async () => {
+            // Immediately enqueue a probe for process.pid while the abandoned process.ppid reply is still in-flight!
+            followUpDuringAbandoned = readProcessStart(process.pid, { platform: 'win32' });
+            return 'acquired-inflight';
+          });
+          assert.equal(got, 'acquired-inflight');
+        } finally { clearTimeout(releaseA); }
+
+        // Must receive process.pid's exact FILETIME (never the abandoned process.ppid FILETIME!) on the same helper PID.
+        assert.deepEqual(await followUpDuringAbandoned, { start: expectedFt(process.pid) });
+        assert.equal(helperSpawns, 1);
+        assert.equal(helperKills, 0);
+        assert.equal(helperPid, firstHelperPid);
+
+        // Case B: Queued probeWhileHeld query is spliced out immediately on lock release and never written to helper stdin!
+        writtenPids.length = 0;
+        const blocking = readProcessStart(777777, { platform: 'win32' });
+        await new Promise(r => setTimeout(r, 15)); // Ensure 777777 is active on helper.
+        fs.writeFileSync(lockFile, JSON.stringify({
+          pid: process.ppid,
+          token: 'foreign-queued',
+          createdAt: Date.now(),
+          procStartFt: expectedFt(process.ppid),
+        }));
+        const releaseB = setTimeout(() => { try { fs.unlinkSync(lockFile); } catch {} }, 45);
+        try {
+          const got = await withStateLockAsync(lockDir, async () => 'acquired-queued');
+          assert.equal(got, 'acquired-queued');
+        } finally { clearTimeout(releaseB); }
+        assert.deepEqual(await blocking, { start: expectedFt(777777) });
+        assert.deepEqual(await readProcessStart(process.pid, { platform: 'win32' }), { start: expectedFt(process.pid) });
+        assert.equal(writtenPids.includes(process.ppid), false, 'spliced queued probeWhileHeld PID must never be written to stdin');
+        assert.equal(helperSpawns, 1);
+        assert.equal(helperKills, 0);
+        assert.equal(helperPid, firstHelperPid);
+      } finally {
+        stopProcessProbe();
+      }
+    `;
+    const res = await execFileAsync(process.execPath, ['--input-type=module', '-e', script, lockDir, helperFile], {
+      timeout: 15_000,
+      windowsHide: true,
+    });
+    assert.equal(res.stderr, '');
+  }
 });

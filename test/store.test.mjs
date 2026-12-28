@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 import test from 'node:test';
 import {
   defaultStateDir, createSession, getSession, loadSession, readSession, updateSession,
   recordMessage, finishMessage, getMessages, withStateLock, allocateOrder, retryableFailure,
 } from '../lib/store.mjs';
+import { reasonOf } from '../lib/outcome.mjs';
 import { readBoundedJson, replaceTextSync } from '../lib/state-files.mjs';
 import { isLocalAbsolutePath, pinnedPowerShellPath, scrubChildEnv } from '../lib/child-env.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.mjs';
@@ -931,4 +933,209 @@ test('R7-11: truncateEscaped keeps escaped UTF-16 surrogate pairs whole and form
   assert.equal(formatSenderLabel('Codex task', '\u{E0001}', 18), 'Codex task');
   assert.equal(formatSenderLabel('Codex task', '', 200), 'Codex task');
   assert.equal(formatSenderLabel('Codex task', 'abc', 200), 'Codex task abc');
+});
+
+test('R8 C7-P2-1: store input validation errors carry invalid_argument and ledger-worker only defaults fs/storage errors to state_unavailable', async t => {
+  const setup = await fixture(t);
+  const session = createSession({ ...setup, threadId: 'r8-validation-worker' });
+  const notADir = path.join(setup.root, 'file-not-dir');
+  fs.writeFileSync(notADir, 'x');
+
+  // 1. store.mjs input validation errors carry reason === 'invalid_argument'.
+  assert.throws(() => createSession({ stateDir: setup.stateDir, threadId: '   ', cwd: setup.cwd }), { reason: 'invalid_argument' });
+  assert.throws(() => createSession({ stateDir: setup.stateDir, threadId: 'non-dir', cwd: notADir }), { reason: 'invalid_argument' });
+  assert.throws(() => loadSession({ stateDir: setup.stateDir, sessionKey: '../bad' }), { reason: 'invalid_argument' });
+  assert.throws(() => recordMessage(session, { id: '__proto__', direction: 'to_claude', message: 'hi' }), { reason: 'invalid_argument' });
+  assert.throws(() => recordMessage(session, { id: 'ok', pairId: '../bad', direction: 'to_claude', message: 'hi' }), { reason: 'invalid_argument' });
+  assert.throws(() => recordMessage(session, { id: 'ok', direction: 'bogus', message: 'hi' }), { reason: 'invalid_argument' });
+  assert.throws(() => recordMessage(session, { id: 'ok', direction: 'to_claude', message: 'hi', manual: 'yes' }), { reason: 'invalid_argument' });
+  assert.throws(() => recordMessage(session, { id: 'ok', direction: 'to_claude', message: '   ' }), { reason: 'invalid_argument' });
+  assert.throws(() => recordMessage(session, { id: 'ok', direction: 'to_claude', message: 'hi', route: { from: { kind: 'codex', id: 'a' }, to: { kind: 'codex', id: 'b' } } }), { reason: 'invalid_argument' });
+  assert.throws(() => recordMessage(session, { id: 'ok', direction: 'to_codex', message: 'hi', route: { from: { kind: 'claude', id: 'a' }, to: { kind: 'codex', id: 'b', host_id: 'bad' } } }), { reason: 'invalid_argument' });
+  assert.throws(() => recordMessage(session, { id: 'ok', pairId: 'p', direction: 'to_claude', message: 'hi', route: { from: { kind: 'codex', id: 'a' }, to: { kind: 'claude', id: 'b' } } }), { reason: 'invalid_argument' });
+  assert.throws(() => finishMessage(session, 'ok', { status: 'bogus' }), { reason: 'invalid_argument' });
+  assert.throws(() => finishMessage(session, 'ok', { status: 'submitted', reason: 'target_unavailable' }), { reason: 'invalid_argument' });
+  assert.throws(() => finishMessage(session, 'ok', { status: 'failed', error: 1n }), { reason: 'invalid_argument' });
+  assert.throws(() => getMessages(session, -1), { reason: 'invalid_argument' });
+  assert.throws(() => getMessages(session, 10, 'p', { kind: 'codex', id: 'a' }), { reason: 'invalid_argument' });
+
+  // 2. Direct ledger-worker.mjs harness: logic/validation/cancel errors are NOT masked as state_unavailable;
+  //    real fs/storage errors (syscall or EROFS/ENOSPC/EDQUOT) DO default to state_unavailable.
+  const ledgerWorkerUrl = new URL('../lib/ledger-worker.mjs', import.meta.url).href;
+  const ctrlBuf = new SharedArrayBuffer(4);
+  const ctrl = new Int32Array(ctrlBuf);
+  const evalCode = `
+    const fs = require('node:fs');
+    const { syncBuiltinESMExports } = require('node:module');
+    const { workerData } = require('node:worker_threads');
+    const ctrl = new Int32Array(workerData.ctrlBuf);
+    const origOpen = fs.openSync;
+    fs.openSync = function(target, ...rest) {
+      if (target === workerData.stateFile) {
+        const mode = Atomics.load(ctrl, 0);
+        if (mode === 1) throw Object.assign(new Error('Simulated syscall EACCES'), { syscall: 'open', code: 'EACCES' });
+        if (mode === 2) throw Object.assign(new Error('Simulated EROFS without syscall'), { code: 'EROFS' });
+        if (mode === 3) throw Object.assign(new Error('Simulated ENOSPC without syscall'), { code: 'ENOSPC' });
+        if (mode === 4) throw Object.assign(new Error('Simulated EDQUOT without syscall'), { code: 'EDQUOT' });
+      }
+      return origOpen.call(this, target, ...rest);
+    };
+    syncBuiltinESMExports();
+    import(${JSON.stringify(ledgerWorkerUrl)});
+  `;
+  const w = new Worker(evalCode, { eval: true, workerData: { stateFile: session.stateFile, ctrlBuf } });
+  t.after(() => w.terminate());
+  const nextMessage = () => new Promise((resolve, reject) => {
+    const onMsg = msg => { cleanup(); resolve(msg); };
+    const onErr = err => { cleanup(); reject(err); };
+    const cleanup = () => { w.off('message', onMsg); w.off('error', onErr); };
+    w.on('message', onMsg);
+    w.on('error', onErr);
+  });
+  assert.deepEqual(await nextMessage(), { ready: true });
+
+  const until = Number(process.hrtime.bigint()) / 1e6 + 30_000;
+  // (a) Unknown operation (logic error) -> reason is undefined (never masked as state_unavailable).
+  w.postMessage({ id: 1, method: 'bogus_op', args: [], until });
+  const logicRes = await nextMessage();
+  assert.equal(logicRes.error.reason, undefined);
+  assert.equal(reasonOf(logicRes.error), 'internal_error');
+
+  // (b) Validation error inside worker -> preserves invalid_argument.
+  w.postMessage({ id: 2, method: 'list', args: [session, -5, undefined], until });
+  const valRes = await nextMessage();
+  assert.equal(valRes.error.reason, 'invalid_argument');
+
+  // (c) Cancelled request inside worker -> code ABORT_ERR, reason undefined (not state_unavailable).
+  const stop = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.store(stop, 0, 1);
+  w.postMessage({ id: 3, method: 'list', args: [session, 5, undefined], stop, until });
+  const cancelRes = await nextMessage();
+  assert.equal(cancelRes.error.code, 'ABORT_ERR');
+  assert.equal(cancelRes.error.reason, undefined);
+  assert.equal(reasonOf(cancelRes.error), 'cancelled');
+
+  // (d) Actual fs/storage errors (syscall, EROFS, ENOSPC, EDQUOT) -> default to state_unavailable.
+  for (const [mode, expectedSyscall] of [[1, true], [2, false], [3, false], [4, false]]) {
+    Atomics.store(ctrl, 0, mode);
+    w.postMessage({ id: 10 + mode, method: 'list', args: [session, 5, undefined], until });
+    const fsRes = await nextMessage();
+    assert.equal(fsRes.error.reason, 'state_unavailable', `mode ${mode} should report state_unavailable`);
+    if (expectedSyscall) assert.match(fsRes.error.message, /Bridge storage could not be read or saved/);
+  }
+});
+
+test('R8 C7-P2-2: createSession falls back to realpathSync.native(state.cwd) for symlink/junction/8.3/SUBST v1.0.6 ledgers', async t => {
+  const setup = await fixture(t);
+  const canonicalCwd = fs.realpathSync.native(setup.cwd);
+  const session = createSession({ stateDir: setup.stateDir, threadId: 'r8-alias-cwd', cwd: setup.cwd });
+
+  // 1. Real filesystem alias (NTFS junction on win32, directory symlink on POSIX) stored in state.cwd.
+  const aliasCwd = path.join(setup.root, 'legacy-cwd-alias');
+  fs.symlinkSync(setup.cwd, aliasCwd, process.platform === 'win32' ? 'junction' : 'dir');
+  updateSession(session, state => { state.cwd = aliasCwd; });
+  const reopenedAlias = createSession({ stateDir: setup.stateDir, threadId: 'r8-alias-cwd', cwd: setup.cwd });
+  assert.equal(reopenedAlias.key, session.key);
+
+  // 2. Simulated Windows 8.3 short path / SUBST drive stored in v1.0.6 state.cwd resolves case-insensitively on win32.
+  if (process.platform === 'win32') {
+    const substCwd = 'Z:\\LEGACY~1\\proj';
+    updateSession(session, state => { state.cwd = substCwd; });
+    const origRealpathNative = fs.realpathSync.native;
+    t.mock.method(fs.realpathSync, 'native', target => (
+      target === substCwd ? canonicalCwd.toLowerCase() : origRealpathNative(target)
+    ));
+    const reopenedSubst = createSession({ stateDir: setup.stateDir, threadId: 'r8-alias-cwd', cwd: setup.cwd });
+    assert.equal(reopenedSubst.key, session.key);
+    fs.realpathSync.native.mock.restore();
+  }
+
+  // 3. Missing/deleted saved state.cwd or genuinely different directory still rejects with state_unavailable.
+  updateSession(session, state => { state.cwd = path.join(setup.root, 'deleted-v106-dir'); });
+  assert.throws(
+    () => createSession({ stateDir: setup.stateDir, threadId: 'r8-alias-cwd', cwd: setup.cwd }),
+    { reason: 'state_unavailable' },
+  );
+  const differentDir = path.join(setup.root, 'different-bound-dir');
+  fs.mkdirSync(differentDir);
+  updateSession(session, state => { state.cwd = differentDir; });
+  assert.throws(
+    () => createSession({ stateDir: setup.stateDir, threadId: 'r8-alias-cwd', cwd: setup.cwd }),
+    { reason: 'state_unavailable' },
+  );
+});
+
+test('R8 C7-P2-3: stateDirectoryWarning detects symlink and Windows junction legacy default state directories', async t => {
+  const setup = await fixture(t);
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+  // 1. Symlink/junction at ~/.local/share/claude-codex-bridge -> realStateDir is detected whether caller passes real path or link path.
+  const homeDir = path.join(setup.root, 'r8-legacy-link-home');
+  const shareDir = path.join(homeDir, '.local', 'share');
+  const realStateDir = path.join(setup.root, 'real-legacy-target');
+  fs.mkdirSync(shareDir, { recursive: true });
+  fs.mkdirSync(realStateDir, { recursive: true });
+  const legacyLink = path.join(shareDir, 'claude-codex-bridge');
+  fs.symlinkSync(realStateDir, legacyLink, linkType);
+
+  assert.equal(fs.lstatSync(legacyLink).isSymbolicLink(), true);
+  assert.match(stateDirectoryWarning(realStateDir, { homeDir }), /claude-codex-bridge/);
+  assert.match(stateDirectoryWarning(legacyLink, { homeDir }), /claude-codex-bridge/);
+
+  // 2. Unrelated directory does not warn.
+  const otherDir = path.join(setup.root, 'unrelated-state-dir');
+  fs.mkdirSync(otherDir, { recursive: true });
+  assert.equal(stateDirectoryWarning(otherDir, { homeDir }), undefined);
+
+  // 3. Unusable first legacy candidate (regular file) does not hide a valid symlink/junction second legacy candidate.
+  const homeDir2 = path.join(setup.root, 'r8-legacy-link-home-2');
+  const shareDir2 = path.join(homeDir2, '.local', 'share');
+  const realStateDir2 = path.join(setup.root, 'real-legacy-target-2');
+  fs.mkdirSync(shareDir2, { recursive: true });
+  fs.mkdirSync(realStateDir2, { recursive: true });
+  fs.writeFileSync(path.join(shareDir2, 'claude-codex-bridge'), 'not-a-dir');
+  fs.symlinkSync(realStateDir2, path.join(shareDir2, 'codex-claude-desktop-bridge'), linkType);
+  assert.match(stateDirectoryWarning(realStateDir2, { homeDir: homeDir2 }), /codex-claude-desktop-bridge/);
+});
+
+test('R8 C8-P2-3: NODE_OPTIONS splits strictly on ASCII space (0x20), never on tab or NBSP', () => {
+  // 1. \t and \u00a0 inside --tls-keylog=... or its separate value keep the argument whole (no stray token left behind).
+  for (const sep of ['\t', '\u00a0']) {
+    const inlineFlag = `--tls-keylog=/tmp/a${sep}b --max-old-space-size=4096`;
+    assert.equal(hasUnsafeNodeDebug({ NODE_OPTIONS: inlineFlag }), true);
+    assert.deepEqual(scrubChildEnv({ NODE_OPTIONS: inlineFlag, KEEP: '1' }), {
+      NODE_OPTIONS: '--max-old-space-size=4096',
+      KEEP: '1',
+    });
+
+    const splitFlag = `--tls-keylog /tmp/a${sep}b --max-old-space-size=4096`;
+    assert.equal(hasUnsafeNodeDebug({ NODE_OPTIONS: splitFlag }), true);
+    assert.deepEqual(scrubChildEnv({ NODE_OPTIONS: splitFlag, KEEP: '1' }), {
+      NODE_OPTIONS: '--max-old-space-size=4096',
+      KEEP: '1',
+    });
+
+    // 2. \t and \u00a0 do NOT split a safe flag value into a bogus --trace-tls / --tls-keylog token.
+    const gluedSafe = `--require=/tmp/a${sep}--trace-tls --max-old-space-size=4096`;
+    assert.equal(hasUnsafeNodeDebug({ NODE_OPTIONS: gluedSafe }), false);
+    assert.deepEqual(scrubChildEnv({ NODE_OPTIONS: gluedSafe, KEEP: '1' }), {
+      NODE_OPTIONS: gluedSafe,
+      KEEP: '1',
+    });
+
+    // 3. Leading/trailing \t or \u00a0 are part of the token (not delimiters), unlike ASCII space ' '.
+    assert.equal(hasUnsafeNodeDebug({ NODE_OPTIONS: `${sep}--trace-tls` }), false);
+    assert.equal(hasUnsafeNodeDebug({ NODE_OPTIONS: `--trace-tls${sep}` }), false);
+    assert.deepEqual(scrubChildEnv({ NODE_OPTIONS: `${sep}--trace-tls`, KEEP: '1' }), {
+      NODE_OPTIONS: `${sep}--trace-tls`,
+      KEEP: '1',
+    });
+  }
+
+  // ASCII space still splits normally.
+  assert.equal(hasUnsafeNodeDebug({ NODE_OPTIONS: '   --trace-tls   ' }), true);
+  assert.deepEqual(scrubChildEnv({ NODE_OPTIONS: '  --trace-tls  --max-old-space-size=2048  ', KEEP: '1' }), {
+    NODE_OPTIONS: '--max-old-space-size=2048',
+    KEEP: '1',
+  });
 });

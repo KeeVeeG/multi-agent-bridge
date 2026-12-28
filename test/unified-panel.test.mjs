@@ -1176,9 +1176,17 @@ test('R7-2: panelScanKey isolates NODE_DEBUG/NODE_DEBUG_NATIVE, absent vs empty 
     env,
   });
 
-  // 1. NODE_DEBUG and NODE_DEBUG_NATIVE differences never coalesce.
+  // 1. NODE_DEBUG, NODE_DEBUG_NATIVE, and NODE_OPTIONS differences never coalesce.
   await runConcurrentPair(baseCtx({ ...baseEnv }), baseCtx({ ...baseEnv, NODE_DEBUG: 'http' }));
   await runConcurrentPair(baseCtx({ ...baseEnv }), baseCtx({ ...baseEnv, NODE_DEBUG_NATIVE: '1' }));
+  await runConcurrentPair(baseCtx({ ...baseEnv }), baseCtx({ ...baseEnv, NODE_OPTIONS: '--trace-tls' }));
+  await runConcurrentPair(
+    baseCtx({ ...baseEnv, NODE_OPTIONS: '--max-old-space-size=4096' }),
+    baseCtx({ ...baseEnv, NODE_OPTIONS: '--tls-keylog=/tmp/keys.log' }),
+  );
+  if (process.platform === 'win32') {
+    await runConcurrentPair(baseCtx({ ...baseEnv }), baseCtx({ ...baseEnv, node_options: '--trace-tls' }));
+  }
 
   // 2. Absent env key vs explicit empty string '' never coalesce.
   await runConcurrentPair(baseCtx({ ...baseEnv }), baseCtx({ ...baseEnv, USERPROFILE: '' }));

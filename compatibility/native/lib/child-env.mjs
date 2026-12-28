@@ -33,7 +33,7 @@ function parseNodeOptionSpans(raw) {
   const spans = [];
   let i = 0;
   while (i < raw.length) {
-    while (i < raw.length && /\s/.test(raw[i])) i++;
+    while (i < raw.length && raw[i] === ' ') i++;
     if (i >= raw.length) break;
     const start = i;
     let decoded = '';
@@ -58,7 +58,7 @@ function parseNodeOptionSpans(raw) {
         i++;
         continue;
       }
-      if (/\s/.test(ch)) break;
+      if (ch === ' ') break;
       decoded += ch;
       i++;
     }

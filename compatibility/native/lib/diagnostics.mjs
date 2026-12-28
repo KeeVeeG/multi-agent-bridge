@@ -599,10 +599,17 @@ function appendPayloadToFileSink(buf, {
     ) {
       if (cached.tripped) return false;
       if (cached.approxBytes + buf.length <= segLimit) {
-        if (
-          cached.index < MAX_SEGMENT_INDEX &&
-          fs.lstatSync(path.join(realDiag, segmentFileName(day, cached.index + 1)), { throwIfNoEntry: false })
-        ) {
+        let nextSegmentExists = false;
+        if (cached.index < MAX_SEGMENT_INDEX) {
+          try {
+            nextSegmentExists = Boolean(
+              fs.lstatSync(path.join(realDiag, segmentFileName(day, cached.index + 1)), { throwIfNoEntry: false }),
+            );
+          } catch {
+            nextSegmentExists = true;
+          }
+        }
+        if (nextSegmentExists) {
           segmentCache.delete(key);
         } else {
           const filePath = path.join(realDiag, segmentFileName(day, cached.index));

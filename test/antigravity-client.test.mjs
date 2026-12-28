@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import dns from 'node:dns';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -2620,11 +2621,11 @@ test('R7-6: Windows .bat/.cmd shims allow metachar parent dirs, unquoted %~dp0, 
     assert.deepEqual(resolved, expected, `expected shim to resolve cleanly: ${JSON.stringify(content)}`);
   }
 
-  // Metacharacters or % authored inside the shim's relative rest or non-%~dp0 target remain rejected!
+  // Metacharacters or % authored inside %~dp0 relative rest, unquoted targets, or forbidden chars in quoted targets remain rejected!
   for (const badContent of [
     '@echo off\r\n"%~dp0\\%EVIL%\\agy.exe" agentapi %*\r\n',
     '@echo off\r\n"%~dp0\\sub&evil\\agy.exe" agentapi %*\r\n',
-    '@echo off\r\n"C:\\Users\\R&D\\agy.exe" agentapi %*\r\n',
+    '@echo off\r\nC:\\Users\\R&D\\agy.exe agentapi %*\r\n',
     '@echo off\r\n"C:\\%LOCALAPPDATA%\\agy.exe" agentapi %*\r\n',
   ]) {
     const resolved = resolveAntigravityExecutable({
@@ -2720,4 +2721,352 @@ test('R7-6: Windows .bat/.cmd shims allow metachar parent dirs, unquoted %~dp0, 
     null,
     'directory-symlink EACCES .exe must not be accepted',
   );
+});
+
+test('R8-4/5/6/8/9: sync socket guard & strict loopback check, unquoted %~dp0<exe> & quoted abs metachars, Rule B remaining budget, fatal ANTIGRAVITY_NON_LOOPBACK, and BRIDGE_DEADLINE catch precedence', async t => {
+  // 1. R8-4a (C2 P1-1): Synchronous DNS/TCP connect failure during sendViaConnectRpc never marks wrote=true / deliveryUnknown=true!
+  {
+    const syncErrLookup = t.mock.method(dns, 'lookup', (_host, opts, cb) => {
+      const callback = typeof opts === 'function' ? opts : cb;
+      callback(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:45555'), { code: 'ECONNREFUSED' }));
+    });
+    try {
+      await assert.rejects(
+        sendAntigravityMessageDirect({
+          lsAddress: 'localhost:45555',
+          csrfToken: 'csrf-r8-4',
+          conversationId: 'conv-r8-4',
+          text: 'sync failure test',
+        }),
+        err => err?.reason === 'route_unavailable' && err?.deliveryUnknown === false,
+        'synchronous connect failure must stay pre-write (route_unavailable, deliveryUnknown:false)',
+      );
+    } finally {
+      syncErrLookup.mock.restore();
+    }
+  }
+
+  // 2. R8-4b (C2 P1-1): Already-connected socket lacking a verified loopback remoteAddress is rejected BEFORE req.end(body) / wrote=true!
+  {
+    let endCalls = 0;
+    const mockReq = t.mock.method(http, 'request', () => {
+      const req = new EventEmitter();
+      req.end = () => { endCalls++; };
+      req.destroy = () => {};
+      const fakeSocket = new EventEmitter();
+      fakeSocket.connecting = false;
+      fakeSocket.destroyed = false;
+      fakeSocket.errored = null;
+      fakeSocket.remoteAddress = undefined;
+      req.socket = fakeSocket;
+      return req;
+    });
+    try {
+      await assert.rejects(
+        getAntigravityConversationDirect({
+          lsAddress: '127.0.0.1:45556',
+          csrfToken: 'csrf-r8-4',
+          conversationId: 'conv-r8-4',
+        }),
+        err => err?.reason === 'route_unverified' && err?.code === 'ANTIGRAVITY_NON_LOOPBACK' && err?.deliveryUnknown === false,
+        'connectRpc must require strict loopback socket.remoteAddress before req.end',
+      );
+      await assert.rejects(
+        sendAntigravityMessageDirect({
+          lsAddress: '127.0.0.1:45556',
+          csrfToken: 'csrf-r8-4',
+          conversationId: 'conv-r8-4',
+          text: 'must not write without loopback remoteAddress',
+        }),
+        err => err?.reason === 'route_unverified' && err?.code === 'ANTIGRAVITY_NON_LOOPBACK' && err?.deliveryUnknown === false,
+        'sendViaConnectRpc must require strict loopback socket.remoteAddress before setting wrote=true',
+      );
+      assert.equal(endCalls, 0, 'req.end must never be called when socket.remoteAddress is missing/non-loopback');
+    } finally {
+      mockReq.mock.restore();
+    }
+  }
+
+  // 3. R8-5 & R8-6 (C2 P2-2 & C2 P2-3): Unquoted %~dp0<exe> without extra slash & quoted absolute targets with &!^;
+  {
+    const filesOnly = known => candidate => known.includes(candidate);
+    const shimDir = 'C:\\Users\\Alice\\.gemini\\antigravity\\bin';
+    const shim = path.win32.join(shimDir, 'agentapi.bat');
+    const agyExe = path.win32.join(shimDir, 'agy.exe');
+    const apiExe = path.win32.join(shimDir, 'agentapi.exe');
+    const relExe = path.win32.resolve(shimDir, '..\\native\\agentapi.exe');
+    const metaAbsExe = 'C:\\Users\\R&D!^;Team\\AppData\\Local\\Programs\\Antigravity\\agy.exe';
+
+    for (const [content, expected] of [
+      ['@echo off\r\n%~dp0agy.exe %*\r\n', { command: agyExe, prefixArgs: ['agentapi'] }],
+      ['@%~dp0agy.exe agentapi %*\r\n', { command: agyExe, prefixArgs: ['agentapi'] }],
+      ['@echo off\r\n%~dp0agentapi.exe %*\r\n', { command: apiExe, prefixArgs: [] }],
+      ['@echo off\r\n%~dp0..\\native\\agentapi.exe %*\r\n', { command: relExe, prefixArgs: [] }],
+      [`@echo off\r\n"${metaAbsExe}" agentapi %*\r\n`, { command: metaAbsExe, prefixArgs: ['agentapi'] }],
+      [`@"${metaAbsExe}" %*\r\n`, { command: metaAbsExe, prefixArgs: ['agentapi'] }],
+    ]) {
+      const resolved = resolveAntigravityExecutable({
+        platform: 'win32',
+        env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: shim },
+        exists: filesOnly([shim, agyExe, apiExe, relExe, metaAbsExe]),
+        read: () => content,
+      });
+      assert.deepEqual(resolved, expected, `expected shim to resolve cleanly: ${JSON.stringify(content)}`);
+    }
+
+    for (const badContent of [
+      '@echo off\r\nC:agy.exe %*\r\n',
+      '@echo off\r\n%~dp0 %*\r\n',
+      '@echo off\r\nC:\\Users\\R&D\\agy.exe agentapi %*\r\n',
+      '@echo off\r\nC:\\Users\\A!B\\agy.exe %*\r\n',
+      '@echo off\r\nC:\\Users\\A^B\\agy.exe %*\r\n',
+      '@echo off\r\nC:\\Users\\A;B\\agy.exe %*\r\n',
+      '@echo off\r\n"C:\\Users\\R&D\\agy.exe" agentapi %* & calc.exe\r\n',
+      '@echo off\r\n"C:\\Users\\bad|dir\\agy.exe" agentapi %*\r\n',
+      '@echo off\r\n"C:\\Users\\bad<dir\\agy.exe" agentapi %*\r\n',
+      '@echo off\r\n"C:\\Users\\bad>dir\\agy.exe" agentapi %*\r\n',
+      '@echo off\r\n"C:\\Users\\100%\\agy.exe" agentapi %*\r\n',
+      '@echo off\r\n"C:\\Users\\bad`dir\\agy.exe" agentapi %*\r\n',
+      '@echo off\r\n"C:\\Users\\bad*dir\\agy.exe" agentapi %*\r\n',
+      '@echo off\r\n"C:\\Users\\bad?dir\\agy.exe" agentapi %*\r\n',
+    ]) {
+      const resolved = resolveAntigravityExecutable({
+        platform: 'win32',
+        env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: shim },
+        exists: () => true,
+        read: () => badContent,
+      });
+      assert.equal(resolved, null, `expected rejected shim content: ${JSON.stringify(badContent)}`);
+    }
+  }
+
+  // 4. R8-8 (C2 P2-5): Rule B probeTimeoutMs uses remaining budget; when <= 50ms remain, returns stale snapshot or route_unverified with 0 RPC calls.
+  {
+    const fixture = await nativeFixture(t);
+    const appData = path.join(fixture.root, 'ag-r8-8');
+    const convDir = path.join(appData, 'conversations');
+    fs.mkdirSync(convDir, { recursive: true });
+    for (let i = 0; i < 4; i++) {
+      fs.writeFileSync(path.join(convDir, `10000000-0000-4000-8000-00000000000${i}.pb`), 'x');
+    }
+    let rpcCalls = 0;
+    const server = await mockConnectServer(t, async (_info, _req, res) => {
+      rpcCalls++;
+      await new Promise(resolve => setTimeout(resolve, 400));
+      if (!res.destroyed && !res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversations: [] }));
+      }
+    });
+    const env = {
+      ANTIGRAVITY_LS_ADDRESS: server.lsAddress,
+      ANTIGRAVITY_APP_DATA_DIR: appData,
+    };
+
+    // 4a. When <= 50ms remain upon entering Rule B (e.g. 45ms budget after fast discovery), skip ListConversations RPC completely.
+    const emptyState = createAntigravityListState();
+    await assert.rejects(
+      listAntigravityConversationsDirect({
+        lsAddress: server.lsAddress,
+        csrfToken: 'csrf-r8-8',
+        limit: 10,
+        timeoutMs: 45,
+        env,
+        listState: emptyState,
+      }),
+      err => err?.reason === 'route_unverified',
+      'Rule B with <=50ms remaining and no snapshot must throw route_unverified without launching RPC',
+    );
+    assert.equal(rpcCalls, 0, 'Rule B with <=50ms remaining must not launch a ListConversations RPC');
+
+    // 4b. With a fresh snapshot and <= 50ms remaining upon entering Rule B, return stale snapshot with 0 RPC calls.
+    const cachedState = createAntigravityListState();
+    cachedState.lastSnapshot = {
+      conversations: [{ conversation_id: 'conv-cached-r8-8', title: 'Cached', status: 'idle' }],
+      capturedAt: performance.now(),
+    };
+    const staleResult = await listAntigravityConversationsDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'csrf-r8-8',
+      limit: 10,
+      timeoutMs: 45,
+      env,
+      listState: cachedState,
+    });
+    assert.equal(rpcCalls, 0, 'Rule B stale return with <=50ms remaining must launch 0 RPC calls');
+    assert.deepEqual(staleResult.conversations.map(c => c.conversation_id), ['conv-cached-r8-8']);
+    assert.ok(staleResult.warnings.includes(ANTIGRAVITY_STALE_LIST_WARNING));
+
+    // 4c. When discovery consumes part of a 1_000ms budget (e.g. 500ms via waitForIdle), Rule B computes probeTimeoutMs
+    //     from the REMAINING budget (~500ms * 0.4 <= 220ms), NOT the initial effectiveBudgetMs (1000 * 0.4 = 400ms)!
+    const diagDir = path.join(fixture.root, 'diag-r8-8');
+    fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+    let waitedOnce = false;
+    await assert.rejects(
+      runWithDiagContext({
+        stateDir: diagDir,
+        env: { MULTI_AGENT_BRIDGE_LOG: 'debug' },
+        comp: 'antigravity',
+        op: 'r8_rule_b_budget',
+        app: 'antigravity',
+      }, () => listAntigravityConversationsDirect({
+        lsAddress: server.lsAddress,
+        csrfToken: 'csrf-r8-8',
+        limit: 10,
+        timeoutMs: 1_000,
+        env,
+        listState: createAntigravityListState(),
+        scanChunkSize: 2,
+        waitForIdle: () => {
+          if (waitedOnce) return Promise.resolve();
+          waitedOnce = true;
+          return new Promise(resolve => setTimeout(resolve, 500));
+        },
+      })),
+      err => err?.reason === 'route_unverified',
+    );
+    const rpcEvents = readDiagnosticEvents({ stateDir: diagDir, limit: 50 }).filter(ev => ev.phase === 'ls_rpc');
+    assert.ok(rpcEvents.length >= 1, 'expected at least one ls_rpc diagnostic span');
+    assert.ok(
+      rpcEvents[0].budget_ms <= 250,
+      `Rule B probeTimeoutMs must derive from remaining budget (~200ms), not initial effectiveBudgetMs (400ms); saw ${rpcEvents[0].budget_ms}`,
+    );
+  }
+
+  // 5. R8-9a (C2 P2-6): ANTIGRAVITY_NON_LOOPBACK is fatal in isFatalLsError (no 250-ID loop, no stale snapshot masking, clears snapshot & skips GetConversation probe fallback).
+  {
+    const fixture = await nativeFixture(t);
+    const appData = path.join(fixture.root, 'ag-r8-9a');
+    const convDir = path.join(appData, 'conversations');
+    fs.mkdirSync(convDir, { recursive: true });
+    for (let i = 0; i < 40; i++) {
+      fs.writeFileSync(path.join(convDir, `20000000-0000-4000-8000-${String(i).padStart(12, '0')}.pb`), 'x');
+    }
+    let lookupCalls = 0;
+    const poisonLookup = t.mock.method(dns, 'lookup', (_host, opts, cb) => {
+      lookupCalls++;
+      const callback = typeof opts === 'function' ? opts : cb;
+      const options = typeof opts === 'function' ? {} : (opts || {});
+      if (options.all) callback(null, [{ address: '192.0.2.99', family: 4 }]);
+      else callback(null, '192.0.2.99', 4);
+    });
+    try {
+      const state = createAntigravityListState();
+      state.boundConversationsDir = convDir;
+      state.lastSnapshot = {
+        conversations: [{ conversation_id: 'stale-should-clear', title: 'Stale', status: 'idle' }],
+        capturedAt: performance.now(),
+      };
+      await assert.rejects(
+        listAntigravityConversationsDirect({
+          lsAddress: 'localhost:45557',
+          csrfToken: 'csrf-r8-9a',
+          limit: 10,
+          timeoutMs: 3_000,
+          env: { ANTIGRAVITY_LS_ADDRESS: 'localhost:45557', ANTIGRAVITY_APP_DATA_DIR: appData },
+          listState: state,
+          concurrency: 2,
+        }),
+        err => err?.code === 'ANTIGRAVITY_NON_LOOPBACK' && err?.reason === 'route_unverified',
+        'disk-backed scan must abort fatally on ANTIGRAVITY_NON_LOOPBACK without stale cache masking',
+      );
+      assert.equal(state.lastSnapshot, null, 'fatal ANTIGRAVITY_NON_LOOPBACK must clear stale snapshot');
+      assert.ok(lookupCalls <= 4, `ANTIGRAVITY_NON_LOOPBACK must abort immediately without 250-ID loop (saw ${lookupCalls} lookups)`);
+
+      // probeAntigravityLsHealth must NOT set preferDiskIndexUntil or fall back to GetConversation on ANTIGRAVITY_NON_LOOPBACK!
+      lookupCalls = 0;
+      const probeState = createAntigravityListState();
+      probeState.lastSnapshot = {
+        conversations: [{ conversation_id: 'probe-stale', title: 'Stale', status: 'idle' }],
+        capturedAt: performance.now(),
+      };
+      await assert.rejects(
+        probeAntigravityLsHealth({
+          lsAddress: 'localhost:45557',
+          csrfToken: 'csrf-r8-9a',
+          timeoutMs: 2_000,
+          listState: probeState,
+        }),
+        err => err?.code === 'ANTIGRAVITY_NON_LOOPBACK',
+      );
+      assert.equal(lookupCalls, 1, 'probeAntigravityLsHealth must not fall back to GetConversation on ANTIGRAVITY_NON_LOOPBACK');
+      assert.equal(probeState.preferDiskIndexUntil, 0, 'probeAntigravityLsHealth must not flip preferDiskIndexUntil on ANTIGRAVITY_NON_LOOPBACK');
+      assert.equal(probeState.lastSnapshot, null, 'probeAntigravityLsHealth must clear snapshot on ANTIGRAVITY_NON_LOOPBACK');
+    } finally {
+      poisonLookup.mock.restore();
+    }
+  }
+
+  // 6. R8-9b (C2 P2-7): awaitIdleUntilSoftStop & runDiscoveryWithDeadline throw BRIDGE_DEADLINE (never ABORT_ERR) when signal aborts with BRIDGE_DEADLINE.
+  {
+    const fixture = await nativeFixture(t);
+    const appData = path.join(fixture.root, 'ag-r8-9b');
+    const convDir = path.join(appData, 'conversations');
+    fs.mkdirSync(convDir, { recursive: true });
+    for (let i = 0; i < 40; i++) {
+      fs.writeFileSync(path.join(convDir, `30000000-0000-4000-8000-${String(i).padStart(12, '0')}.pb`), 'x');
+    }
+    const server = await mockConnectServer(t, (_info, _req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations: [] }));
+    });
+    const env = { ANTIGRAVITY_LS_ADDRESS: server.lsAddress, ANTIGRAVITY_APP_DATA_DIR: appData };
+
+    // 6a. runDiscoveryWithDeadline: softStop aborts discSignal -> waitForIdle throws ABORT_ERR right as parent call hits BRIDGE_DEADLINE!
+    {
+      const call = startCall({ deadlineMs: 120 });
+      t.after(() => call.dispose());
+      await assert.rejects(
+        listAntigravityConversationsDirect({
+          lsAddress: server.lsAddress,
+          csrfToken: 'csrf-r8-9b',
+          limit: 10,
+          timeoutMs: 120,
+          signal: call.signal,
+          env,
+          scanChunkSize: 1,
+          waitForIdle: idleSignal => new Promise((_resolve, reject) => {
+            idleSignal.addEventListener('abort', () => {
+              // Wait until parent deadline signal has also aborted, then reject with raw ABORT_ERR.
+              setTimeout(() => reject(Object.assign(new Error('aborted'), { name: 'AbortError', code: 'ABORT_ERR' })), 60);
+            }, { once: true });
+          }),
+        }),
+        err => err?.code === 'BRIDGE_DEADLINE',
+        'runDiscoveryWithDeadline must propagate BRIDGE_DEADLINE (never ABORT_ERR) when signal aborts with BRIDGE_DEADLINE',
+      );
+    }
+
+    // 6b. awaitIdleUntilSoftStop (inside ownership probe of scanDiskBackedConversations):
+    //     waitForIdle rejects with raw ABORT_ERR after parent deadline fires -> must throw BRIDGE_DEADLINE!
+    {
+      const call = startCall({ deadlineMs: 140 });
+      t.after(() => call.dispose());
+      let idleCalls = 0;
+      await assert.rejects(
+        listAntigravityConversationsDirect({
+          lsAddress: server.lsAddress,
+          csrfToken: 'csrf-r8-9b',
+          limit: 10,
+          timeoutMs: 140,
+          signal: call.signal,
+          env,
+          scanChunkSize: 100,
+          waitForIdle: idleSignal => {
+            idleCalls++;
+            // Let discovery finish immediately (1st waitForIdle not triggered when chunkSize=100),
+            // then stall inside scanDiskBackedConversations's awaitIdleUntilSoftStop!
+            return new Promise((_resolve, reject) => {
+              idleSignal.addEventListener('abort', () => {
+                setTimeout(() => reject(Object.assign(new Error('aborted'), { name: 'AbortError', code: 'ABORT_ERR' })), 70);
+              }, { once: true });
+            });
+          },
+        }),
+        err => err?.code === 'BRIDGE_DEADLINE',
+        'awaitIdleUntilSoftStop must propagate BRIDGE_DEADLINE (never ABORT_ERR) when signal aborts with BRIDGE_DEADLINE',
+      );
+      assert.ok(idleCalls >= 1, 'expected awaitIdleUntilSoftStop waitForIdle to be invoked');
+    }
+  }
 });

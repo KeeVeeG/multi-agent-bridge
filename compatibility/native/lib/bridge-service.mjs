@@ -753,6 +753,7 @@ const PANEL_SCAN_ENV_KEYS = Object.freeze([
   'HOME',
   'NODE_DEBUG',
   'NODE_DEBUG_NATIVE',
+  'NODE_OPTIONS',
 ]);
 const panelAdapterIds = new WeakMap();
 let nextPanelAdapterId = 1;

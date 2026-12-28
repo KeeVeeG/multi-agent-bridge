@@ -1162,29 +1162,28 @@ function pruneInstallationBackups(prepared, homeDir, env, retryEnabled = process
   checkParent();
   const backups = fs.readdirSync(directory, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink() &&
     namedBackup(entry.name)).map(entry => path.join(directory, entry.name)).sort().reverse();
-  const owned = [];
-  for (const file of backups) {
-    if (!prepared.unchangedStage(file)) continue;
-    let expectedTree;
-    try {
-      expectedTree = readStageTree(file);
-      if (hasEmptySubdirs(expectedTree) || !prepared.unchangedStage(file)) continue;
-      verifyStageFiles(file, expectedTree);
-    } catch { continue; }
-    owned.push({ file, expectedTree });
-  }
-  const keep = owned.find(entry => entry.file === prepared.backupDirectory)?.file ?? owned[0]?.file;
-  const removable = owned.filter(entry => entry.file !== keep);
+  const owned = backups.filter(prepared.unchangedStage);
+  const keep = owned.includes(prepared.backupDirectory) ? prepared.backupDirectory : owned[0];
+  const removable = owned.filter(file => file !== keep);
   if (!removable.length) return true;
   // Stages of one release differ only in their stamp, but the Codex cache fence needs the exact stage Codex runs, also
   // while the bridge is turned off there or this run did not select Codex (R5G02). Keep each stage its cache holds,
   // and every stage when a cached copy or a backup cannot be read in full.
   const cached = codexCacheTrees(homeDir, env);
-  const candidates = cached && removable.map(entry => [entry.file, entry.expectedTree, treeFiles(entry.file)]);
-  if (!candidates || candidates.some(([, , files]) => !files)) return false;
+  const candidates = cached && removable.map(file => [file, treeFiles(file)]);
+  if (!candidates || candidates.some(([, files]) => !files)) return false;
   let lastError = null;
-  for (const [file, expectedTree, files] of candidates) {
+  for (const [file, files] of candidates) {
     if (cached.some(copy => sameFiles(files, copy))) continue;
+    let expectedTree;
+    try {
+      expectedTree = readStageTree(file);
+      if (hasEmptySubdirs(expectedTree) || !prepared.unchangedStage(file)) continue;
+      verifyStageFiles(file, expectedTree);
+    } catch (error) {
+      lastError = error;
+      continue;
+    }
     try {
       removeVerifiedTree(file, expectedTree, { timeoutMs: 1500, enabled: retryEnabled, checkParent });
     } catch (error) {

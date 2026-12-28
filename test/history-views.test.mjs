@@ -670,7 +670,11 @@ test('R4-4: scanNative bounds stopAt without a call deadline and on initial brid
         if (listAttempts === 1) {
           firstStartedResolve();
           return new Promise((_resolve, reject) => {
-            signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+            const keepAlive = setTimeout(() => reject(new Error('shortCall deadline did not fire')), 5_000);
+            signal.addEventListener('abort', () => {
+              clearTimeout(keepAlive);
+              reject(signal.reason ?? new Error('aborted'));
+            }, { once: true });
           });
         }
         return {

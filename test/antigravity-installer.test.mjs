@@ -1709,15 +1709,15 @@ test('R1 P2-2: post-restore backupDirectory lock in undoInPlace does not falsely
     const oldBackup3 = path.join(agConfigDir, `.${PLUGIN_NAME}.backup-20250101000000003-33333333-3333-4333-8333-333333333333`);
     for (const dir of [oldBackup1, oldBackup2, oldBackup3]) fs.cpSync(agDestination, dir, { recursive: true });
 
-    const unhookRm = hookFs(t, 'rmSync', original => (target, opts) => {
-      if (path.resolve(String(target)) === path.resolve(oldBackup2)) {
+    const unhookUnlink = hookFs(t, 'unlinkSync', original => target => {
+      if (path.resolve(String(target)).startsWith(path.resolve(oldBackup2) + path.sep)) {
         throw Object.assign(new Error('simulated locked backup'), { code: 'EACCES' });
       }
-      return original(target, opts);
+      return original(target);
     });
 
     const prepared = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
-    unhookRm();
+    unhookUnlink();
 
     assert.equal(prepared.cleanupPending, true);
     assert.equal(fs.existsSync(oldBackup1), false, 'prunable backup before/after locked one must still be removed');

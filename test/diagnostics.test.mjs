@@ -1875,7 +1875,11 @@ test('R1-7: bridge-service sets accurate call phases for bridge_panel, list_deli
       antigravity: {
         list({ signal }) {
           return new Promise((_resolve, reject) => {
-            signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+            const keepAlive = setTimeout(() => reject(new Error('panelCall deadline did not fire')), 5_000);
+            signal.addEventListener('abort', () => {
+              clearTimeout(keepAlive);
+              reject(signal.reason ?? new Error('aborted'));
+            }, { once: true });
           });
         },
       },
@@ -1909,7 +1913,11 @@ test('R1-7: bridge-service sets accurate call phases for bridge_panel, list_deli
         signal: doctorCall.signal,
         processProbe(_pid, { signal }) {
           return new Promise((_resolve, reject) => {
-            signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+            const keepAlive = setTimeout(() => reject(new Error('doctorCall deadline did not fire')), 5_000);
+            signal.addEventListener('abort', () => {
+              clearTimeout(keepAlive);
+              reject(signal.reason ?? new Error('aborted'));
+            }, { once: true });
           });
         },
       }),
@@ -2309,7 +2317,11 @@ test('R2-4: call phase transitions cover list_conversations caller hooks, termin
           fetch(_url, opts) {
             observedPhase = callPhaseOf(ocCall.signal);
             return new Promise((_resolve, reject) => {
-              opts.signal.addEventListener('abort', () => reject(opts.signal.reason ?? new Error('aborted')), { once: true });
+              const keepAlive = setTimeout(() => reject(new Error('ocCall deadline did not fire')), 5_000);
+              opts.signal.addEventListener('abort', () => {
+                clearTimeout(keepAlive);
+                reject(opts.signal.reason ?? new Error('aborted'));
+              }, { once: true });
             });
           },
         },

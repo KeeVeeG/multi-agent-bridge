@@ -26,7 +26,7 @@ const HELPER_SCRIPT = "$ErrorActionPreference='Stop';[Console]::Out.WriteLine('R
   "elseif($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 5){[Console]::Out.WriteLine('E:A')}" +
   "else{[Console]::Out.WriteLine('E:F')}}}";
 // Cold startup can outlive individual probes, but must not block the queue indefinitely.
-const HELPER_STARTUP_MS = 10_000;
+const HELPER_STARTUP_MS = 20_000;
 const HELPER_IDLE_MS = 60_000;
 
 class WindowsProcessHelper {

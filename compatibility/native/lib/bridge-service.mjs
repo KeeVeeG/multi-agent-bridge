@@ -875,8 +875,9 @@ function runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan, a
           reject(stoppedError);
           return;
         }
-        if (joined && allowRetry && error?.code === 'BRIDGE_DEADLINE' &&
-            entry.upstream.signal.aborted && entry.upstream.signal.reason?.code === 'BRIDGE_DEADLINE') {
+        const upstreamExpired = (entry.upstream.signal.aborted && entry.upstream.signal.reason?.code === 'BRIDGE_DEADLINE') ||
+          (!entry.upstream.signal.aborted && remainingMs(entry.upstream.signal) <= 0);
+        if (joined && allowRetry && error?.code === 'BRIDGE_DEADLINE' && upstreamExpired) {
           runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan, allowRetry: false })
             .then(resolve, reject);
           return;

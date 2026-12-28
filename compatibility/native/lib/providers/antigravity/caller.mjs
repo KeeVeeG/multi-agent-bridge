@@ -856,13 +856,7 @@ export function lookupAntigravityCaller({
     }
     const exactResult = matchExactToolCallId(ptuEntries, requestedToolCallId, toolName, consume);
     if (exactResult.matched) return exactResult.matched;
-    if (exactResult.consumedByRace) {
-      throw failure(
-        'This Antigravity tool call ID was already consumed by a concurrent call; caller identity could not be verified.',
-        'caller_unverified',
-        { application: 'antigravity' },
-      );
-    }
+    if (exactResult.consumedByRace) return null;
   }
 
   // 2. Fresh PreToolUse match on (toolName, argsHash) within tighter TOOL_ARGS_TTL_MS (atomic single-use)

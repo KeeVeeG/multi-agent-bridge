@@ -247,9 +247,9 @@ test('W09: compare the registered filesystem object, not case-folded marketplace
 
 test('I04: a held, verified old stage backup defers cleanup after successful registration', async t => {
   const f = fixture(t); const prep = () => prepareInstallation({ homeDir: f.homeDir, sourceRoot: root, env: {} });
-  prep(); const held = prep().backupDirectory; const remove = fs.rmSync;
-  fs.rmSync = (name, ...args) => { if (name === held) throw Object.assign(new Error('held fixture'), { code: 'EBUSY' }); return remove(name, ...args); };
-  let result; try { result = await main(['--codex'], f.options); } finally { fs.rmSync = remove; }
+  prep(); const held = prep().backupDirectory; const unlink = fs.unlinkSync;
+  fs.unlinkSync = name => { if (path.resolve(String(name)).startsWith(path.resolve(held) + path.sep)) throw Object.assign(new Error('held fixture'), { code: 'EBUSY' }); return unlink(name); };
+  let result; try { result = await main(['--codex'], f.options); } finally { fs.unlinkSync = unlink; }
   assert.equal(result.cleanupPending, true); assert.ok(fs.existsSync(held)); assert.ok(fs.existsSync(result.destination));
   assert.equal(f.calls.filter(call => call[0] === 'codex' && call[2] === 'add').length, 1); assert.match(f.logs.join(' '), /installed; an older installer backup/);
 });
@@ -270,22 +270,20 @@ test('I04b: pruneInstallationBackups continues pruning other owned backups past 
   const oldBackup2 = path.join(pluginsDir, `.${PLUGIN_NAME}.backup-20250101000000002-${randomUUID()}`);
   const oldBackup3 = path.join(pluginsDir, `.${PLUGIN_NAME}.backup-20250101000000003-${randomUUID()}`);
   for (const dir of [oldBackup1, oldBackup2, oldBackup3]) copyOwnedStage(first.destination, dir);
-  const remove = fs.rmSync;
+  const unlink = fs.unlinkSync;
   let lockedAttempts = 0;
-  fs.rmSync = (name, opts) => {
-    if (path.resolve(String(name)) === path.resolve(oldBackup2)) {
+  fs.unlinkSync = name => {
+    if (path.resolve(String(name)).startsWith(path.resolve(oldBackup2) + path.sep)) {
       lockedAttempts++;
-      assert.equal(opts?.recursive, true);
-      assert.equal(opts?.force, true);
       throw Object.assign(new Error('persistently locked backup fixture'), { code: 'EACCES' });
     }
-    return remove(name, opts);
+    return unlink(name);
   };
   let result;
   try {
     result = await main(['--codex'], f.options);
   } finally {
-    fs.rmSync = remove;
+    fs.unlinkSync = unlink;
   }
   assert.equal(result.cleanupPending, true);
   assert.equal(fs.existsSync(oldBackup3), false, 'prunable backup before the locked one must be removed');
@@ -307,28 +305,28 @@ test('I04c: pruneInstallationBackups retries transient Windows sharing errors be
   const pluginsDir = path.dirname(first.destination);
   const transientBackup = path.join(pluginsDir, `.${PLUGIN_NAME}.backup-20250101000000001-${randomUUID()}`);
   copyOwnedStage(first.destination, transientBackup);
-  const remove = fs.rmSync;
+  const lockedFile = path.resolve(transientBackup, 'scripts', 'mcp.mjs');
+  const unlink = fs.unlinkSync;
   let transientFailures = 0;
-  const seenOpts = [];
-  fs.rmSync = (name, opts) => {
-    if (path.resolve(String(name)) === path.resolve(transientBackup)) {
-      seenOpts.push(opts);
+  let attemptsOnLocked = 0;
+  fs.unlinkSync = name => {
+    if (path.resolve(String(name)) === lockedFile) {
+      attemptsOnLocked++;
       if (transientFailures < 2) {
         transientFailures++;
         throw Object.assign(new Error('transient backup lock'), { code: transientFailures === 1 ? 'EBUSY' : 'EPERM' });
       }
     }
-    return remove(name, opts);
+    return unlink(name);
   };
   let result;
   try {
     result = await main(['--codex'], f.options);
   } finally {
-    fs.rmSync = remove;
+    fs.unlinkSync = unlink;
   }
   assert.equal(transientFailures, 2);
-  assert.equal(seenOpts.length, 3);
-  assert.ok(seenOpts.every(opts => opts?.recursive === true && opts?.force === true));
+  assert.equal(attemptsOnLocked, 3);
   assert.equal(result.cleanupPending, undefined);
   assert.equal(fs.existsSync(transientBackup), false);
   assert.equal(fs.existsSync(result.backupDirectory), true);

@@ -10,7 +10,7 @@ import { createClaudeModInbox, sendToClaudeMod } from '../lib/providers/claude/m
 import { claudeModReceiver } from '../lib/providers/claude/mod-receiver.mjs';
 
 function fixture(t) {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-mod-'));
+  const stateDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-mod-')));
   const endpoint = { pid: process.pid, sessionId: randomUUID(), procStart: '12345', pidDomain: 'local',
     token: randomBytes(16).toString('hex') };
   const listeners = [];

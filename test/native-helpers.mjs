@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import { PassThrough, Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -24,6 +25,22 @@ process.env.MULTI_AGENT_BRIDGE_DAEMON = 'off';
 for (const name of RUNTIME_IDENTITY_ENV_VARS) delete process.env[name];
 
 const testRoot = fileURLToPath(new URL('../work/desktop-bridge-tests/', import.meta.url));
+
+// For repeated events, exercise the actual hook streams without starting a
+// fresh Node runtime per event. CLI entry and exit are covered separately.
+export async function runHookStreams(payload, { env, args = [] }) {
+  const { runAntigravityCallerHook } = await import('../hooks/antigravity-caller.mjs');
+  const bytes = Buffer.from(JSON.stringify(payload));
+  const stdin = Readable.from((function* () {
+    for (let i = 0; i < bytes.length; i += 16384) yield bytes.subarray(i, i + 16384);
+  })());
+  const stdout = new PassThrough();
+  let output = '';
+  stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+  await runAntigravityCallerHook({ stdin, stdout, env, argv: args });
+  stdout.end();
+  return output;
+}
 
 export async function nativeFixture(t) {
   await mkdir(testRoot, { recursive: true });

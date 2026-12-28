@@ -253,13 +253,33 @@ test('SP08: a replay blocked by a held ledger lock answers its known handoff wit
   let entered; const holding = new Promise(resolve => { entered = resolve; });
   const held = withStateLockAsync(session.dir, () => { entered(); return locked; });
   await holding;
-  const call = startCall({ deadlineMs: 400 }), started = performance.now();
+  // Drive the real settlement race in virtual time. A delayed Windows
+  // event loop may deliver the 300 ms wakeup after the 400 ms wall clock.
+  let now = Math.ceil(performance.now());
+  const clock = t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const call = startCall({ deadlineMs: 400 });
   try {
-    await assert.rejects(executeBridgeTool('send', { app: 'claude', target_id: 'peer', message: draft.message, message_id: draft.id },
+    let completed = false;
+    const reply = assert.rejects(executeBridgeTool('send', { app: 'claude', target_id: 'peer', message: draft.message, message_id: draft.id },
       { stateDir: owner.stateDir, env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' }, metadata: { 'openai/threadId': owner.threadId }, signal: call.signal }),
-      error => error.outcome.delivered === true && error.outcome.reason === 'settlement_failed' && error.outcome.retry === 'no');
-    assert.ok(performance.now() - started < 400, 'the client wait ended inside the call budget');
-  } finally { call.dispose(); release(); await held; }
+      error => error.outcome.delivered === true && error.outcome.reason === 'settlement_failed' && error.outcome.retry === 'no')
+      .then(() => { completed = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    now += 299;
+    t.mock.timers.tick(299);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(completed, false);
+    now++;
+    t.mock.timers.tick(1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(completed, true, 'settlement releases the client with 100 ms of budget left');
+    assert.equal(call.signal.aborted, false);
+    await reply;
+  } finally {
+    call.dispose(); t.mock.timers.reset(); clock.mock.restore();
+    release(); await held;
+  }
   for (let i = 0; i < 100 && lookupMessage(owner, draft).prior.status !== 'submitted'; i++) await delay(20);
   assert.equal(lookupMessage(owner, draft).prior.status, 'submitted', 'disk repair continued after the reply');
 });

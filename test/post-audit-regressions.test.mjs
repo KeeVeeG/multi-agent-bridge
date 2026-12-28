@@ -47,7 +47,7 @@ import { readBoundedJson, replaceTextSync } from '../lib/state-files.mjs';
 import { createSession, readSession } from '../lib/store.mjs';
 import { main as runInstaller } from '../scripts/install.mjs';
 import { CODEX_CONTEXT_ENV_VARS } from '../scripts/manifests.mjs';
-import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
+import { encodeFrame, messageTool, mockPipe, nativeFixture, runHookStreams } from './native-helpers.mjs';
 import { sshFixture } from './ssh-helpers.mjs';
 
 const listTool = {
@@ -78,7 +78,7 @@ function runNodeScript(scriptPath, { args = [], stdin = '', env = {}, cwd = proj
     let stderr = '';
     const timer = setTimeout(() => {
       try { child.kill(); } catch {}
-      reject(new Error(`Timeout running ${scriptPath}`));
+      reject(new Error('Fixture command timed out'));
     }, timeoutMs);
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
@@ -381,11 +381,8 @@ test('Chaos C2/H4 & Red-Team HIGH-1/HIGH-2: lock-free callers dir, atomic single
   const hookEnv = { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir };
 
   // 1. PreInvocation alone fails closed for BOTH send and list_deliveries (HIGH-1)
-  const preInv = await runNodeScript(hookScriptPath, {
-    stdin: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'conv-only-session' }),
-    env: hookEnv,
-  });
-  assert.equal(preInv.code, 0);
+  const preInv = await runHookStreams({ hookEventName: 'PreInvocation', conversationId: 'conv-only-session' }, { env: hookEnv });
+  assert.equal(preInv, '{}\n');
   assert.equal(fs.existsSync(path.join(fixture.stateDir, 'state.lock')), false, 'hooks must be completely lock-free');
 
   for (const toolName of ['send', 'list_deliveries']) {
@@ -435,7 +432,7 @@ test('Chaos C2/H4 & Red-Team HIGH-1/HIGH-2: lock-free callers dir, atomic single
   // 3. 2 MiB stdin support in hooks/antigravity-caller.mjs (> 256 KiB JSON-escaped 60 KiB message!)
   const largeMessage = '\x01'.repeat(60_000); // JSON-escaped length = 360 KiB (> 256 KiB)
   const largeArgs = { app: 'claude', target_id: 'c-large', message: largeMessage, message_id: 'm-large' };
-  const largePayload = JSON.stringify({
+  const largePayload = {
     hookEventName: 'PreToolUse',
     conversationId: 'conv-large-payload',
     toolCall: {
@@ -443,11 +440,10 @@ test('Chaos C2/H4 & Red-Team HIGH-1/HIGH-2: lock-free callers dir, atomic single
       name: 'call_mcp_tool',
       args: { ServerName: 'multi-agent-bridge', ToolName: 'send', Arguments: largeArgs },
     },
-  });
-  assert.ok(Buffer.byteLength(largePayload, 'utf8') > 256 * 1024);
-  const largeHook = await runNodeScript(hookScriptPath, { args: ['--event=PreToolUse'], stdin: largePayload, env: hookEnv });
-  assert.equal(largeHook.code, 0);
-  assert.equal(largeHook.stdout, '');
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(largePayload)) > 256 * 1024);
+  const largeHook = await runHookStreams(largePayload, { args: ['--event=PreToolUse'], env: hookEnv });
+  assert.equal(largeHook, '');
   const resolvedLarge = await resolveAntigravityCaller({
     stateDir: fixture.stateDir,
     env: {},

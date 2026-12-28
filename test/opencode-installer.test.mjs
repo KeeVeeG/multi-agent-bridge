@@ -1596,19 +1596,23 @@ test('OpenCode R2 fixes: case-renamed dir remapping on case-sensitive FS, retrie
       return original(targetPath);
     });
 
-    await assert.rejects(
-      main(['--claude', '--opencode'], {
-        homeDir,
-        env: {},
-        log() {},
-        execute(app, args) {
-          if (app === 'claude' && args[1] === 'install') throw new Error('simulated fresh oc unlink order rollback');
-          return '[]';
-        },
-        liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
-      }),
-      error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
-    );
+    // Fail immediately after staging at the first OpenCode publication.
+    // Cross-client rollback is covered separately. This isolates unlink
+    // order from unrelated Claude staging and its Windows ACL processes.
+    let blockedSkill = false;
+    const unhookLink = hookFs('linkSync', original => (from, to) => {
+      if (to === path.join(configDir, 'skills', 'bridge', 'SKILL.md')) {
+        blockedSkill = true;
+        throw Object.assign(new Error('skill publication blocked'), { code: 'EACCES' });
+      }
+      return original(from, to);
+    });
+    await assert.rejects(main(['--opencode'], {
+      homeDir, env: {}, log() {},
+      execute() { assert.fail('unexpected client invocation'); },
+      liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
+    }), error => blockedSkill && /EACCES/.test(error.message) && !/Rollback could not finish/.test(error.message));
+    unhookLink();
     unhookUnlink();
     unhookRename();
 

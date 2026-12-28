@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -51,8 +52,10 @@ function claudeWindow(setup, { pid = process.pid, sessionId = randomUUID(), sock
 async function desktopApp(t, stateDir, contextId, { tools = [messageTool, listTool],
   threads = [{ id: 'live-task', kind: 'codex', hostId: 'local', title: 'Live task' }] } = {}) {
   const sent = [];
+  let lastRequestAt;
   const answer = (socket, id, result) => socket.write(encodeFrame({ jsonrpc: '2.0', id, result }));
   const app = await mockPipe(t, { framed: true, onMessage(message, socket) {
+    lastRequestAt = performance.now();
     if (message.method === 'tools/list') return answer(socket, message.id, { tools });
     if (message.params.tool === 'list_threads') {
       const listing = { threads };
@@ -62,7 +65,7 @@ async function desktopApp(t, stateDir, contextId, { tools = [messageTool, listTo
     answer(socket, message.id, { success: true, contentItems: [] });
   } });
   publishCodexHost({ stateDir, pipePath: app.pipePath, threadId: contextId });
-  return { ...app, sent: () => sent };
+  return { ...app, sent: () => sent, lastRequestAt: () => lastRequestAt };
 }
 
 /** Save a registration for a Desktop pipe that has since closed, as an earlier app launch leaves it. */
@@ -84,32 +87,50 @@ test('F02: a registration from an earlier Desktop launch beside the current one 
   const earlier = await earlierLaunch(t, setup.stateDir);
   assert.deepEqual((await getCodexHosts({ stateDir: setup.stateDir })).map(host => host.threadId), ['earlier-context', 'live-context'],
     'the closed pipe is the newest saved record, as after the field restart');
-  const started = performance.now();
-  const listed = await executeBridgeTool('list_conversations', { app: 'codex' }, setup.context);
+  // Measure arrival on the live pipe. The independent ACL and daemon
+  // checks can outlive the Desktop response by seconds on a busy machine.
+  const connections = t.mock.method(net, 'createConnection');
+  let desktopMs = 0;
+  const measure = async run => {
+    const started = performance.now();
+    const result = await run();
+    assert.ok(live.lastRequestAt() >= started, 'the live Desktop must have received this operation');
+    desktopMs += live.lastRequestAt() - started;
+    return result;
+  };
+  const listed = await measure(() => executeBridgeTool('list_conversations', { app: 'codex' }, setup.context));
   assert.deepEqual(listed.conversations.map(chat => [chat.id, chat.source]), [['live-task', 'desktop']]);
   assert.deepEqual(listed.warnings, []);
-  const sent = await sendCodex(setup, 'f02-live');
+  const sent = await measure(() => sendCodex(setup, 'f02-live'));
   assert.equal(sent.delivery.status, 'submitted');
   assert.deepEqual(live.sent().map(params => params.arguments.threadId), ['live-task']);
-  const report = await executeBridgeTool('bridge_doctor', {}, setup.context);
+  const report = await measure(() => executeBridgeTool('bridge_doctor', {}, setup.context));
   assert.equal(report.checks.find(check => check.name === 'codex_context').status, 'pass');
-  assert.ok(performance.now() - started < 5000, `took ${Math.round(performance.now() - started)} ms; the field calls took about 20 s`);
+  assert.equal(connections.mock.calls.filter(({ arguments: [endpoint] }) => endpoint === earlier).length, 0,
+    'the closed registration must be skipped without a connection attempt');
+  assert.ok(desktopMs < 5000, `Desktop routing took ${Math.round(desktopMs)} ms`);
   assert.doesNotMatch(JSON.stringify([listed, sent, report]), /ENOENT/);
   assert.ok(!JSON.stringify(report).includes(earlier));
 });
 
 test('F02: with only an earlier launch, or no registration at all, discovery and sends name that cause at once', native, async t => {
   const setup = await world(t);
+  // Use the supported no-daemon configuration. Cold proxy startup must
+  // not contribute to the budget for rejecting a closed Desktop pipe.
+  delete setup.context.daemon;
+  setup.context.env.MULTI_AGENT_BRIDGE_DAEMON = 'off';
   const inbox = await mockPipe(t);
   claudeWindow(setup, { socketPath: inbox.pipePath });
   await assert.rejects(sendCodex(setup, 'f02-none'), error => error.outcome.reason === 'route_unavailable' &&
     /No Codex Desktop registration is in this bridge’s state directory\. Open a Codex Desktop task with the bridge enabled, then retry\./.test(error.message));
   const earlier = await earlierLaunch(t, setup.stateDir);
+  const connections = t.mock.method(net, 'createConnection');
   const started = performance.now();
   const stale = /1 Codex Desktop endpoint is not present\. Open a Codex Desktop task with the bridge enabled; its bridge server registers the current endpoint when it starts\./;
   await assert.rejects(sendCodex(setup, 'f02-earlier'), error => error.outcome.reason === 'route_unavailable' &&
     stale.test(error.message) && !/ENOENT/.test(error.message) && !error.message.includes(earlier));
   await assert.rejects(executeBridgeTool('list_conversations', { app: 'codex' }, setup.context), error => stale.test(error.message));
+  assert.equal(connections.mock.calls.filter(({ arguments: [endpoint] }) => endpoint === earlier).length, 0);
   assert.ok(performance.now() - started < 5000, `took ${Math.round(performance.now() - started)} ms`);
   assert.deepEqual((await executeBridgeTool('list_deliveries', {}, setup.context)).deliveries, [], 'nothing was reserved');
 });

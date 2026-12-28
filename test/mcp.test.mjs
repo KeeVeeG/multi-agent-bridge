@@ -23,7 +23,9 @@ const fixtureStarts = { desktop: '133700000000000000', cli: '133700000000010000'
 let ownProcessStart;
 function nativeProcessStart(pid) {
   if (process.platform !== 'win32') return String(Date.now());
-  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToFileTimeUtc().ToString()`], { encoding: 'utf8', windowsHide: true });
+  const result = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+    `[Diagnostics.Process]::GetProcessById(${pid}).get_StartTime().ToFileTimeUtc().ToString()`],
+  { encoding: 'utf8', windowsHide: true, timeout: childWaitMs });
   const start = result.stdout?.trim();
   assert.ok(result.status === 0 && /^\d+$/.test(start ?? ''), 'Native fixture creation time was unavailable');
   return start;

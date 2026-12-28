@@ -11,7 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { readProcessStart, stopProcessProbe } from '../../lib/providers/claude/process.mjs';
 import { canonicalClaudeSocket } from '../../lib/providers/claude/sessions.mjs';
-import { encodeFrame, messageTool, mockPipe } from '../native-helpers.mjs';
+import { encodeFrame, messageTool, mockPipe, runHookStreams } from '../native-helpers.mjs';
 import { cleanBaseEnv } from '../fixture-env.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -390,7 +390,8 @@ function runHookSubprocess(payload, { env, cwd = repoRoot, args = [] }) {
     child.on('error', err => { clearTimeout(timer); reject(err); });
     child.once('close', code => {
       clearTimeout(timer);
-      resolve({ code, stdout });
+      if (code !== 0) reject(new Error('Hook subprocess failed'));
+      else resolve(stdout);
     });
     child.stdin.end(JSON.stringify(payload));
   });
@@ -403,7 +404,7 @@ async function fireCallMcpToolHook(h, {
   argumentsObj,
   toolCallId = `call_${crypto.randomUUID().slice(0, 12)}`,
 }) {
-  const res = await runHookSubprocess({
+  const output = await (h.runHook ?? runHookSubprocess)({
     hookEventName: 'PreToolUse',
     conversationId,
     toolCall: {
@@ -416,9 +417,7 @@ async function fireCallMcpToolHook(h, {
       },
     },
   }, { env: cleanBaseEnv(h.root, { MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir }), args: ['--event=PreToolUse'] });
-  assert.equal(res.code, 0);
-  assert.equal(res.stdout, '');
-  return res;
+  assert.equal(output, '');
 }
 
 /**
@@ -695,6 +694,9 @@ test('Scenario 1: Full 3-way ping-pong relay (Claude Code <-> Codex Desktop <-> 
 
 test('Scenario 2: 3 simultaneous parallel Antigravity conversations sharing one MCP process with call_mcp_tool disambiguation and fail-closed list_deliveries', async t => {
   const h = await createScenarioHarness(t);
+  // Keep the hook producer separate from the real, shared MCP child. Reuse
+  // this process so cold launches cannot age out pending correlation entries.
+  h.runHook = runHookStreams;
   const claude = await setupClaudeRegistry(h, { name: 'Claude Target S2' });
   const codex = await setupCodexDesktopPipe(h, { threadId: 'codex-s2-thread' });
   const hookEnv = cleanBaseEnv(h.root, { MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir });
@@ -723,15 +725,14 @@ test('Scenario 2: 3 simultaneous parallel Antigravity conversations sharing one 
     clientInfo: { name: 'antigravity-client', version: 'v1.0.0' },
   });
 
-  // SessionStart + PreInvocation for Conv A, Conv B, Conv C all within 1 second
+  // SessionStart + PreInvocation for Conv A, Conv B, Conv C
   const convA = 'ag-parallel-conv-A';
   const convB = 'ag-parallel-conv-B';
   const convC = 'ag-parallel-conv-C';
   for (const convId of [convA, convB, convC]) {
     for (const hookEventName of ['SessionStart', 'PreInvocation']) {
-      const res = await runHookSubprocess({ hookEventName, conversationId: convId, cwd: h.cwd }, { env: hookEnv });
-      assert.equal(res.code, 0);
-      assert.equal(res.stdout, '{}\n');
+      const output = await h.runHook({ hookEventName, conversationId: convId, cwd: h.cwd }, { env: hookEnv });
+      assert.equal(output, '{}\n');
     }
   }
 

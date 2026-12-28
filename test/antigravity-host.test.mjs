@@ -6973,9 +6973,9 @@ test('R13 C1 P1-1 / P2-1 / P2-2: getFromHostGroups headroom & failover, pickPrio
     });
     writeHostRegistry(dirBudget, [failFastHost.record, okHost.record]);
 
-    // 3a. With 4_000ms outer deadline: listBudgetFromSignal is ~3_000ms, host0 hostTimeoutMs is ~1_875ms,
-    //     so host0's body.budgetMs must be capped below hostTimeoutMs (~1_375ms, strictly < 1_875ms)!
-    const callBudget = startCall({ deadlineMs: 4_000 });
+    // 3a. With 6_000ms outer deadline: listBudgetFromSignal is ~5_000ms, host0 hostTimeoutMs is ~2_875ms,
+    //     so host0's body.budgetMs must be capped well below host1's outer list budget (~2_375ms vs ~5_000ms)!
+    const callBudget = startCall({ deadlineMs: 6_000 });
     try {
       await listAntigravityConversations({ stateDir: dirBudget, env: {}, limit: 15, signal: callBudget.signal });
     } finally {
@@ -6984,12 +6984,12 @@ test('R13 C1 P1-1 / P2-1 / P2-2: getFromHostGroups headroom & failover, pickPrio
     assert.equal(seenBodies0.length, 1);
     assert.equal(seenBodies1.length, 1);
     assert.ok(
-      seenBodies0[0].budgetMs >= 1_000 && seenBodies0[0].budgetMs <= 1_400,
-      `host0 budgetMs must be capped ~500ms below half-group hostTimeoutMs (~1375ms), got ${seenBodies0[0].budgetMs}`,
+      seenBodies0[0].budgetMs >= 1_000 && seenBodies0[0].budgetMs <= 2_400,
+      `host0 budgetMs must be capped below half-group hostTimeoutMs (1000..2400ms), got ${seenBodies0[0].budgetMs}`,
     );
     assert.ok(
-      seenBodies1[0].budgetMs >= 2_500 && seenBodies1[0].budgetMs <= 3_000,
-      `host1 budgetMs should stay bounded by outer list budget (~3000ms), got ${seenBodies1[0].budgetMs}`,
+      seenBodies1[0].budgetMs > seenBodies0[0].budgetMs + 500 && seenBodies1[0].budgetMs <= 5_000,
+      `host1 budgetMs should stay bounded by outer list budget and well above host0 (${seenBodies0[0].budgetMs}ms), got ${seenBodies1[0].budgetMs}`,
     );
 
     // 3b. With NO outer deadline and group.length === 2: host0 gets ~7_500ms timeout -> body.budgetMs capped at ~7_000ms!
@@ -7009,5 +7009,440 @@ test('R13 C1 P1-1 / P2-1 / P2-2: getFromHostGroups headroom & failover, pickPrio
     await listAntigravityConversations({ stateDir: dirSingleBudget, env: {}, limit: 15 });
     assert.equal(seenBodies1.length, 1);
     assert.equal(seenBodies1[0].budgetMs, undefined);
+  }
+});
+
+test('R14 C1 P1-1 / P2-1 / P2-2 / P2-3: probeHostsConcurrently headroom & deadlineSignal, single-host /list deadline, direct+sibling /list headroom, and direct-vs-sibling priority errors', async t => {
+  const fixture = await nativeFixture(t);
+
+  async function createMockPskHost(tRef, { lsKey, publishedAt, callerRoles = true, handler }) {
+    const generation = crypto.randomUUID();
+    const token = crypto.randomBytes(16).toString('hex');
+    const psk = Buffer.from(token, 'hex');
+    const sockets = new Set();
+    const server = https.createServer({
+      minVersion: 'TLSv1.2',
+      maxVersion: 'TLSv1.2',
+      ciphers: 'PSK-AES128-GCM-SHA256',
+      secureOptions: crypto.constants.SSL_OP_NO_TICKET,
+      pskCallback: (_sock, id) => (id === generation ? psk : null),
+    }, (req, res) => {
+      req.on('error', () => {});
+      res.on('error', () => {});
+      const chunks = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => {
+        let body = {};
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {}
+        handler(req, res, body);
+      });
+    });
+    server.on('connection', socket => {
+      sockets.add(socket);
+      socket.on('error', () => {});
+      socket.once('close', () => sockets.delete(socket));
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    tRef.after(async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise(resolve => server.close(resolve));
+    });
+    return {
+      record: {
+        schemaVersion: 1,
+        pid: process.pid,
+        port: server.address().port,
+        generation,
+        token,
+        publishedAt,
+        lsKey,
+        ...(callerRoles ? { callerRoles: true } : {}),
+      },
+      server,
+    };
+  }
+
+  function writeHostRegistry(stateDir, records) {
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const [primary, ...hosts] = records;
+    fs.writeFileSync(path.join(stateDir, 'antigravity-host.json'), JSON.stringify({ ...primary, hosts }));
+  }
+
+  async function closedLoopbackPort() {
+    const srv = http.createServer();
+    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+    await new Promise(resolve => srv.close(resolve));
+    return port;
+  }
+
+  async function withKeepAlive(fn) {
+    const keepAlive = setTimeout(() => {}, 5_000);
+    try {
+      return await fn();
+    } finally {
+      clearTimeout(keepAlive);
+    }
+  }
+
+  const baseTs = Date.now();
+
+  // 1. C1 P1-1: probeHostsConcurrently headroom + deadlineSignal
+  {
+    const lsAddrMatch = '127.0.0.1:48401';
+    const lsTokenMatch = 'csrf-r14-p1-match';
+    const sharedKey = computeLsKey(lsAddrMatch, lsTokenMatch);
+    const hungNewer = await createMockPskHost(t, {
+      lsKey: sharedKey,
+      publishedAt: baseTs + 2000,
+      handler: () => { /* intentionally hung */ },
+    });
+    const healthyOlder = await createMockPskHost(t, {
+      lsKey: sharedKey,
+      publishedAt: baseTs + 1000,
+      handler: (_req, res) => {
+        const payload = JSON.stringify({
+          ok: true,
+          lsReachable: true,
+          binaryAvailable: true,
+          callerRoles: true,
+          version: '2.0.0',
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+        res.end(payload);
+      },
+    });
+    const hungOther = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48402', 'csrf-r14-p1-other'),
+      publishedAt: baseTs + 1500,
+      handler: () => { /* intentionally hung */ },
+    });
+
+    // 1a. Multi-host probeAntigravityHost (hung newer + healthy older, 1_100ms deadline):
+    //     finishes with 250ms headroom so hung newer host never kills healthy older host.
+    const dirMultiProbe = path.join(fixture.root, 'r14-probe-multi');
+    writeHostRegistry(dirMultiProbe, [hungNewer.record, healthyOlder.record]);
+    await withKeepAlive(async () => {
+      const call = startCall({ deadlineMs: 1_100 });
+      const t0 = performance.now();
+      let probe;
+      try {
+        probe = await probeAntigravityHost({ stateDir: dirMultiProbe, env: {}, signal: call.signal });
+      } finally {
+        call.dispose();
+      }
+      const elapsed = performance.now() - t0;
+      assert.equal(call.signal.aborted, false, 'multi-host probeAntigravityHost must finish before outer deadline');
+      assert.equal(probe.reachable, true);
+      assert.equal(probe.mode, 'host');
+      assert.equal(probe.binaryAvailable, true);
+      assert.ok(elapsed < 1_080, `multi-host probe should complete with headroom, took ${Math.round(elapsed)}ms`);
+    });
+
+    // 1b. Multi-host findLiveAntigravityHostForLs (hung newer + healthy older on same lsKey, 1_100ms deadline):
+    //     returns the healthy older host before outer deadline.
+    await withKeepAlive(async () => {
+      const call = startCall({ deadlineMs: 1_100 });
+      let found;
+      try {
+        found = await findLiveAntigravityHostForLs({
+          stateDir: dirMultiProbe,
+          lsAddress: lsAddrMatch,
+          csrfToken: lsTokenMatch,
+          signal: call.signal,
+        });
+      } finally {
+        call.dispose();
+      }
+      assert.equal(call.signal.aborted, false, 'multi-host findLiveAntigravityHostForLs must finish before outer deadline');
+      assert.equal(found?.generation, healthyOlder.record.generation);
+    });
+
+    // 1c. Single-host probeAntigravityHost (750ms deadline > 500ms):
+    //     signalBinds === true (zero local timer) -> exact BRIDGE_DEADLINE, not route_unverified!
+    const dirSingleProbe = path.join(fixture.root, 'r14-probe-single');
+    writeHostRegistry(dirSingleProbe, [hungNewer.record]);
+    await withKeepAlive(async () => {
+      const call = startCall({ deadlineMs: 750 });
+      try {
+        await assert.rejects(
+          probeAntigravityHost({ stateDir: dirSingleProbe, env: {}, signal: call.signal }),
+          err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+          'single-host probeAntigravityHost must preserve exact BRIDGE_DEADLINE',
+        );
+      } finally {
+        call.dispose();
+      }
+    });
+
+    // 1d. Multi-host probeAntigravityHost with tight deadline (<= 500ms):
+    //     signalBinds === true -> exact BRIDGE_DEADLINE.
+    const dirBothHung = path.join(fixture.root, 'r14-probe-both-hung');
+    writeHostRegistry(dirBothHung, [hungNewer.record, hungOther.record]);
+    await withKeepAlive(async () => {
+      const call = startCall({ deadlineMs: 250 });
+      try {
+        await assert.rejects(
+          probeAntigravityHost({ stateDir: dirBothHung, env: {}, signal: call.signal }),
+          err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+          'tight-deadline multi-host probe must preserve exact BRIDGE_DEADLINE',
+        );
+      } finally {
+        call.dispose();
+      }
+    });
+  }
+
+  // 2. C1 P2-1: listFromHostGroups single-host /list preserves exact BRIDGE_DEADLINE (> 500ms) while multi-group still slices.
+  {
+    const hungHost = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48410', 'csrf-r14-p21-hung'),
+      publishedAt: baseTs + 2000,
+      handler: () => { /* intentionally hung */ },
+    });
+    const okHost = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48411', 'csrf-r14-p21-ok'),
+      publishedAt: baseTs + 1000,
+      handler: (_req, res) => {
+        const payload = JSON.stringify({
+          ok: true,
+          result: {
+            conversations: [{ conversation_id: 'conv-r14-ok', title: 'Healthy Sibling', status: 'idle', updated_at: '2026-12-28T12:00:00Z' }],
+            warnings: [],
+          },
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+        res.end(payload);
+      },
+    });
+
+    // 2a. Single-host /list with 750ms deadline hits exact BRIDGE_DEADLINE (not premature route_unverified 250ms early).
+    const dirSingleList = path.join(fixture.root, 'r14-list-single');
+    writeHostRegistry(dirSingleList, [hungHost.record]);
+    await withKeepAlive(async () => {
+      const call = startCall({ deadlineMs: 750 });
+      try {
+        await assert.rejects(
+          listAntigravityConversations({ stateDir: dirSingleList, env: {}, limit: 10, signal: call.signal }),
+          err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+          'single-host /list must hit exact BRIDGE_DEADLINE instead of premature route_unverified',
+        );
+      } finally {
+        call.dispose();
+      }
+    });
+
+    // 2b. Multi-group /list with 1_100ms deadline still slices budget and returns healthy older group.
+    const dirMultiList = path.join(fixture.root, 'r14-list-multi');
+    writeHostRegistry(dirMultiList, [hungHost.record, okHost.record]);
+    await withKeepAlive(async () => {
+      const call = startCall({ deadlineMs: 1_100 });
+      let listed;
+      try {
+        listed = await listAntigravityConversations({ stateDir: dirMultiList, env: {}, limit: 10, signal: call.signal });
+      } finally {
+        call.dispose();
+      }
+      assert.equal(call.signal.aborted, false, 'multi-group /list must finish with headroom');
+      assert.deepEqual(listed.conversations.map(c => c.conversation_id), ['conv-r14-ok']);
+    });
+  }
+
+  // 3. C1 P2-2: listAntigravityConversations caps direct LS timeout below rem when otherGroups.length > 0 and 500 < rem <= 1250.
+  {
+    const hungDirectSockets = new Set();
+    const hungDirectLs = http.createServer((_req, _res) => { /* intentionally hung */ });
+    hungDirectLs.on('connection', sock => {
+      hungDirectSockets.add(sock);
+      sock.on('error', () => {});
+      sock.once('close', () => hungDirectSockets.delete(sock));
+    });
+    await new Promise(resolve => hungDirectLs.listen(0, '127.0.0.1', resolve));
+    t.after(async () => {
+      for (const sock of hungDirectSockets) sock.destroy();
+      await new Promise(resolve => hungDirectLs.close(resolve));
+    });
+    const hungDirectAddr = `127.0.0.1:${hungDirectLs.address().port}`;
+
+    const healthySibling = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48420', 'csrf-r14-p22-sib'),
+      publishedAt: baseTs + 1000,
+      handler: (_req, res) => {
+        const payload = JSON.stringify({
+          ok: true,
+          result: {
+            conversations: [{ conversation_id: 'conv-r14-sib-p22', title: 'Sibling Survived', status: 'idle', updated_at: '2026-12-28T12:00:00Z' }],
+            warnings: [],
+          },
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+        res.end(payload);
+      },
+    });
+    const dirDirectSibList = path.join(fixture.root, 'r14-direct-sib-list');
+    writeHostRegistry(dirDirectSibList, [healthySibling.record]);
+
+    // With 950ms deadline (500 < rem <= 1250), listBudgetFromSignal() returns 1_000ms > 950ms,
+    // so capping directTimeoutMs to rem - 250ms lets hung direct LS fail softly while healthy sibling succeeds!
+    await withKeepAlive(async () => {
+      const call = startCall({ deadlineMs: 950 });
+      let listed;
+      try {
+        listed = await listAntigravityConversations({
+          stateDir: dirDirectSibList,
+          env: { ANTIGRAVITY_LS_ADDRESS: hungDirectAddr, ANTIGRAVITY_CSRF_TOKEN: 'csrf-r14-p22-direct' },
+          limit: 10,
+          signal: call.signal,
+        });
+      } finally {
+        call.dispose();
+      }
+      assert.equal(call.signal.aborted, false, 'hung direct LS in 500<rem<=1250 window must not kill healthy sibling host');
+      assert.deepEqual(listed.conversations.map(c => c.conversation_id), ['conv-r14-sib-p22']);
+      assert.ok(listed.warnings.some(w => /Direct Antigravity Language Server environment was unreachable/i.test(w)));
+    });
+  }
+
+  // 4. C1 P2-3: pickPriorityError between direct LS and sibling hosts in listFromHostGroups & resolveWithDirectLs.
+  {
+    const deadPort = await closedLoopbackPort();
+    const deadDirectAddr = `127.0.0.1:${deadPort}`;
+    const deadSibRec = (publishedAt, lsKey) => ({
+      schemaVersion: 1,
+      pid: process.pid,
+      port: deadPort,
+      generation: crypto.randomUUID(),
+      token: crypto.randomBytes(16).toString('hex'),
+      publishedAt,
+      lsKey,
+      callerRoles: true,
+    });
+
+    const ls401 = http.createServer((req, res) => {
+      req.resume();
+      req.once('end', () => {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'unauthenticated' }));
+      });
+    });
+    await new Promise(resolve => ls401.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => ls401.close(resolve)));
+    const ls401Addr = `127.0.0.1:${ls401.address().port}`;
+
+    const ls404 = http.createServer((req, res) => {
+      req.resume();
+      req.once('end', () => {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'not_found' }));
+      });
+    });
+    await new Promise(resolve => ls404.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => ls404.close(resolve)));
+    const ls404Addr = `127.0.0.1:${ls404.address().port}`;
+
+    const host403 = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48430', 'csrf-r14-403'),
+      publishedAt: baseTs + 1000,
+      handler: (_req, res) => {
+        const payload = JSON.stringify({ ok: false, reason: 'access_denied', message: 'Sibling denied.', deliveryUnknown: false });
+        res.writeHead(403, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+        res.end(payload);
+      },
+    });
+    const hostProto = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48431', 'csrf-r14-proto'),
+      publishedAt: baseTs + 1000,
+      handler: (_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html>not-json</html>');
+      },
+    });
+    const hostNotFound = await createMockPskHost(t, {
+      lsKey: computeLsKey('127.0.0.1:48432', 'csrf-r14-notfound'),
+      publishedAt: baseTs + 1000,
+      handler: (_req, res) => {
+        const payload = JSON.stringify({ ok: false, reason: 'target_unavailable', message: 'Not found.', deliveryUnknown: false, notFound: true });
+        res.writeHead(404, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) });
+        res.end(payload);
+      },
+    });
+
+    // 4a. listFromHostGroups: dead direct LS (route_unavailable) + sibling host returning access_denied -> throws access_denied!
+    const dirListDeadDirectSib403 = path.join(fixture.root, 'r14-p23-list-dead-direct-sib403');
+    writeHostRegistry(dirListDeadDirectSib403, [host403.record]);
+    await assert.rejects(
+      listAntigravityConversations({
+        stateDir: dirListDeadDirectSib403,
+        env: { ANTIGRAVITY_LS_ADDRESS: deadDirectAddr, ANTIGRAVITY_CSRF_TOKEN: 'csrf-r14-dead-direct' },
+        limit: 10,
+      }),
+      err => err?.reason === 'access_denied',
+      'listFromHostGroups must prefer specific sibling access_denied over dead direct route_unavailable',
+    );
+
+    // 4b. listFromHostGroups: direct LS access_denied + sibling protocol_incompatible -> direct wins specific-tier tie!
+    const dirListDirect401SibProto = path.join(fixture.root, 'r14-p23-list-direct401-sibproto');
+    writeHostRegistry(dirListDirect401SibProto, [hostProto.record]);
+    await assert.rejects(
+      listAntigravityConversations({
+        stateDir: dirListDirect401SibProto,
+        env: { ANTIGRAVITY_LS_ADDRESS: ls401Addr, ANTIGRAVITY_CSRF_TOKEN: 'csrf-r14-401' },
+        limit: 10,
+      }),
+      err => err?.reason === 'access_denied',
+      'listFromHostGroups must keep direct specific error on tie with sibling specific error',
+    );
+
+    // 4c. resolveWithDirectLs: direct LS access_denied + dead sibling host (route_unavailable) -> throws direct access_denied!
+    const dirResolveDirect401DeadSib = path.join(fixture.root, 'r14-p23-resolve-direct401-deadsib');
+    writeHostRegistry(dirResolveDirect401DeadSib, [deadSibRec(baseTs + 1000, computeLsKey('127.0.0.1:48433', 'csrf-r14-deadsib1'))]);
+    await assert.rejects(
+      getAntigravityConversation({
+        stateDir: dirResolveDirect401DeadSib,
+        env: { ANTIGRAVITY_LS_ADDRESS: ls401Addr, ANTIGRAVITY_CSRF_TOKEN: 'csrf-r14-401' },
+        conversationId: 'conv-r14-p23-c',
+      }),
+      err => err?.reason === 'access_denied',
+      'resolveWithDirectLs must preserve direct access_denied over dead sibling route_unavailable',
+    );
+
+    // 4d. resolveWithDirectLs: dead direct LS (route_unavailable) + sibling host protocol_incompatible -> throws protocol_incompatible!
+    const dirResolveDeadDirectSibProto = path.join(fixture.root, 'r14-p23-resolve-deaddirect-sibproto');
+    writeHostRegistry(dirResolveDeadDirectSibProto, [hostProto.record]);
+    await assert.rejects(
+      getAntigravityConversation({
+        stateDir: dirResolveDeadDirectSibProto,
+        env: { ANTIGRAVITY_LS_ADDRESS: deadDirectAddr, ANTIGRAVITY_CSRF_TOKEN: 'csrf-r14-dead-direct2' },
+        conversationId: 'conv-r14-p23-d',
+      }),
+      err => err?.reason === 'protocol_incompatible',
+      'resolveWithDirectLs must prefer sibling protocol_incompatible over dead direct route_unavailable',
+    );
+
+    // 4e. resolveWithDirectLs: direct LS target_unavailable + dead sibling host (route_unavailable) -> throws route_unavailable!
+    const dirResolve404DeadSib = path.join(fixture.root, 'r14-p23-resolve-404-deadsib');
+    writeHostRegistry(dirResolve404DeadSib, [deadSibRec(baseTs + 1000, computeLsKey('127.0.0.1:48434', 'csrf-r14-deadsib2'))]);
+    await assert.rejects(
+      getAntigravityConversation({
+        stateDir: dirResolve404DeadSib,
+        env: { ANTIGRAVITY_LS_ADDRESS: ls404Addr, ANTIGRAVITY_CSRF_TOKEN: 'csrf-r14-404' },
+        conversationId: 'conv-r14-p23-e',
+      }),
+      err => err?.reason === 'route_unavailable',
+      'resolveWithDirectLs must throw sibling route_unavailable when direct returned target_unavailable',
+    );
+
+    // 4f. resolveWithDirectLs: dead direct LS (route_unavailable) + sibling target_unavailable -> throws target_unavailable with viaSharedHost: true!
+    const dirResolveDeadDirectSib404 = path.join(fixture.root, 'r14-p23-resolve-deaddirect-sib404');
+    writeHostRegistry(dirResolveDeadDirectSib404, [hostNotFound.record]);
+    await assert.rejects(
+      getAntigravityConversation({
+        stateDir: dirResolveDeadDirectSib404,
+        env: { ANTIGRAVITY_LS_ADDRESS: deadDirectAddr, ANTIGRAVITY_CSRF_TOKEN: 'csrf-r14-dead-direct3' },
+        conversationId: 'conv-r14-p23-f',
+      }),
+      err => err?.reason === 'target_unavailable' && err?.viaSharedHost === true,
+      'resolveWithDirectLs must throw shared-host target_unavailable with viaSharedHost when direct is unreachable',
+    );
   }
 });

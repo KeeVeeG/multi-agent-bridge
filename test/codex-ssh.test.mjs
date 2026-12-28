@@ -1034,30 +1034,35 @@ test('R13 C4-P1-1 & C4-P2-1: SshRpc binding-deadline timer handling and sendSshC
 
   // 1. C4-P1-1: Binding call signal (remainingMs(signal) <= timeoutMs) skips arming SshRpc.timer and lets BRIDGE_DEADLINE win.
   await t.test('binding deadline skips SshRpc.timer and closes safely with timer === null', async sub => {
-    const call = startCall({ deadlineMs: 80 });
-    sub.after(() => call.dispose());
-    setCallPhase(call.signal, 'route');
+    const keepAlive = realSetTimeout(() => {}, 5_000);
+    try {
+      const call = startCall({ deadlineMs: 80 });
+      sub.after(() => call.dispose());
+      setCallPhase(call.signal, 'route');
 
-    const sshTimers = [];
-    let capture = true;
-    sub.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
-      if (capture) sshTimers.push(delay);
-      return realSetTimeout(fn, delay, ...rest);
-    });
+      const sshTimers = [];
+      let capture = true;
+      sub.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+        if (capture) sshTimers.push(delay);
+        return realSetTimeout(fn, delay, ...rest);
+      });
 
-    const fixture = sshFixture({ silent: true });
-    await assert.rejects(
-      listCodexChats({
-        sshHostAlias: 'codex-test-host',
-        signal: call.signal,
-        spawnImpl: fixture.spawnImpl,
-        timeoutMs: 1_000,
-      }),
-      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
-    );
-    capture = false;
-    assert.equal(sshTimers.includes(1_000), false, `binding signal must not arm 1000 ms SshRpc.timer; saw ${JSON.stringify(sshTimers)}`);
-    assert.equal(sshTimers.some(ms => ms >= 900 && ms <= 1_001), false, `unexpected SshRpc timer delay: ${JSON.stringify(sshTimers)}`);
+      const fixture = sshFixture({ silent: true });
+      await assert.rejects(
+        listCodexChats({
+          sshHostAlias: 'codex-test-host',
+          signal: call.signal,
+          spawnImpl: fixture.spawnImpl,
+          timeoutMs: 1_000,
+        }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
+      );
+      capture = false;
+      assert.equal(sshTimers.includes(1_000), false, `binding signal must not arm 1000 ms SshRpc.timer; saw ${JSON.stringify(sshTimers)}`);
+      assert.equal(sshTimers.some(ms => ms >= 900 && ms <= 1_001), false, `unexpected SshRpc timer delay: ${JSON.stringify(sshTimers)}`);
+    } finally {
+      realClearTimeout(keepAlive);
+    }
   });
 
   // 2. C4-P1-1: Non-binding SshRpc.timer ceils fractional remaining delay and checks throwIfStopped(signal) before timeoutError().

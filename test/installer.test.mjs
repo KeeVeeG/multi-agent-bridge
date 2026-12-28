@@ -2299,3 +2299,340 @@ test('R13 C10 P2-2: privateBackupFolder retries partial marker unlink and delete
     assert.equal(fs.readFileSync(strayFile, 'utf8'), 'keep-stray');
   }
 });
+
+test('R14 C10 P2-1: writeTextAtomic rechecks backup dir and temporary/backup links before write, publish, promotion, and cleanup retries', t => {
+  const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+  const createPathLink = (outsideDir, outsideFile, linkPath) => {
+    if (process.platform === 'win32') fs.symlinkSync(outsideDir, linkPath, 'junction');
+    else fs.symlinkSync(outsideFile, linkPath, 'file');
+  };
+
+  // 1. checkBackupDir() right after privateBackupFolder aborts if backup dir became a symlink/junction before writeTemporaryNoFollow.
+  {
+    const { homeDir } = fixture(t);
+    const parentDir = path.join(homeDir, 'r14-p2-1-after-private');
+    const target = path.join(parentDir, 'config.json');
+    const backupDir = path.join(parentDir, '.multi-agent-bridge-backups');
+    const markerPath = path.join(backupDir, '.bridge-installed');
+    const outsideDir = path.join(homeDir, 'outside-after-private');
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const origOpen = fs.openSync;
+    let markerSeenCount = 0;
+    let swapped = false;
+    let tmpOpens = 0;
+    fs.openSync = (file, ...args) => {
+      if (path.basename(String(file)).startsWith('config.json.tmp-')) tmpOpens++;
+      return origOpen(file, ...args);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { ok: true }, {
+          expectedPrevious: null,
+          checkParent() {
+            if (!swapped && fs.existsSync(markerPath) && ++markerSeenCount === 2) {
+              swapped = true;
+              fs.renameSync(backupDir, path.join(homeDir, 'relocated-after-private'));
+              fs.symlinkSync(outsideDir, backupDir, dirLinkType);
+            }
+          },
+        }),
+        /Refusing to replace a symbolic link\./,
+      );
+    } finally {
+      fs.openSync = origOpen;
+    }
+    assert.equal(swapped, true);
+    assert.equal(tmpOpens, 0, 'checkBackupDir right after privateBackupFolder must abort before writeTemporaryNoFollow');
+    assert.deepEqual(fs.readdirSync(outsideDir), []);
+    assert.equal(fs.existsSync(target), false);
+  }
+
+  // 2a. checkBackupDir() before fs.writeFileSync(temporaryBackup, ...) aborts if backup dir became a link after writeTemporaryNoFollow.
+  {
+    const { homeDir } = fixture(t);
+    const parentDir = path.join(homeDir, 'r14-p2-1-before-prev-dir');
+    const target = path.join(parentDir, 'config.json');
+    const backupDir = path.join(parentDir, '.multi-agent-bridge-backups');
+    const outsideDir = path.join(homeDir, 'outside-before-prev-dir');
+    fs.mkdirSync(parentDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(target, '{"v":1}\n');
+
+    const origOpen = fs.openSync;
+    const origClose = fs.closeSync;
+    const origWrite = fs.writeFileSync;
+    let tmpFd = null;
+    let swapped = false;
+    let prevWrites = 0;
+    fs.openSync = (file, ...args) => {
+      const fd = origOpen(file, ...args);
+      if (path.basename(String(file)).startsWith('config.json.tmp-')) tmpFd = fd;
+      return fd;
+    };
+    fs.closeSync = fd => {
+      const res = origClose(fd);
+      if (fd === tmpFd && !swapped) {
+        swapped = true;
+        fs.renameSync(backupDir, path.join(homeDir, 'relocated-before-prev-dir'));
+        fs.symlinkSync(outsideDir, backupDir, dirLinkType);
+      }
+      return res;
+    };
+    fs.writeFileSync = (file, ...args) => {
+      if (typeof file === 'string' && file.endsWith('.prev')) prevWrites++;
+      return origWrite(file, ...args);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { v: 2 }, { expectedPrevious: '{"v":1}\n' }),
+        /Refusing to replace a symbolic link\./,
+      );
+    } finally {
+      fs.openSync = origOpen;
+      fs.closeSync = origClose;
+      fs.writeFileSync = origWrite;
+    }
+    assert.equal(swapped, true);
+    assert.equal(prevWrites, 0, 'checkBackupDir must abort before writing temporaryBackup');
+    assert.deepEqual(fs.readdirSync(outsideDir), []);
+    assert.equal(fs.readFileSync(target, 'utf8'), '{"v":1}\n');
+  }
+
+  // 2b. refuseLink(temporaryBackup) before fs.writeFileSync(temporaryBackup, ...) and refuseLink(file) in finally both refuse a symlink at temporaryBackup.
+  {
+    const { homeDir } = fixture(t);
+    const parentDir = path.join(homeDir, 'r14-p2-1-before-prev-file');
+    const target = path.join(parentDir, 'config.json');
+    const outsideDir = path.join(homeDir, 'outside-before-prev-file');
+    const outsideFile = path.join(outsideDir, 'sentinel.txt');
+    fs.mkdirSync(parentDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(outsideFile, 'keep-sentinel');
+    fs.writeFileSync(target, '{"v":1}\n');
+
+    const origOpen = fs.openSync;
+    const origClose = fs.closeSync;
+    const origWrite = fs.writeFileSync;
+    const origUnlink = fs.unlinkSync;
+    let tmpFd = null;
+    let tmpPath = null;
+    let swapped = false;
+    let prevWrites = 0;
+    let prevUnlinks = 0;
+    fs.openSync = (file, ...args) => {
+      const fd = origOpen(file, ...args);
+      if (path.basename(String(file)).startsWith('config.json.tmp-')) {
+        tmpFd = fd;
+        tmpPath = String(file);
+      }
+      return fd;
+    };
+    fs.closeSync = fd => {
+      const res = origClose(fd);
+      if (fd === tmpFd && !swapped) {
+        swapped = true;
+        createPathLink(outsideDir, outsideFile, `${tmpPath}.prev`);
+      }
+      return res;
+    };
+    fs.writeFileSync = (file, ...args) => {
+      if (typeof file === 'string' && file.endsWith('.prev')) prevWrites++;
+      return origWrite(file, ...args);
+    };
+    fs.unlinkSync = file => {
+      if (String(file).endsWith('.prev')) prevUnlinks++;
+      return origUnlink(file);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { v: 2 }, { expectedPrevious: '{"v":1}\n' }),
+        /Refusing to replace a symbolic link\./,
+      );
+    } finally {
+      fs.openSync = origOpen;
+      fs.closeSync = origClose;
+      fs.writeFileSync = origWrite;
+      fs.unlinkSync = origUnlink;
+    }
+    assert.equal(swapped, true);
+    assert.equal(prevWrites, 0, 'refuseLink(temporaryBackup) must abort before fs.writeFileSync(temporaryBackup)');
+    assert.equal(prevUnlinks, 0, 'finally refuseLink(file) must not unlink symlinked temporaryBackup');
+    assert.equal(fs.readFileSync(outsideFile, 'utf8'), 'keep-sentinel');
+    assert.equal(fs.readFileSync(target, 'utf8'), '{"v":1}\n');
+  }
+
+  // 3a. Publish retryOnSharingError aborts via refuseLink(dir) if backup dir becomes a link between linkSync retries.
+  {
+    const { homeDir } = fixture(t);
+    const parentDir = path.join(homeDir, 'r14-p2-1-publish-dir-link');
+    const target = path.join(parentDir, 'config.json');
+    const backupDir = path.join(parentDir, '.multi-agent-bridge-backups');
+    const outsideDir = path.join(homeDir, 'outside-publish-dir');
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const origLink = fs.linkSync;
+    let linkAttempts = 0;
+    fs.linkSync = (src, dst) => {
+      if (path.resolve(String(dst)) === path.resolve(target)) {
+        linkAttempts++;
+        if (linkAttempts === 1) {
+          fs.renameSync(backupDir, path.join(homeDir, 'relocated-publish-dir'));
+          fs.symlinkSync(outsideDir, backupDir, dirLinkType);
+          throw Object.assign(new Error('transient link EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return origLink(src, dst);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { v: 1 }, { expectedPrevious: null, retryOptions: { enabled: true, timeoutMs: 500 } }),
+        /Refusing to replace a symbolic link\./,
+      );
+    } finally {
+      fs.linkSync = origLink;
+    }
+    assert.equal(linkAttempts, 1, 'publish retry must abort before second linkSync when backup dir becomes a link');
+    assert.equal(fs.existsSync(target), false);
+    assert.deepEqual(fs.readdirSync(outsideDir), []);
+  }
+
+  // 3b. Publish retryOnSharingError aborts via refuseLink(temporary) if temporary becomes a link between renameSync retries.
+  {
+    const { homeDir } = fixture(t);
+    const parentDir = path.join(homeDir, 'r14-p2-1-publish-tmp-link');
+    const target = path.join(parentDir, 'config.json');
+    const outsideDir = path.join(homeDir, 'outside-publish-tmp');
+    const outsideFile = path.join(outsideDir, 'decoy.json');
+    fs.mkdirSync(parentDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(outsideFile, '{"decoy":true}\n');
+    fs.writeFileSync(target, '{"v":1}\n');
+
+    const origRename = fs.renameSync;
+    let renameAttempts = 0;
+    fs.renameSync = (src, dst) => {
+      if (path.resolve(String(dst)) === path.resolve(target)) {
+        renameAttempts++;
+        if (renameAttempts === 1) {
+          origRename(src, path.join(homeDir, 'relocated-publish-tmp'));
+          createPathLink(outsideDir, outsideFile, String(src));
+          throw Object.assign(new Error('transient rename EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return origRename(src, dst);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { v: 2 }, { expectedPrevious: '{"v":1}\n', retryOptions: { enabled: true, timeoutMs: 500 } }),
+        /Refusing to replace a symbolic link\./,
+      );
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(renameAttempts, 1, 'publish retry must abort before second renameSync when temporary becomes a link');
+    assert.equal(fs.readFileSync(target, 'utf8'), '{"v":1}\n');
+  }
+
+  // 4a & 4b. Backup-promotion retryOnSharingError aborts via checkBackupDir() (dir swap) and refuseLink(temporaryBackup) (file swap).
+  for (const kind of ['dir', 'temporaryBackup']) {
+    const { homeDir } = fixture(t);
+    const parentDir = path.join(homeDir, `r14-p2-1-promote-${kind}`);
+    const target = path.join(parentDir, 'config.json');
+    const backupDir = path.join(parentDir, '.multi-agent-bridge-backups');
+    const backup = path.join(backupDir, 'config.json.previous');
+    const outsideDir = path.join(homeDir, `outside-promote-${kind}`);
+    const outsidePrev = path.join(outsideDir, 'config.json.previous');
+    fs.mkdirSync(parentDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(outsidePrev, 'keep-outside-backup\n');
+    fs.writeFileSync(target, '{"v":1}\n');
+
+    const origRename = fs.renameSync;
+    let promoAttempts = 0;
+    fs.renameSync = (src, dst) => {
+      if (path.resolve(String(dst)) === path.resolve(backup)) {
+        promoAttempts++;
+        if (promoAttempts === 1) {
+          if (kind === 'dir') {
+            origRename(backupDir, path.join(homeDir, `relocated-promote-${kind}`));
+            fs.symlinkSync(outsideDir, backupDir, dirLinkType);
+          } else {
+            origRename(src, path.join(homeDir, `relocated-promote-${kind}`));
+            createPathLink(outsideDir, outsidePrev, String(src));
+          }
+          throw Object.assign(new Error('transient promote EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return origRename(src, dst);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { v: 2 }, { expectedPrevious: '{"v":1}\n', retryOptions: { enabled: true, timeoutMs: 500 } }),
+        /Refusing to replace a symbolic link\./,
+      );
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(promoAttempts, 1, `backup promotion (${kind}) must abort before retry 2`);
+    assert.equal(fs.readFileSync(outsidePrev, 'utf8'), 'keep-outside-backup\n');
+  }
+
+  // 5a & 5b. finally cleanup retryOnSharingError aborts via checkBackupDir() (dir swap) and refuseLink(file) (file swap) without unlinking outside decoy.
+  for (const kind of ['dir', 'file']) {
+    const { homeDir } = fixture(t);
+    const parentDir = path.join(homeDir, `r14-p2-1-finally-${kind}`);
+    const target = path.join(parentDir, 'config.json');
+    const backupDir = path.join(parentDir, '.multi-agent-bridge-backups');
+    const outsideDir = path.join(homeDir, `outside-finally-${kind}`);
+    fs.mkdirSync(parentDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(target, '{"v":1}\n');
+
+    const origRename = fs.renameSync;
+    const origUnlink = fs.unlinkSync;
+    let unlinkAttempts = 0;
+    let outsideSentinel = null;
+    let swappedLinkPath = null;
+    fs.renameSync = (src, dst) => {
+      if (path.resolve(String(dst)) === path.resolve(target)) {
+        throw Object.assign(new Error('forced publish EIO'), { code: 'EIO' });
+      }
+      return origRename(src, dst);
+    };
+    fs.unlinkSync = file => {
+      const base = path.basename(String(file));
+      if (base.startsWith('config.json.tmp-') && !base.endsWith('.prev')) {
+        unlinkAttempts++;
+        if (unlinkAttempts === 1) {
+          outsideSentinel = path.join(outsideDir, base);
+          fs.writeFileSync(outsideSentinel, 'keep-outside-cleanup-sentinel');
+          if (kind === 'dir') {
+            origRename(backupDir, path.join(homeDir, `relocated-finally-${kind}`));
+            fs.symlinkSync(outsideDir, backupDir, dirLinkType);
+          } else {
+            swappedLinkPath = String(file);
+            origRename(file, path.join(homeDir, `relocated-finally-${kind}`));
+            createPathLink(outsideDir, outsideSentinel, swappedLinkPath);
+          }
+          throw Object.assign(new Error('transient finally unlink EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return origUnlink(file);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { v: 2 }, { expectedPrevious: '{"v":1}\n', retryOptions: { enabled: true, timeoutMs: 500 } }),
+        err => err?.code === 'EIO',
+      );
+    } finally {
+      fs.renameSync = origRename;
+      fs.unlinkSync = origUnlink;
+    }
+    assert.equal(unlinkAttempts, 1, `finally cleanup (${kind}) must abort before retry 2`);
+    assert.ok(outsideSentinel && fs.readFileSync(outsideSentinel, 'utf8') === 'keep-outside-cleanup-sentinel');
+    if (swappedLinkPath) {
+      assert.equal(fs.lstatSync(swappedLinkPath).isSymbolicLink(), true, 'symlinked temporary file must not be unlinked on retry');
+    }
+  }
+});

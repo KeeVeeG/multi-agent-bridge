@@ -2219,7 +2219,7 @@ test('R13 [C5 P2-1]: probeClaudeInbox omits local timeout when deadlineBinding a
   {
     let now = 10_000;
     const nowMock = t.mock.method(performance, 'now', () => now);
-    const call = startCall({ deadlineMs: 50.4, startedAt: now });
+    const call = startCall({ deadlineMs: 250.4, startedAt: now });
     const origSetTimeout = globalThis.setTimeout;
     const probeDelays = [];
     const connectMock = t.mock.method(net, 'connect', () => Object.assign(new EventEmitter(), { destroy() {} }));
@@ -2228,15 +2228,18 @@ test('R13 [C5 P2-1]: probeClaudeInbox omits local timeout when deadlineBinding a
       return origSetTimeout(fn, delay, ...rest);
     });
     syncBuiltinESMExports();
+    const keepAlive = origSetTimeout(() => {}, 5_000);
     try {
       const probing = probeClaudeInbox({ socketPath: pipePath, signal: call.signal, timeoutMs: 1000 });
-      assert.deepEqual(probeDelays, [], 'deadlineBinding probeClaudeInbox must not arm a competing local timeout');
-      now += 60;
-      await assert.rejects(
+      const rejected = assert.rejects(
         probing,
         err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
       );
+      assert.deepEqual(probeDelays, [], 'deadlineBinding probeClaudeInbox must not arm a competing local timeout');
+      now += 300;
+      await rejected;
     } finally {
+      clearTimeout(keepAlive);
       timeoutMock.mock.restore();
       connectMock.mock.restore();
       syncBuiltinESMExports();
@@ -2441,5 +2444,83 @@ test('R13 [C7 P2-3]: verifyClaudeProcess, readProcessStart, and WindowsProcessHe
       syncBuiltinESMExports();
       stopProcessProbe();
     }
+  }
+});
+
+test('R14 [C5 P2-1]: verifiedClaudeSessions breaks with diagnostic budget message on early BRIDGE_DEADLINE abort while remainingMs(budget.signal) > 0', {
+  skip: !['win32', 'darwin'].includes(process.platform) && 'Native Claude process identity supports Windows and macOS.',
+}, async t => {
+  const fixture = await nativeFixture(t);
+  const registryDir = path.join(fixture.root, 'sessions');
+  fs.mkdirSync(registryDir, { recursive: true });
+
+  const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
+  const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+  const keyStartField = process.platform === 'win32' ? 'procStartFt' : 'procStart';
+  const mkSocket = tag => process.platform === 'win32'
+    ? `\\\\.\\pipe\\LOCAL\\r14-vcs-${tag}-${randomUUID().replaceAll('-', '')}`
+    : `/tmp/r14-vcs-${tag}-${randomUUID().slice(0, 8)}.sock`;
+
+  const writeSession = (pid, sessionId, socketPath, statusUpdatedAt, name) => {
+    fs.writeFileSync(path.join(registryDir, `${pid}.json`), JSON.stringify({
+      pid,
+      sessionId,
+      entrypoint: 'cli',
+      procStart,
+      pidDomain,
+      messagingSocketPath: socketPath,
+      cwd: fixture.cwd,
+      name,
+      status: 'idle',
+      statusUpdatedAt,
+    }));
+    const keyHash = createHash('sha256').update(canonicalClaudeSocket(socketPath)).digest('hex');
+    fs.writeFileSync(path.join(registryDir, `${pid}.${keyHash}.key`), JSON.stringify({
+      peerToken: '5'.repeat(32),
+      [keyStartField]: procStart,
+      pidDomain,
+    }));
+  };
+
+  writeSession(process.pid, randomUUID(), mkSocket('first'), 5000, 'First hung session');
+  writeSession(process.ppid, randomUUID(), mkSocket('second'), 1000, 'Second unchecked session');
+
+  let now = 60_000;
+  const nowMock = t.mock.method(performance, 'now', () => now);
+  let probeCalls = 0;
+  const probe = async () => {
+    probeCalls++;
+    return { start: procStart };
+  };
+  const connectTargets = [];
+  let onConnect;
+  const connected = new Promise(resolve => { onConnect = resolve; });
+  const connectMock = t.mock.method(net, 'connect', opts => {
+    connectTargets.push(opts?.path);
+    onConnect?.();
+    return Object.assign(new EventEmitter(), { destroy() {} });
+  });
+  syncBuiltinESMExports();
+  const keepAlive = setTimeout(() => {}, 5_000);
+  try {
+    const listing = verifiedClaudeSessions({ registryDir, probe, budgetMs: 250.4 });
+    await Promise.race([connected, listing]);
+    assert.equal(connectTargets.length, 1);
+    // Keep remainingMs(budget.signal) at +1.4ms > 0 when budget's 251ms timer fires.
+    now += 249;
+    const result = await listing;
+    assert.deepEqual(result.sessions, []);
+    assert.deepEqual(result.issues, [{ source: 'claude', reason: 'target_unverified' }]);
+    assert.equal(
+      result.details.target_unverified,
+      'Some Claude inboxes were not checked within the diagnostic time budget. Availability is inconclusive.',
+    );
+    assert.equal(probeCalls, 1, 'early BRIDGE_DEADLINE abort must stop verifiedClaudeSessions before probing a second group');
+    assert.equal(connectTargets.length, 1);
+  } finally {
+    clearTimeout(keepAlive);
+    connectMock.mock.restore();
+    syncBuiltinESMExports();
+    nowMock.mock.restore();
   }
 });

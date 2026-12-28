@@ -145,8 +145,10 @@ const registryReadChecks = {
   },
 };
 
-function readRegularJson(file, maxBytes, { retry = true, budgetMs = REGISTRY_RETRY_MS, onRetryElapsed } = {}) {
-  const effectiveBudgetMs = retry && Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : 0;
+function readRegularJson(file, maxBytes, { retry = true, budgetMs = REGISTRY_RETRY_MS, signal, onRetryElapsed } = {}) {
+  const baseBudget = retry && Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : 0;
+  const signalBudget = signal?.aborted ? 0 : Math.max(0, remainingMs(signal));
+  const effectiveBudgetMs = Math.min(baseBudget, signalBudget);
   const startedAt = effectiveBudgetMs > 0 ? performance.now() : 0;
   const hardUntil = effectiveBudgetMs > 0 ? startedAt + effectiveBudgetMs : 0;
   let attempts = 0;
@@ -169,7 +171,7 @@ function readRegularJson(file, maxBytes, { retry = true, budgetMs = REGISTRY_RET
           validate: registryReadChecks.validate,
         });
       } catch (error) {
-        if (!retry || effectiveBudgetMs <= 0 || attempts >= REGISTRY_MAX_ATTEMPTS) {
+        if (!retry || effectiveBudgetMs <= 0 || signal?.aborted || attempts >= REGISTRY_MAX_ATTEMPTS) {
           if (error?.retryPhase) delete error.retryPhase;
           throw error;
         }
@@ -235,20 +237,24 @@ function ineligibility(record, pid) {
   return null;
 }
 
-function nativeRecords(directory, onUnreadable) {
+function nativeRecords(directory, onUnreadable, { budgetMs = REGISTRY_RETRY_MS, signal } = {}) {
   const records = [];
   let names;
   try { names = fs.readdirSync(directory); } catch (error) { throw registryReadError(error); }
-  let retryBudgetMs = REGISTRY_RETRY_MS;
+  const cap = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : REGISTRY_RETRY_MS;
+  let retryBudgetMs = Math.min(cap, signal?.aborted ? 0 : Math.max(0, remainingMs(signal)));
   const consumeBudget = ms => { retryBudgetMs = Math.max(0, retryBudgetMs - ms); };
   for (const filename of names) {
+    if (signal?.aborted || remainingMs(signal) <= 0) break;
     const match = /^([1-9][0-9]*)\.json$/.exec(filename);
     if (!match) continue;
+    const fileBudgetMs = Math.min(retryBudgetMs, Math.max(0, remainingMs(signal)));
     let record;
     try {
       record = readRegularJson(join(directory, filename), 65_536, {
-        retry: retryBudgetMs > 0,
-        budgetMs: retryBudgetMs,
+        retry: fileBudgetMs > 0,
+        budgetMs: fileBudgetMs,
+        signal,
         onRetryElapsed: consumeBudget,
       });
     } catch (error) {
@@ -368,12 +374,12 @@ async function proveProcess(record, role, { signal, probe }) {
 
 /** Read the inbox key and confirm the registration did not change meanwhile. Synchronous and
  * sub-millisecond, so it can run immediately before an authenticated write. */
-function readEndpoint(directory, record, role, changedMessage) {
+function readEndpoint(directory, record, role, changedMessage, { signal } = {}) {
   const socketPath = canonicalLocalSocket(record.messagingSocketPath);
   const keyHash = createHash('sha256').update(socketPath).digest('hex');
   let key;
   const keyReason = role === 'caller' ? 'caller_invalid' : 'target_unavailable';
-  try { key = readRegularJson(join(directory, `${record.pid}.${keyHash}.key`), 4096); } catch (error) {
+  try { key = readRegularJson(join(directory, `${record.pid}.${keyHash}.key`), 4096, { signal }); } catch (error) {
     if (['EACCES', 'EPERM'].includes(error.code)) throw failure('Access to the selected Claude inbox key was denied. Check authorization.', 'access_denied');
     throw error.code === 'ENOENT'
       ? failure('The chosen Claude session has published no inbox key. Check its Peer address in /status.', keyReason)
@@ -386,7 +392,7 @@ function readEndpoint(directory, record, role, changedMessage) {
     throw failure('Claude inbox key does not match the selected session process.', role === 'caller' ? 'caller_invalid' : 'target_changed');
   }
   // Catch a restart or registry replacement that occurred during the key read.
-  const reread = knownRecord(directory, record.pid);
+  const reread = knownRecord(directory, record.pid, { signal });
   if (reread.problem === 'denied') throw failure('Access to the Claude registration was denied. Check authorization.', 'access_denied');
   if (['unreadable', 'metadata', 'pid'].includes(reread.problem)) throw failure('Could not verify the Claude registration on reread. Check access and retry.', role === 'caller' ? 'caller_unverified' : 'target_unverified');
   const current = reread.record;
@@ -413,7 +419,8 @@ export async function resolveClaudeSession(sessionId, { registryDir, signal, pro
   const records = nativeRecords(directory, error => {
     if (['EPERM', 'EACCES'].includes(error?.code)) denied = true;
     else unreadable = true;
-  }).filter(record => record.sessionId === sessionId);
+  }, { signal }).filter(record => record.sessionId === sessionId);
+  throwIfStopped(signal);
   if (!records.length && denied) throw failure('Access to a Claude registration was denied. Check authorization before selecting a recipient.', 'access_denied');
   if (!records.length && unreadable) throw failure('Some Claude registrations could not be read. Check access to the session registry before selecting this conversation.', 'state_unavailable');
   return selectEndpoint(directory, records, { signal, probe, connect: records.length > 1 });
@@ -428,14 +435,14 @@ async function selectEndpoint(directory, records, { signal, probe, connect, skip
       let endpoint = known && sameSessionIdentity(record, known) ? known : undefined;
       if (!endpoint) {
         await proveProcess(record, 'target', { signal, probe });
-        endpoint = readEndpoint(directory, record, 'target', 'Claude session changed while resolving its inbox. Select its current conversation and retry.');
+        endpoint = readEndpoint(directory, record, 'target', 'Claude session changed while resolving its inbox. Select its current conversation and retry.', { signal });
       }
       if (connect) await probeClaudeInbox({ socketPath: endpoint.socketPath, signal, timeoutMs: 1000 });
       return endpoint;
     } catch (error) {
       if (signal?.aborted && signal.reason?.code !== 'BRIDGE_DEADLINE') throwIfStopped(signal);
       const partial = ['target_unverified', 'target_busy', 'identity_check_unavailable'];
-      if (remainingMs(signal) <= 0) throw failure('Could not verify all windows of the selected conversation in time.', 'target_unverified');
+      if (remainingMs(signal) <= 0 || signal?.reason?.code === 'BRIDGE_DEADLINE') throw failure('Could not verify all windows of the selected conversation in time.', 'target_unverified');
       if (
         !first ||
         error.reason === 'target_unverified' ||
@@ -462,7 +469,10 @@ export async function verifiedClaudeSessions({ registryDir, signal, probe, skipP
   };
   try {
     directory = registryLocation(registryDir);
-    records = nativeRecords(directory, () => issue('state_unavailable', 'Some Claude registrations could not be read. Check access to the session registry.'));
+    records = nativeRecords(directory, () => issue('state_unavailable', 'Some Claude registrations could not be read. Check access to the session registry.'), {
+      budgetMs: Math.min(REGISTRY_RETRY_MS, Math.max(0, budgetMs)),
+      signal,
+    });
   } catch (error) {
     const known = registryReadError(error);
     issue(known.reason, known.message);
@@ -486,7 +496,10 @@ export async function verifiedClaudeSessions({ registryDir, signal, probe, skipP
         if (firstOnly) break;
       } catch (error) {
         throwIfStopped(signal);
-        if (error.code === 'BRIDGE_DEADLINE' || remainingMs(budget.signal) <= 0) { issue('target_unverified','Some Claude inboxes were not checked within the diagnostic time budget. Availability is inconclusive.'); break; }
+        if (error.code === 'BRIDGE_DEADLINE' || remainingMs(budget.signal) <= 0 || budget.signal?.reason?.code === 'BRIDGE_DEADLINE') {
+          issue('target_unverified', 'Some Claude inboxes were not checked within the diagnostic time budget. Availability is inconclusive.');
+          break;
+        }
         issue(error.reason ?? 'target_unverified', error.message);
       }
     }
@@ -504,12 +517,13 @@ async function verifyResolvedSession(resolved, { socketPath, token, sessionId },
   if (canonicalLocalSocket(socketPath) !== expected.socketPath || token !== expected.token || sessionId !== expected.sessionId) {
     throw failure('Claude destination differs from the selected session. Select its current conversation and retry.', 'invalid_argument');
   }
-  const { record, problem } = knownRecord(resolved.directory, expected.pid);
+  const { record, problem } = knownRecord(resolved.directory, expected.pid, { signal });
+  throwIfStopped(signal);
   if (problem === 'denied') throw failure('Access to the Claude registration was denied. Check authorization.', 'access_denied');
   if (['unreadable', 'metadata', 'pid'].includes(problem)) throw failure('Could not verify the selected Claude registration before writing. Check access and retry.', 'target_unverified');
   if (!record || !sameSessionIdentity(record, expected)) throw failure(DESTINATION_CHANGED, 'target_changed');
   await proveProcess(record, 'target', { signal, probe });
-  const current = readEndpoint(resolved.directory, record, 'target', DESTINATION_CHANGED);
+  const current = readEndpoint(resolved.directory, record, 'target', DESTINATION_CHANGED, { signal });
   if (!sameSessionIdentity(current, expected) || current.token !== expected.token) throw failure(DESTINATION_CHANGED, 'target_changed');
 }
 
@@ -558,7 +572,8 @@ export async function resolveClaudeCaller({ registryDir, parentPid = process.ppi
     throw failure('Claude caller has no valid direct parent process. Reload the bridge from the intended Claude Code session.', 'caller_invalid');
   }
   // The caller is its own parent process, even when its conversation is also open in another window.
-  const { record, problem } = knownRecord(directory, parentPid);
+  const { record, problem } = knownRecord(directory, parentPid, { signal });
+  throwIfStopped(signal);
   if (!record) {
     const safeProblem = typeof problem === 'string' && Object.hasOwn(CALLER_PROBLEMS, problem) ? problem : 'missing';
     const reason = problem === 'denied' ? 'access_denied' : 'caller_invalid';
@@ -570,7 +585,15 @@ export async function resolveClaudeCaller({ registryDir, parentPid = process.ppi
     throw failure('The messaging socket exported to this bridge does not match the Claude Code conversation that started it. Reload the bridge MCP server in this conversation.', 'caller_invalid');
   }
   await proveProcess(record, 'caller', { signal, probe });
-  return readEndpoint(directory, record, 'caller', 'Claude caller changed while resolving its identity. Reload the bridge in that Claude Code session.');
+  let endpoint;
+  try {
+    endpoint = readEndpoint(directory, record, 'caller', 'Claude caller changed while resolving its identity. Reload the bridge in that Claude Code session.', { signal });
+  } catch (error) {
+    throwIfStopped(signal);
+    throw error;
+  }
+  throwIfStopped(signal);
+  return endpoint;
 }
 
 /** The conversation currently registered for this bridge's parent, read without any process check.

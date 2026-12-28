@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
-import { startCall } from '../lib/call-time.mjs';
+import { CallDeadlineError, remainingMs, startCall } from '../lib/call-time.mjs';
 import { canonicalClaudeSocket, discoverClaudeSessions, resolveClaudeCaller, resolveClaudeSession, sendToClaude } from '../lib/providers/claude/sessions.mjs';
 import { createClaudeModInbox } from '../lib/providers/claude/mod-inbox.mjs';
 import { mockPipe, nativeFixture } from './native-helpers.mjs';
@@ -379,12 +379,15 @@ test('R13 [C5 P2-1]: selectEndpoint passes timeoutMs:1000 so tight call deadline
 
   let now = 50_000;
   const nowMock = t.mock.method(performance, 'now', () => now);
-  const call = startCall({ deadlineMs: 50.4, startedAt: now });
+  const call = startCall({ deadlineMs: 250.4, startedAt: now });
   const origSetTimeout = globalThis.setTimeout;
   const probeDelays = [];
   const connectTargets = [];
+  let onConnect;
+  const connected = new Promise(resolve => { onConnect = resolve; });
   const connectMock = t.mock.method(net, 'connect', opts => {
     connectTargets.push(opts?.path);
+    onConnect?.();
     return Object.assign(new EventEmitter(), { destroy() {} });
   });
   const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
@@ -392,27 +395,177 @@ test('R13 [C5 P2-1]: selectEndpoint passes timeoutMs:1000 so tight call deadline
     return origSetTimeout(fn, delay, ...rest);
   });
   syncBuiltinESMExports();
+  const keepAlive = origSetTimeout(() => {}, 5_000);
   try {
     const resolving = resolveClaudeSession(setup.record.sessionId, {
       registryDir: setup.registryDir,
       probe: setup.probe,
       signal: call.signal,
     });
-    // Wait until selectEndpoint enters probeClaudeInbox for the newer window.
-    await new Promise(resolve => origSetTimeout(resolve, 15));
-    assert.equal(connectTargets.length, 1);
-    assert.deepEqual(probeDelays, [], `probeClaudeInbox must omit local timeout when deadlineBinding; saw ${JSON.stringify(probeDelays)}`);
-    now += 60;
-    await assert.rejects(
+    const rejected = assert.rejects(
       resolving,
       err => err.reason === 'target_unverified' && /in time/.test(err.message),
     );
+    await Promise.race([connected, rejected.then(() => {}, () => {})]);
+    assert.equal(connectTargets.length, 1);
+    assert.deepEqual(probeDelays, [], `probeClaudeInbox must omit local timeout when deadlineBinding; saw ${JSON.stringify(probeDelays)}`);
+    now += 300;
+    await rejected;
     assert.equal(connectTargets.length, 1, 'deadline expiry must stop selectEndpoint before probing a second window');
   } finally {
+    clearTimeout(keepAlive);
     timeoutMock.mock.restore();
     connectMock.mock.restore();
     syncBuiltinESMExports();
     call.dispose();
     nowMock.mock.restore();
+  }
+});
+
+test('R14 [C5 P2-1]: selectEndpoint converts early BRIDGE_DEADLINE abort (remainingMs > 0) into target_unverified without probing a second window', nativeIdentityOnly, async t => {
+  const setup = await fixture(t);
+  const otherSocket = socketName();
+  const other = {
+    ...setup.record,
+    pid: process.ppid,
+    entrypoint: 'claude-desktop',
+    procStart: otherStart,
+    messagingSocketPath: otherSocket,
+    statusUpdatedAt: 5000,
+    name: 'Newer hung window',
+  };
+  setup.starts.set(other.pid, otherStart);
+  setup.rewrite({ statusUpdatedAt: 1000 });
+  const otherKey = `${other.pid}.${createHash('sha256').update(canonicalClaudeSocket(otherSocket)).digest('hex')}.key`;
+  fs.writeFileSync(path.join(setup.registryDir, otherKey), JSON.stringify({
+    ...setup.key,
+    peerToken: '3'.repeat(32),
+    [keyStartField]: otherStart,
+  }));
+  fs.writeFileSync(path.join(setup.registryDir, `${other.pid}.json`), JSON.stringify(other));
+
+  let now = 60_000;
+  const nowMock = t.mock.method(performance, 'now', () => now);
+  const call = startCall({ deadlineMs: 250.4, startedAt: now });
+  const connectTargets = [];
+  let onConnect;
+  const connected = new Promise(resolve => { onConnect = resolve; });
+  const connectMock = t.mock.method(net, 'connect', opts => {
+    connectTargets.push(opts?.path);
+    onConnect?.();
+    return Object.assign(new EventEmitter(), { destroy() {} });
+  });
+  syncBuiltinESMExports();
+  const keepAlive = setTimeout(() => {}, 5_000);
+  try {
+    const resolving = resolveClaudeSession(setup.record.sessionId, {
+      registryDir: setup.registryDir,
+      probe: setup.probe,
+      signal: call.signal,
+    });
+    const rejected = assert.rejects(
+      resolving,
+      err => err.reason === 'target_unverified' && /Could not verify all windows/.test(err.message),
+    );
+    await Promise.race([connected, rejected.then(() => {}, () => {})]);
+    assert.equal(connectTargets.length, 1);
+    // Advance clock to 1.4ms before deadline so startCall's timer fires while remainingMs(signal) > 0.
+    now += 249;
+    await rejected;
+    assert.equal(call.signal.aborted, true);
+    assert.equal(call.signal.reason?.code, 'BRIDGE_DEADLINE');
+    assert.ok(remainingMs(call.signal) > 0, 'test must observe remainingMs > 0 at early timer fire');
+    assert.equal(connectTargets.length, 1, 'early BRIDGE_DEADLINE abort must stop selectEndpoint before probing a second window');
+  } finally {
+    clearTimeout(keepAlive);
+    connectMock.mock.restore();
+    syncBuiltinESMExports();
+    call.dispose();
+    nowMock.mock.restore();
+  }
+});
+
+test('R14 [C5 P2-2]: resolveClaudeSession and resolveClaudeCaller cap Atomics.wait registry retries to remainingMs(signal) and throw CallDeadlineError', async t => {
+  const setup = await fixture(t);
+
+  // 1. resolveClaudeSession (nativeRecords) caps retries at remainingMs(signal) and throws CallDeadlineError instead of state_unavailable.
+  {
+    let now = 70_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 35.4, startedAt: now });
+    const origOpen = fs.openSync;
+    const waitDurations = [];
+    const openMock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+      if (file === setup.recordPath) {
+        throw Object.assign(new Error('persistent registry lock'), { code: 'EBUSY' });
+      }
+      return origOpen.call(fs, file, ...rest);
+    });
+    const waitMock = t.mock.method(Atomics, 'wait', (_arr, _idx, _val, timeout) => {
+      waitDurations.push(timeout);
+      now += timeout;
+      return 'timed-out';
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        resolveClaudeSession(setup.record.sessionId, {
+          registryDir: setup.registryDir,
+          probe: () => assert.fail('must not probe after registry retry exhausts deadline'),
+          signal: call.signal,
+        }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+      const totalWait = waitDurations.reduce((sum, ms) => sum + ms, 0);
+      assert.ok(waitDurations.length > 0 && totalWait <= 40,
+        `nativeRecords retries must stay within tight deadline (35.4ms), waited ${totalWait}ms (${JSON.stringify(waitDurations)})`);
+    } finally {
+      waitMock.mock.restore();
+      openMock.mock.restore();
+      syncBuiltinESMExports();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 2. resolveClaudeCaller (knownRecord) caps retries at remainingMs(signal) and throws CallDeadlineError instead of caller_invalid.
+  {
+    let now = 80_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 35.4, startedAt: now });
+    const origOpen = fs.openSync;
+    const waitDurations = [];
+    const openMock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+      if (file === setup.recordPath) {
+        throw Object.assign(new Error('persistent caller registry lock'), { code: 'EBUSY' });
+      }
+      return origOpen.call(fs, file, ...rest);
+    });
+    const waitMock = t.mock.method(Atomics, 'wait', (_arr, _idx, _val, timeout) => {
+      waitDurations.push(timeout);
+      now += timeout;
+      return 'timed-out';
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        resolveClaudeCaller({
+          registryDir: setup.registryDir,
+          parentPid: process.pid,
+          probe: () => assert.fail('must not probe after caller registry retry exhausts deadline'),
+          signal: call.signal,
+        }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+      const totalWait = waitDurations.reduce((sum, ms) => sum + ms, 0);
+      assert.ok(waitDurations.length > 0 && totalWait <= 40,
+        `knownRecord retries must stay within tight deadline (35.4ms), waited ${totalWait}ms (${JSON.stringify(waitDurations)})`);
+    } finally {
+      waitMock.mock.restore();
+      openMock.mock.restore();
+      syncBuiltinESMExports();
+      call.dispose();
+      nowMock.mock.restore();
+    }
   }
 });

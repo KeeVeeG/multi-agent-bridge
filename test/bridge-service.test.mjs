@@ -7,7 +7,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
-import { deadlineOf, remainingMs, startCall } from '../lib/call-time.mjs';
+import { callPhaseOf, CallDeadlineError, deadlineOf, linkCallSignal, remainingMs, setCallPhase, startCall, throwIfStopped } from '../lib/call-time.mjs';
 import { readDiagnosticEvents, resetDiagnosticsCache } from '../lib/diagnostics.mjs';
 import { manualLedgerPaths, manualRecordKey } from '../lib/manual-ledger.mjs';
 import { testing as manualTesting } from '../lib/manual-service.mjs';
@@ -532,6 +532,12 @@ test('R13 C8-P2-1: bridgeDoctor links directly to binding outer signal without c
     const keepAlive = setTimeout(() => {}, 5_000);
     const outer = startCall({ deadlineMs: 80 });
     let observedSignal = null;
+    const origSetTimeout = globalThis.setTimeout;
+    let competingTimers = 0;
+    t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (Number.isFinite(delay) && delay < 1_000) competingTimers++;
+      return origSetTimeout(fn, delay, ...rest);
+    });
     try {
       await assert.rejects(
         executeBridgeTool('bridge_doctor', {}, {
@@ -551,9 +557,12 @@ test('R13 C8-P2-1: bridgeDoctor links directly to binding outer signal without c
         }),
         err => err?.code === 'BRIDGE_DEADLINE' && err?.reason === 'deadline' && err?.phase === 'caller',
       );
-      assert.equal(observedSignal, outer.signal, 'binding outer signal must be passed directly to caller verification without a competing startCall timer');
+      assert.notEqual(observedSignal, outer.signal, 'binding outer signal should be linked via linkCallSignal so doctorAbort cancels it cleanly');
       assert.equal(deadlineOf(observedSignal), deadlineOf(outer.signal));
+      assert.equal(observedSignal?.aborted, true);
+      assert.equal(competingTimers, 0, 'binding outer signal must not create a competing startCall timer');
     } finally {
+      globalThis.setTimeout.mock?.restore();
       outer.dispose();
       clearTimeout(keepAlive);
     }
@@ -583,6 +592,7 @@ test('R13 C8-P2-1: bridgeDoctor links directly to binding outer signal without c
         },
       });
       assert.notEqual(observedSignal, outer.signal, 'strictly shorter caller sub-budget creates a dedicated sub-signal');
+      assert.ok(deadlineOf(observedSignal) < deadlineOf(outer.signal), 'strictly shorter caller sub-budget must have a strictly earlier deadline');
       assert.equal(observedSignal?.aborted, true);
       assert.equal(outer.signal.aborted, false);
       assert.deepEqual(report.issues.find(i => i.check === 'caller'), {
@@ -625,8 +635,10 @@ test('R13 C8-P2-1: bridgeDoctor links directly to binding outer signal without c
         }),
         err => err?.code === 'BRIDGE_DEADLINE' && err?.reason === 'deadline',
       );
-      assert.equal(agSignal, outer.signal, 'binding outer signal must link directly to Antigravity doctor without competing timer');
-      assert.equal(ocSignal, outer.signal, 'binding outer signal must link directly to OpenCode doctor without competing timer');
+      assert.notEqual(agSignal, outer.signal, 'binding outer signal links through doctorAbort for Antigravity doctor');
+      assert.notEqual(ocSignal, outer.signal, 'binding outer signal links through doctorAbort for OpenCode doctor');
+      assert.equal(deadlineOf(agSignal), deadlineOf(outer.signal), 'binding outer signal must preserve outer deadline on Antigravity doctor without competing timer');
+      assert.equal(deadlineOf(ocSignal), deadlineOf(outer.signal), 'binding outer signal must preserve outer deadline on OpenCode doctor without competing timer');
       assert.equal(agSignal?.aborted, true);
       assert.equal(ocSignal?.aborted, true);
     } finally {
@@ -658,6 +670,7 @@ test('R13 C8-P2-1: bridgeDoctor links directly to binding outer signal without c
         },
       });
       assert.notEqual(agSignal, outer.signal, 'strictly shorter sub-budget creates a dedicated sub-signal');
+      assert.ok(deadlineOf(agSignal) < deadlineOf(outer.signal), 'strictly shorter sub-budget must have a strictly earlier deadline');
       assert.equal(agSignal?.aborted, true);
       assert.equal(outer.signal.aborted, false);
       assert.deepEqual(report.issues.find(i => i.check === 'antigravity_host'), {
@@ -837,4 +850,233 @@ test('R13 C8-P2-3: bridgeDoctor strips trailing "; retry..." clause from non-out
   assert.equal(hostLock.status, 'warning');
   assert.equal(hostLock.detail, 'The lock changed while it was inspected.');
   assert.doesNotMatch(hostLock.detail, /\bretry\b/i, 'non-outbound doctor check detail must contain zero repair verbs');
+});
+
+// ---------------------------------------------------------------------------
+// [R14 C8 P2-1] linkCallSignal (timerless) + bridgeDoctor !sub sibling cancellation
+// ---------------------------------------------------------------------------
+
+test('R14 C8-P2-1: linkCallSignal preserves call metadata with zero timers and forwards parent/cancel aborts cleanly', t => {
+  const outer = startCall({ deadlineMs: 5_000 });
+  const cancel = new AbortController();
+  const origSetTimeout = globalThis.setTimeout;
+  const spy = t.mock.method(globalThis, 'setTimeout', (...args) => origSetTimeout(...args));
+  try {
+    setCallPhase(outer.signal, 'caller');
+    const linked = linkCallSignal(outer.signal, cancel.signal);
+    assert.equal(spy.mock.callCount(), 0, 'linkCallSignal must not schedule any setTimeout');
+    assert.notEqual(linked.signal, outer.signal);
+    assert.equal(deadlineOf(linked.signal), deadlineOf(outer.signal));
+    assert.ok(Math.abs(remainingMs(linked.signal) - remainingMs(outer.signal)) < 5);
+    assert.equal(callPhaseOf(linked.signal), 'caller');
+
+    setCallPhase(linked.signal, 'route');
+    assert.equal(callPhaseOf(outer.signal), 'route');
+    assert.equal(callPhaseOf(linked.signal), 'route');
+
+    // Cancel signal aborts linked signal immediately without aborting parent.
+    const cancelReason = new CallDeadlineError(outer.signal);
+    cancel.abort(cancelReason);
+    assert.equal(linked.signal.aborted, true);
+    assert.equal(linked.signal.reason, cancelReason);
+    assert.equal(outer.signal.aborted, false);
+    assert.throws(() => throwIfStopped(linked.signal), err => err?.code === 'BRIDGE_DEADLINE' && err?.phase === 'route');
+    linked.dispose();
+
+    // dispose() removes listeners so subsequent parent/cancel aborts do not abort the disposed signal.
+    const cancel2 = new AbortController();
+    const disposedLink = linkCallSignal(outer.signal, cancel2.signal);
+    disposedLink.dispose();
+    cancel2.abort();
+    assert.equal(disposedLink.signal.aborted, false);
+
+    // Already-aborted cancel signal aborts synchronously.
+    const alreadyAborted = linkCallSignal(outer.signal, cancel2.signal);
+    assert.equal(alreadyAborted.signal.aborted, true);
+    alreadyAborted.dispose();
+
+    // Parent abort forwards parent reason immediately.
+    const cancel3 = new AbortController();
+    const parentLink = linkCallSignal(outer.signal, cancel3.signal);
+    const parentReason = new CallDeadlineError(outer.signal);
+    outer.cancel(parentReason);
+    assert.equal(parentLink.signal.aborted, true);
+    assert.equal(parentLink.signal.reason, parentReason);
+    parentLink.dispose();
+  } finally {
+    spy.mock.restore();
+    outer.dispose();
+  }
+});
+
+test('R14 C8-P2-1: monotonic outer deadline expiry during bridgeDoctor aborts !sub sibling probes and kills spawned sibling child processes immediately', async t => {
+  // 1. Monotonic outer expiry in one !sub provider aborts hanging !sub Antigravity probe and kills spawned !sub SSH child BEFORE outer timer fires.
+  {
+    const fixture = await nativeFixture(t);
+    const keepAlive = setTimeout(() => {}, 5_000);
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    const outer = startCall({ deadlineMs: 250 });
+
+    let sshSpawnCount = 0;
+    const sshKilledSignals = [];
+    let markSshStarted;
+    const sshStarted = new Promise(resolve => { markSshStarted = resolve; });
+    const hangingSshSpawn = () => {
+      sshSpawnCount++;
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = sig => {
+        sshKilledSignals.push(sig ?? 'SIGTERM');
+        return true;
+      };
+      markSshStarted();
+      return child;
+    };
+
+    let agSignal = null;
+    let agAbortCount = 0;
+    let markAgStarted;
+    const agStarted = new Promise(resolve => { markAgStarted = resolve; });
+    let ocSignal = null;
+
+    try {
+      await assert.rejects(
+        executeBridgeTool('bridge_doctor', {}, {
+          platform: 'darwin',
+          stateDir: fixture.stateDir,
+          registryDir: path.join(fixture.root, 'absent-registry'),
+          parentPid: 2_147_483_647,
+          signal: outer.signal,
+          sshSpawn: hangingSshSpawn,
+          env: {
+            MULTI_AGENT_BRIDGE_DAEMON: 'off',
+            MULTI_AGENT_BRIDGE_SSH_HOST: 'codex-win-host',
+          },
+          doctorBudgets: {
+            callerMs: 20_000,
+            codexMs: 55_000,
+            claudeMs: 55_000,
+            antigravityMs: 10_000,
+            opencodeMs: 10_000,
+          },
+          antigravity: {
+            probe({ signal }) {
+              agSignal = signal;
+              signal.addEventListener('abort', () => { agAbortCount++; }, { once: true });
+              markAgStarted();
+              return new Promise(() => {});
+            },
+          },
+          opencode: {
+            async probe({ signal }) {
+              ocSignal = signal;
+              await Promise.all([sshStarted, agStarted]);
+              // Advance monotonically past outer.signal's deadline before outer's setTimeout callback fires.
+              const waitMs = Math.max(1, Math.ceil(remainingMs(outer.signal)) + 15);
+              Atomics.wait(sleepBuf, 0, 0, waitMs);
+              return { reachable: false, reason: 'route_unavailable', detail: 'OpenCode local service is unavailable.' };
+            },
+          },
+        }),
+        err => err?.code === 'BRIDGE_DEADLINE' && err?.reason === 'deadline',
+      );
+      assert.equal(outer.signal.aborted, false, 'outer timer must not have fired yet; monotonic expiry + doctorAbort must drive cancellation');
+      assert.equal(deadlineOf(agSignal), deadlineOf(outer.signal));
+      assert.equal(deadlineOf(ocSignal), deadlineOf(outer.signal));
+      assert.equal(agSignal?.aborted, true, '!sub sibling Antigravity probe must abort immediately when bridgeDoctor exits on monotonic outer deadline expiry');
+      assert.equal(agSignal?.reason?.code, 'BRIDGE_DEADLINE');
+      assert.equal(agAbortCount, 1);
+      assert.equal(sshSpawnCount, 1);
+      assert.ok(sshKilledSignals.includes('SIGTERM'), `expected spawned !sub SSH child to be killed immediately with SIGTERM, got: ${JSON.stringify(sshKilledSignals)}`);
+    } finally {
+      outer.dispose();
+      clearTimeout(keepAlive);
+    }
+  }
+
+  // 2. !sub BRIDGE_DEADLINE in callerBudget or runProviderDoctor rethrows BRIDGE_DEADLINE cleanly instead of fabricating warnings.
+  {
+    const fixture = await nativeFixture(t);
+    const keepAlive = setTimeout(() => {}, 5_000);
+    const outer = startCall({ deadlineMs: 500 });
+    try {
+      await assert.rejects(
+        executeBridgeTool('bridge_doctor', {}, {
+          stateDir: fixture.stateDir,
+          registryDir: path.join(fixture.root, 'absent-registry'),
+          opencodeClient: true,
+          metadata: { [OPENCODE_META_KEY]: 'ses_sub_ms_caller' },
+          signal: outer.signal,
+          env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+          doctorBudgets: { callerMs: 20_000 },
+          opencode: {
+            get({ signal }) {
+              return Promise.reject(new CallDeadlineError(signal));
+            },
+          },
+        }),
+        err => err?.code === 'BRIDGE_DEADLINE' && err?.reason === 'deadline' && err?.phase === 'caller',
+      );
+    } finally {
+      outer.dispose();
+      clearTimeout(keepAlive);
+    }
+  }
+
+  {
+    const fixture = await nativeFixture(t);
+    const keepAlive = setTimeout(() => {}, 5_000);
+    const outer = startCall({ deadlineMs: 500 });
+    const sshKilledSignals = [];
+    let markSshStarted;
+    const sshStarted = new Promise(resolve => { markSshStarted = resolve; });
+    const hangingSshSpawn = () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = sig => {
+        sshKilledSignals.push(sig ?? 'SIGTERM');
+        return true;
+      };
+      markSshStarted();
+      return child;
+    };
+    try {
+      await assert.rejects(
+        executeBridgeTool('bridge_doctor', {}, {
+          platform: 'darwin',
+          stateDir: fixture.stateDir,
+          registryDir: path.join(fixture.root, 'absent-registry'),
+          parentPid: 2_147_483_647,
+          signal: outer.signal,
+          sshSpawn: hangingSshSpawn,
+          env: {
+            MULTI_AGENT_BRIDGE_DAEMON: 'off',
+            MULTI_AGENT_BRIDGE_SSH_HOST: 'codex-win-host',
+          },
+          doctorBudgets: {
+            callerMs: 20_000,
+            codexMs: 55_000,
+            claudeMs: 55_000,
+            antigravityMs: 10_000,
+            opencodeMs: 10_000,
+          },
+          antigravity: {
+            async probe({ signal }) {
+              await sshStarted;
+              throw new CallDeadlineError(signal);
+            },
+          },
+        }),
+        err => err?.code === 'BRIDGE_DEADLINE' && err?.reason === 'deadline',
+      );
+      assert.ok(sshKilledSignals.includes('SIGTERM'), `expected !sub SSH sibling to be killed immediately when another !sub provider throws BRIDGE_DEADLINE, got: ${JSON.stringify(sshKilledSignals)}`);
+    } finally {
+      outer.dispose();
+      clearTimeout(keepAlive);
+    }
+  }
 });

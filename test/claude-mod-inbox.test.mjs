@@ -1399,7 +1399,7 @@ test('R13 [C5 P2-2]: createClaudeModInbox.take omits POLL_MS timer when deadline
     await inbox.ready();
     let now = 40_000;
     const nowMock = t.mock.method(performance, 'now', () => now);
-    const call = startCall({ deadlineMs: 50.4, startedAt: now });
+    const call = startCall({ deadlineMs: 250.4, startedAt: now });
 
     const origSetTimeout = globalThis.setTimeout;
     const takeDelays = [];
@@ -1407,17 +1407,20 @@ test('R13 [C5 P2-2]: createClaudeModInbox.take omits POLL_MS timer when deadline
       takeDelays.push(delay);
       return origSetTimeout(fn, delay, ...rest);
     });
+    const keepAlive = origSetTimeout(() => {}, 5_000);
     try {
       const taking = inbox.take({ signal: call.signal });
-      // Wait for ready() microtask and listener registration to complete.
-      await new Promise(resolve => origSetTimeout(resolve, 15));
-      assert.deepEqual(takeDelays, [], 'deadlineBinding take() must not arm a local POLL_MS or floored deadline timer');
-      now += 60;
-      await assert.rejects(
+      const rejected = assert.rejects(
         taking,
         error => error instanceof CallDeadlineError && error.code === 'BRIDGE_DEADLINE' && error.reason === 'deadline',
       );
+      // Let ready() microtasks and abort-listener registration complete deterministically.
+      await new Promise(setImmediate);
+      assert.deepEqual(takeDelays, [], 'deadlineBinding take() must not arm a local POLL_MS or floored deadline timer');
+      now += 300;
+      await rejected;
     } finally {
+      clearTimeout(keepAlive);
       timeoutMock.mock.restore();
       call.dispose();
       nowMock.mock.restore();
@@ -1435,8 +1438,11 @@ test('R13 [C5 P2-2]: createClaudeModInbox.take omits POLL_MS timer when deadline
     let pollDelaySeen = 0;
     const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
       if (delay === 8_000) {
-        pollDelaySeen++;
-        return origSetTimeout(fn, 15);
+        const pollIndex = ++pollDelaySeen;
+        return origSetTimeout(() => {
+          if (pollIndex === 2) now += 25_000;
+          fn();
+        }, 15);
       }
       return origSetTimeout(fn, delay, ...rest);
     });
@@ -1446,11 +1452,8 @@ test('R13 [C5 P2-2]: createClaudeModInbox.take omits POLL_MS timer when deadline
       assert.equal(pollDelaySeen, 1);
 
       // Case 2b: Monotonic clock jumps past deadline before POLL_MS fires (signal.aborted still false) -> rejects with CallDeadlineError.
-      const taking = inbox.take({ signal: call.signal });
-      await new Promise(setImmediate);
-      now += 25_000;
       await assert.rejects(
-        taking,
+        inbox.take({ signal: call.signal }),
         error => error instanceof CallDeadlineError && error.code === 'BRIDGE_DEADLINE' && error.reason === 'deadline',
       );
       assert.equal(pollDelaySeen, 2);
@@ -1527,6 +1530,95 @@ test('R13 [C5 P2-3]: sendToClaudeMod throws CallDeadlineError immediately after 
       );
     } finally {
       lstatMock.mock.restore();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+});
+
+test('R14 [C5 P2-2]: sendToClaudeMod caps registration() Atomics.wait retries to remainingMs(signal) and throws CallDeadlineError instead of badState at entry and post-verify reread', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+
+  // 1. Entry registration() under persistent EBUSY stops at remainingMs(signal) and throws CallDeadlineError (not state_unavailable) without opening TLS.
+  {
+    let now = 90_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 35.4, startedAt: now });
+    const origOpen = fs.openSync;
+    const waitDurations = [];
+    const openMock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+      if (file === f.registration) {
+        throw Object.assign(new Error('persistent entry registration lock'), { code: 'EBUSY' });
+      }
+      return origOpen.call(fs, file, ...rest);
+    });
+    const waitMock = t.mock.method(Atomics, 'wait', (_arr, _idx, _val, timeout) => {
+      waitDurations.push(timeout);
+      now += timeout;
+      return 'timed-out';
+    });
+    const reqMock = t.mock.method(https, 'request', () => {
+      assert.fail('sendToClaudeMod must not open TLS after entry registration() exhausted deadline');
+    });
+    try {
+      await assert.rejects(
+        f.send({ signal: call.signal }),
+        error => error instanceof CallDeadlineError && error.code === 'BRIDGE_DEADLINE' && error.reason === 'deadline',
+      );
+      const totalWait = waitDurations.reduce((sum, ms) => sum + ms, 0);
+      assert.ok(waitDurations.length > 0 && totalWait <= 40,
+        `entry registration() retries must stay within tight deadline (35.4ms), waited ${totalWait}ms (${JSON.stringify(waitDurations)})`);
+    } finally {
+      reqMock.mock.restore();
+      waitMock.mock.restore();
+      openMock.mock.restore();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 2. Post-verify registration() reread under persistent EBUSY stops at remainingMs(signal) and throws CallDeadlineError without writing the body.
+  {
+    let now = 100_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    inbox.renew();
+    const call = startCall({ deadlineMs: 10_000, startedAt: now });
+    const origOpen = fs.openSync;
+    const waitDurations = [];
+    let busyOnReread = false;
+    let verifyRan = false;
+    const openMock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+      if (busyOnReread && file === f.registration) {
+        throw Object.assign(new Error('persistent reread registration lock'), { code: 'EBUSY' });
+      }
+      return origOpen.call(fs, file, ...rest);
+    });
+    const waitMock = t.mock.method(Atomics, 'wait', (_arr, _idx, _val, timeout) => {
+      waitDurations.push(timeout);
+      now += timeout;
+      return 'timed-out';
+    });
+    try {
+      await assert.rejects(
+        f.send({
+          signal: call.signal,
+          verify: async () => {
+            verifyRan = true;
+            now += 9_965;
+            busyOnReread = true;
+          },
+        }),
+        error => error instanceof CallDeadlineError && error.code === 'BRIDGE_DEADLINE' && error.reason === 'deadline',
+      );
+      assert.equal(verifyRan, true, 'verify() must run before testing post-verify registration() reread');
+      const totalWait = waitDurations.reduce((sum, ms) => sum + ms, 0);
+      assert.ok(waitDurations.length > 0 && totalWait <= 40,
+        `post-verify registration() retries must stay within remaining 35ms, waited ${totalWait}ms (${JSON.stringify(waitDurations)})`);
+      assert.equal(inbox.hasPending(), false, 'message body must not be written when reread exhausts deadline');
+    } finally {
+      waitMock.mock.restore();
+      openMock.mock.restore();
       call.dispose();
       nowMock.mock.restore();
     }

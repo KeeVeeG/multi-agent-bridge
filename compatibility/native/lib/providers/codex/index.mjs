@@ -446,6 +446,7 @@ async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, c
     const failed = (error, rpc, localErrors, onLocalError, onIncompatible) => {
       if (error.reason === 'access_denied' && targetId) throw error;
       throwIfStopped(signal);
+      if (error.code === 'BRIDGE_DEADLINE') throw error;
       if (error.code === 'ENDPOINT_GONE') {
         report.gone++;
         return;
@@ -820,6 +821,8 @@ export async function list(args, context, config) {
     { optional: true, attemptMs: OPTIONAL_DAEMON_LIST_ATTEMPT_MS, budgetMs: OPTIONAL_DAEMON_LIST_BUDGET_MS }),
   ]);
   throwIfStopped(signal);
+  if (desktop.status === 'rejected' && desktop.reason?.code === 'BRIDGE_DEADLINE') throw desktop.reason;
+  if (terminal.status === 'rejected' && terminal.reason?.code === 'BRIDGE_DEADLINE') throw terminal.reason;
   const warnings = [];
   const issues = [];
   let chats = [];
@@ -1075,6 +1078,7 @@ export async function doctor(context, config, state = {}) {
       { bypassCatalogCache: true }),
   ]);
   throwIfStopped(signal);
+  if (daemon.error?.code === 'BRIDGE_DEADLINE') throw daemon.error;
   if (daemon.threads) {
     found.terminalSessions = daemon.threads.filter(thread => ['idle', 'active'].includes(thread.status)).length;
     found.daemonReachable = true;

@@ -223,6 +223,58 @@ export function startCall({ cancelSignal, deadlineMs = CALL_DEADLINE_MS, started
   };
 }
 
+/**
+ * Create a timerless AbortSignal that inherits `parentSignal`'s call deadline/phase metadata
+ * and aborts immediately when either `parentSignal` or `cancelSignal` aborts.
+ */
+export function linkCallSignal(parentSignal, cancelSignal) {
+  const controller = new AbortController();
+  if (parentSignal) {
+    const parentDeadline = deadlines.get(parentSignal);
+    if (parentDeadline !== undefined) deadlines.set(controller.signal, parentDeadline);
+    rootSignals.set(controller.signal, rootSignalOf(parentSignal));
+    if (attemptSignals.has(parentSignal)) {
+      attemptSignals.set(controller.signal, attemptSignals.get(parentSignal));
+    } else if (callStates.has(parentSignal)) {
+      attemptSignals.set(controller.signal, parentSignal);
+    }
+  }
+  if (parentSignal?.aborted) {
+    controller.abort(parentSignal.reason ?? cancelledError());
+    return { signal: controller.signal, dispose() {} };
+  }
+  if (cancelSignal?.aborted) {
+    controller.abort(cancelSignal.reason ?? cancelledError());
+    return { signal: controller.signal, dispose() {} };
+  }
+  let disposed = false;
+  let onParent = null;
+  let onCancel = null;
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    if (onParent) parentSignal?.removeEventListener('abort', onParent);
+    if (onCancel) cancelSignal?.removeEventListener('abort', onCancel);
+    onParent = null;
+    onCancel = null;
+  }
+  if (parentSignal) {
+    onParent = () => {
+      dispose();
+      controller.abort(parentSignal.reason ?? cancelledError());
+    };
+    parentSignal.addEventListener('abort', onParent, { once: true });
+  }
+  if (cancelSignal && cancelSignal !== parentSignal) {
+    onCancel = () => {
+      dispose();
+      controller.abort(cancelSignal.reason ?? cancelledError());
+    };
+    cancelSignal.addEventListener('abort', onCancel, { once: true });
+  }
+  return { signal: controller.signal, dispose };
+}
+
 /** A signal with a deadline unchanged, or a new call clock for callers (library use, tests) that bring none. */
 export function ensureCall(signal) {
   if (deadlineOf(signal) !== undefined) return { signal, dispose() {} };

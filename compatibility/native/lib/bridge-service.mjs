@@ -4,7 +4,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { getBridgeConversation, historyWarnings, listAllBridgeContacts } from './bridge-history.mjs';
 import { checkSettlementCapacity, createSession, finishMessage, listMessages, lookupMessage, recordMessage, repairSettlement, retainSettlement } from './call-store.mjs';
-import { CALL_DEADLINE_MS, deadlineOf, ensureCall, isCancelledError, remainingMs, setCallPhase, startCall, stopError, throwIfStopped, waitForSettlement } from './call-time.mjs';
+import { CALL_DEADLINE_MS, deadlineOf, ensureCall, isCancelledError, linkCallSignal, remainingMs, setCallPhase, startCall, stopError, throwIfStopped, waitForSettlement } from './call-time.mjs';
 import { publicDelivery } from './delivery.mjs';
 import { annotateDiag, currentTraceId, diagSpan, hashRef, readRecentDoctorDiagnostics, runWithDiagContext } from './diagnostics.mjs';
 import { legacyEnvironmentWarnings } from './legacy-environment.mjs';
@@ -371,6 +371,7 @@ async function bridgeDoctor(context, config) {
     if (signal.aborted) doctorAbort.abort(signal.reason);
     else signal.addEventListener('abort', onOuterAbort, { once: true });
   }
+  let doctorExitError;
   try {
     const checks = [];
     const add = (name, status, detail, reason) => checks.push({ name, status, detail, ...(status === 'pass' ? {} : { reason }) });
@@ -417,11 +418,14 @@ async function bridgeDoctor(context, config) {
         }
       }
       if (!sub) {
+        const linked = linkCallSignal(signal, doctorAbort.signal);
         return {
-          signal: signal ?? doctorAbort.signal,
+          signal: linked.signal,
           hasSubBudget: false,
           subTimedOut: () => false,
-          dispose() {},
+          dispose() {
+            linked.dispose();
+          },
         };
       }
       const onDoctorAbort = () => sub.cancel(doctorAbort.signal.reason);
@@ -453,6 +457,8 @@ async function bridgeDoctor(context, config) {
       add('caller', 'pass', 'The calling conversation has a verified runtime identity.');
     } catch (error) {
       throwIfStopped(signal);
+      if (doctorAbort.signal.aborted) throw error?.code === 'BRIDGE_DEADLINE' ? error : stopError(doctorAbort.signal);
+      if (!callerBudget.hasSubBudget && error?.code === 'BRIDGE_DEADLINE') throw error;
       if (error.reason === 'caller_unverified' || (callerBudget.hasSubBudget && (error.code === 'BRIDGE_DEADLINE' || callerBudget.subTimedOut()))) {
         if (error.application) application = error.application;
         const ambiguous = codexHint(config.env, config.platform) && !hasCodexCallerMetadata(context.metadata) && application !== 'opencode' && application !== 'antigravity';
@@ -563,7 +569,8 @@ async function bridgeDoctor(context, config) {
         return report;
       } catch (error) {
         throwIfStopped(signal);
-        if (doctorAbort.signal.aborted) throw error;
+        if (doctorAbort.signal.aborted) throw error?.code === 'BRIDGE_DEADLINE' ? error : stopError(doctorAbort.signal);
+        if (!subBudget.hasSubBudget && error?.code === 'BRIDGE_DEADLINE') throw error;
         const timedOut = subBudget.subTimedOut() || error?.code === 'BRIDGE_DEADLINE' || isCancelledError(error);
         return isolatedDoctorFailure(provider, timedOut);
       } finally {
@@ -674,9 +681,19 @@ async function bridgeDoctor(context, config) {
       ...(context.pluginUpdate ? { client } : {}),
       ...(recentDiagnostics.length > 0 ? { recent_diagnostics: recentDiagnostics } : {}),
     };
+  } catch (error) {
+    doctorExitError = error;
+    throw error;
   } finally {
     signal?.removeEventListener('abort', onOuterAbort);
-    if (!doctorAbort.signal.aborted) doctorAbort.abort();
+    if (!doctorAbort.signal.aborted) {
+      let abortReason;
+      try { throwIfStopped(signal); } catch (err) { abortReason = err; }
+      if (!abortReason && (doctorExitError?.code === 'BRIDGE_DEADLINE' || isCancelledError(doctorExitError))) {
+        abortReason = doctorExitError;
+      }
+      doctorAbort.abort(abortReason);
+    }
   }
 }
 

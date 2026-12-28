@@ -151,7 +151,11 @@ async function asyncStart(pid, { signal, until, attempts, killOnAbort = false } 
       { signal, until, ...(attempts ? { attempts } : {}) },
     );
     return parseProcessStart(value);
-  } catch { throwIfStopped(signal); return null; } // An inconclusive query never authorizes takeover.
+  } catch (error) {
+    throwIfStopped(signal);
+    if (error?.code === 'BRIDGE_DEADLINE' || error?.code === 'ABORT_ERR') throw error;
+    return null;
+  } // An inconclusive query never authorizes takeover.
 }
 
 // Keep one OS query in flight while the same owner holds the lock. A handoff
@@ -304,7 +308,10 @@ export async function inspectStateLocks(directory, { signal, probe = pid => asyn
     try { if (JSON.stringify(await retryTransient(() => readOwner(ownerPath))) !== JSON.stringify(owner)) return; } catch (e) {
       throwIfStopped(signal);
       if (e?.code === 'LOCK_INSPECT_TRANSIENT') return transient;
-      if (e?.code === 'ENOENT') return vacant;
+      if (e?.code === 'ENOENT') {
+        await retryTransient(() => fs.lstatSync(guardPath));
+        return vacant;
+      }
       return unknown;
     }
     try { if (JSON.stringify(await retryTransient(() => readOwner(guardPath))) !== JSON.stringify(guard)) return; } catch (e) {
@@ -317,6 +324,7 @@ export async function inspectStateLocks(directory, { signal, probe = pid => asyn
     if (recovering === null) return { status: 'warning', detail: 'Could not verify the recovery owner. Leave the locks alone and check again after the current operation finishes.' };
   } catch (e) {
     throwIfStopped(signal);
+    if (e?.code === 'BRIDGE_DEADLINE' || e?.code === 'ABORT_ERR') throw e;
     if (e?.code === 'LOCK_INSPECT_TRANSIENT') return transient;
     if (e?.code !== 'ENOENT') return { status: 'fail', detail: 'The bridge could not inspect the lock location. Check access to the shared state.' };
   }

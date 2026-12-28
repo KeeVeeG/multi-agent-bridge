@@ -4388,3 +4388,330 @@ test('R12 C9 P2-3: applyCatalog clears stale catalogCursor, pendingCursorApps, c
     assert.doesNotMatch(h.node('chat-list').textContent, /load more conversations|archived conversations/i);
   }
 });
+
+test('R14 C9 P1-1: mergeChat preserves richer metadata across multi-page replace, 12s poll, append, and transient provider failure while applying real updates', async () => {
+  const { panelProviderDescriptors } = await import('../lib/providers/index.mjs');
+  const descriptors = panelProviderDescriptors();
+  const publicDescriptors = panelProviderDescriptors({ publicOnly: true });
+  const makePage = (sessions, { cursor = null, pendingCursorApps = [], warnings = [] } = {}) => ({
+    structuredContent: {
+      owner_thread_id: 'codex-owner',
+      application: 'codex',
+      default_app: 'claude',
+      providers: publicDescriptors,
+      sessions: sessions.filter(s => s.live),
+      warnings,
+    },
+    _meta: {
+      [CATALOG]: {
+        history_order: 'commit',
+        default_app: 'claude',
+        providers: descriptors,
+        sessions,
+        warnings,
+        next_cursor: cursor,
+        pending_cursor_apps: pendingCursorApps,
+      },
+    },
+  });
+  const start = async (page1, extraPages = []) => {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: page1 });
+    await flush();
+    for (const nextPage of extraPages) {
+      h.result(h.requests('bridge_panel').at(-1), nextPage);
+      await flush();
+    }
+    await h.bootstrap;
+    return h;
+  };
+  const findRow = (h, app, id) => h.node('chat-list').children.find(n => n.dataset.app === app && n.dataset.sessionId === id);
+
+  // 1. Multi-page replace: stub on page 1 + full row on page 2 AND rich live row on page 1 + nameless live duplicate on page 2.
+  {
+    const clArchStub = { app: 'claude', session_id: 'arch-1', title: '', cwd: '', project_id: '', live: false, last_contact_at: 5000, last_activity_at: null };
+    const clArchFull = { app: 'claude', session_id: 'arch-1', title: 'Archived Design', cwd: 'C:/work/design', project_id: 'proj-design', live: false, last_contact_at: null, last_activity_at: 4000 };
+    const clLiveFull = { app: 'claude', session_id: 'live-1', title: 'Live Feature', cwd: 'C:/work/feat', project_id: 'proj-feat', live: true, entrypoint: 'cli', last_contact_at: 3000, last_activity_at: 4500 };
+    const clLiveNameless = { app: 'claude', session_id: 'live-1', title: '', cwd: '', project_id: '', live: true, entrypoint: '', last_contact_at: null, last_activity_at: null };
+    const clMid = { app: 'claude', session_id: 'mid-1', title: 'Mid Chat', cwd: 'C:/work/mid', live: true, last_contact_at: 2000, last_activity_at: 3500 };
+
+    const h = await start(
+      makePage([clArchStub, clLiveFull, clMid], { cursor: 'c2', pendingCursorApps: ['claude'] }),
+      [makePage([clArchFull, clLiveNameless], { cursor: null, pendingCursorApps: [] })],
+    );
+
+    // Messaged tab includes arch-1 (last_contact_at preserved from page-1 stub) and preserves activity sort order: live-1 (4500) > arch-1 (4000) > mid-1 (3500).
+    assert.deepEqual(h.node('chat-list').children.map(n => n.dataset.sessionId), ['live-1', 'arch-1', 'mid-1']);
+    assert.match(findRow(h, 'claude', 'arch-1').textContent, /Archived Design/);
+    assert.match(findRow(h, 'claude', 'arch-1').textContent, /work \/ design/);
+    assert.match(findRow(h, 'claude', 'live-1').textContent, /Live Feature/);
+    assert.match(findRow(h, 'claude', 'live-1').textContent, /Claude CLI · Open · work \/ feat/);
+
+    // project_id preserved for search on both merged rows.
+    h.node('search').value = 'proj-design';
+    h.node('search').dispatch('input');
+    assert.deepEqual(h.node('chat-list').children.map(n => n.dataset.sessionId), ['arch-1']);
+    h.node('search').value = 'proj-feat';
+    h.node('search').dispatch('input');
+    assert.deepEqual(h.node('chat-list').children.map(n => n.dataset.sessionId), ['live-1']);
+    h.node('search').value = '';
+    h.node('search').dispatch('input');
+
+    // 2. 12s poll returning a blank contact stub for arch-1 and a nameless live row for live-1 preserves all richer metadata.
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([
+      { app: 'claude', session_id: 'arch-1', title: '', cwd: '', project_id: '', live: false, last_contact_at: 6000, last_activity_at: null },
+      { app: 'claude', session_id: 'live-1', title: '', cwd: '', project_id: '', live: true, status: 'running', entrypoint: '', last_contact_at: null, last_activity_at: null },
+      clMid,
+    ], { cursor: 'c2', pendingCursorApps: ['claude'] }));
+    await flush();
+
+    assert.deepEqual(h.node('chat-list').children.map(n => n.dataset.sessionId), ['live-1', 'arch-1', 'mid-1'], 'preserved last_activity_at must keep sort order');
+    assert.match(findRow(h, 'claude', 'arch-1').textContent, /Archived Design/);
+    assert.match(findRow(h, 'claude', 'arch-1').textContent, /work \/ design/);
+    assert.doesNotMatch(findRow(h, 'claude', 'arch-1').textContent, /Claude Code conversation/);
+    assert.match(findRow(h, 'claude', 'live-1').textContent, /Live Feature/);
+    assert.match(findRow(h, 'claude', 'live-1').textContent, /Claude CLI · Open · Running · work \/ feat/);
+    h.node('search').value = 'proj-design';
+    h.node('search').dispatch('input');
+    assert.deepEqual(h.node('chat-list').children.map(n => n.dataset.sessionId), ['arch-1'], 'project_id must survive blank poll stub');
+  }
+
+  // 3. Append stub preservation: page-7 full row merges with page-1 stub (preserving last_contact_at), while a page-7 blank stub does not wipe rich page-1 metadata.
+  {
+    const stubP7 = { app: 'opencode', session_id: 'oc-p7', title: '', cwd: '', project_id: '', live: false, last_contact_at: 7000, last_activity_at: null };
+    const richP1 = { app: 'claude', session_id: 'cl-rich', title: 'Rich Page 1', cwd: 'C:/work/rich', project_id: 'proj-rich', live: false, last_contact_at: 2000, last_activity_at: 6000 };
+    const anchor = { app: 'claude', session_id: 'cl-mid', title: 'Anchor', cwd: 'C:/work/a', live: true, last_contact_at: 1000, last_activity_at: 5000 };
+    const autoPages = [];
+    for (let i = 2; i <= 6; i++) {
+      autoPages.push(makePage([{ app: 'opencode', session_id: `oc-p${i}`, title: `OC ${i}`, cwd: `C:/oc${i}`, live: true, last_contact_at: null, last_activity_at: 100 + i }], { cursor: `c${i + 1}`, pendingCursorApps: ['opencode'] }));
+    }
+    const h = await start(makePage([stubP7, richP1, anchor], { cursor: 'c2', pendingCursorApps: ['opencode'] }), autoPages);
+
+    h.node('catalog-more').dispatch('click');
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([
+      { app: 'opencode', session_id: 'oc-p7', title: 'Page 7 Live', cwd: 'C:/work/p7', project_id: 'proj-p7', status: 'idle', live: true, last_contact_at: null, last_activity_at: 6500 },
+      { app: 'claude', session_id: 'cl-rich', title: '', cwd: '', project_id: '', live: false, last_contact_at: 8000, last_activity_at: null },
+    ], { cursor: null, pendingCursorApps: [] }));
+    await flush();
+
+    // Messaged tab still includes oc-p7 (last_contact_at preserved from stub) and cl-rich keeps its rich title/cwd/activity!
+    assert.deepEqual(h.node('chat-list').children.map(n => n.dataset.sessionId), ['oc-p7', 'cl-rich', 'cl-mid']);
+    assert.match(findRow(h, 'opencode', 'oc-p7').textContent, /Page 7 Live/);
+    assert.match(findRow(h, 'opencode', 'oc-p7').textContent, /Open · work \/ p7/);
+    assert.match(findRow(h, 'claude', 'cl-rich').textContent, /Rich Page 1/);
+    assert.match(findRow(h, 'claude', 'cl-rich').textContent, /work \/ rich/);
+    assert.doesNotMatch(findRow(h, 'claude', 'cl-rich').textContent, /Claude Code conversation/);
+    h.node('search').value = 'proj-rich';
+    h.node('search').dispatch('input');
+    assert.deepEqual(h.node('chat-list').children.map(n => n.dataset.sessionId), ['cl-rich']);
+  }
+
+  // 4. Transient provider failure + real new title/activity/location updates.
+  {
+    const agLive = { app: 'antigravity', session_id: 'ag-1', title: 'AG Deploy', cwd: '', project_id: 'proj-ag', status: 'running', live: true, last_contact_at: 3000, last_activity_at: 9000 };
+    const clUntitled = { app: 'claude', session_id: 'cl-u', title: '', cwd: 'C:/work/u', live: true, entrypoint: 'cli', last_contact_at: 2000, last_activity_at: 5000 };
+    const h = await start(makePage([agLive, clUntitled], { cursor: null, pendingCursorApps: [] }));
+
+    assert.match(findRow(h, 'claude', 'cl-u').textContent, /Claude Code conversation/);
+    findRow(h, 'antigravity', 'ag-1').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), { app: 'antigravity', session_id: 'ag-1', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+    assert.equal(h.node('conversation-title').textContent, 'AG Deploy');
+    assert.match(h.node('conversation-subtitle').textContent, /Antigravity · Open · Running · proj-ag/);
+
+    // Transient provider error emits blank contact stub for ag-1 (live: false) alongside a provider warning.
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([
+      { app: 'antigravity', session_id: 'ag-1', title: '', cwd: '', project_id: '', status: '', live: false, entrypoint: '', last_contact_at: 3000, last_activity_at: null },
+      { app: 'claude', session_id: 'cl-u', title: '', cwd: '', project_id: '', live: false, entrypoint: '', last_contact_at: 2000, last_activity_at: null },
+    ], { cursor: null, pendingCursorApps: [], warnings: ['Antigravity host temporarily unavailable.'] }));
+    await flush();
+    const histAfterErr = h.requests('panel_history').at(-1);
+    if (histAfterErr) {
+      h.reply(histAfterErr, { app: 'antigravity', session_id: 'ag-1', messages: [], has_more: false, next_cursor: null, warnings: [] });
+      await flush();
+    }
+
+    assert.deepEqual(h.node('chat-list').children.map(n => n.dataset.sessionId), ['ag-1', 'cl-u'], 'preserved last_activity_at keeps AG ahead of cl-u during transient failure');
+    assert.equal(h.node('conversation-title').textContent, 'AG Deploy', 'transient provider failure stub must not wipe title');
+    assert.match(h.node('conversation-subtitle').textContent, /Antigravity · Not open · proj-ag/, 'transient failure marks offline while preserving project_id');
+    assert.match(findRow(h, 'claude', 'cl-u').textContent, /Claude Code · Not open · work \/ u/, 'going offline clears stale live entrypoint while keeping cwd');
+
+    // Provider recovers with real new title, cwd, project_id, status, and newer activity -> updates cleanly!
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([
+      { app: 'antigravity', session_id: 'ag-1', title: 'AG Deploy v2', cwd: 'C:/work/ag-v2', project_id: 'proj-ag-v2', status: 'idle', live: true, last_contact_at: 3000, last_activity_at: 10000 },
+      { app: 'claude', session_id: 'cl-u', title: 'Named Later', cwd: 'C:/work/u2', project_id: 'proj-u2', live: true, entrypoint: 'claude-vscode', last_contact_at: 2000, last_activity_at: 12000 },
+    ], { cursor: null, pendingCursorApps: [] }));
+    await flush();
+    const histAfterRecover = h.requests('panel_history').at(-1);
+    if (histAfterRecover) {
+      h.reply(histAfterRecover, { app: 'antigravity', session_id: 'ag-1', messages: [], has_more: false, next_cursor: null, warnings: [] });
+      await flush();
+    }
+
+    assert.deepEqual(h.node('chat-list').children.map(n => n.dataset.sessionId), ['cl-u', 'ag-1'], 'newer last_activity_at re-sorts cleanly');
+    assert.equal(h.node('conversation-title').textContent, 'AG Deploy v2');
+    assert.match(h.node('conversation-subtitle').textContent, /Antigravity · Open · work \/ ag-v2/);
+    assert.match(findRow(h, 'claude', 'cl-u').textContent, /Named Later/);
+    assert.match(findRow(h, 'claude', 'cl-u').textContent, /Claude VS Code · Open · work \/ u2/);
+  }
+});
+
+test('R14 C9 P2-1: catalogExhausted surfaces #catalog-more when single-page grows on poll, blocks resurrection after multi-page or append exhaustion, and resets on shrink-to-1-page', async () => {
+  const { panelProviderDescriptors } = await import('../lib/providers/index.mjs');
+  const descriptors = panelProviderDescriptors();
+  const publicDescriptors = panelProviderDescriptors({ publicOnly: true });
+  const makePage = (sessions, { cursor = null, pendingCursorApps = [], warnings = [] } = {}) => ({
+    structuredContent: {
+      owner_thread_id: 'codex-owner',
+      application: 'codex',
+      default_app: 'claude',
+      providers: publicDescriptors,
+      sessions: sessions.filter(s => s.live),
+      warnings: [],
+    },
+    _meta: {
+      [CATALOG]: {
+        history_order: 'commit',
+        default_app: 'claude',
+        providers: descriptors,
+        sessions,
+        warnings,
+        next_cursor: cursor,
+        pending_cursor_apps: pendingCursorApps,
+      },
+    },
+  });
+  const clLive = { app: 'claude', session_id: 'cl-1', title: 'Claude 1', cwd: 'C:/work/cl', live: true, last_contact_at: 3000, last_activity_at: 3000 };
+  const ocLive = { app: 'opencode', session_id: 'oc-1', title: 'OpenCode 1', cwd: 'C:/work/oc', status: 'idle', live: true, last_contact_at: 2000, last_activity_at: 2500 };
+
+  // 1. Single-page startup -> grows to multi-page during 12s poll -> surfaces #catalog-more with updated pendingCursorApps.
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: makePage([clLive, ocLive], { cursor: null, pendingCursorApps: [] }) });
+    await flush();
+    await h.bootstrap;
+
+    assert.equal(h.node('catalog-more').hidden, true);
+
+    // 12s poll returns page 1 with a new cursor -> surfaces #catalog-more!
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([clLive, ocLive], { cursor: 'c2', pendingCursorApps: ['opencode'] }));
+    await flush();
+
+    assert.equal(h.node('catalog-more').hidden, false, 'single-page -> multi-page poll must surface #catalog-more');
+    assert.equal(h.node('catalog-more').disabled, false);
+    assert.equal(h.node('catalog-more').textContent, 'Load more conversations');
+
+    // Clicking #catalog-more follows cursor 'c2'.
+    h.node('catalog-more').dispatch('click');
+    await flush();
+    const appendReq = h.requests('bridge_panel').at(-1);
+    assert.equal(appendReq.message.params.arguments.cursor, 'c2');
+    h.result(appendReq, makePage([{ app: 'opencode', session_id: 'oc-2', title: 'OpenCode 2', cwd: 'C:/work/oc2', live: true, last_contact_at: 1000, last_activity_at: 1000 }], { cursor: null, pendingCursorApps: [] }));
+    await flush();
+    assert.equal(h.node('catalog-more').hidden, true);
+  }
+
+  // 2. Multi-page startup exhaustion (2 pages -> cursor: null) -> subsequent 12s poll with cursor: 'c2' does NOT resurrect #catalog-more;
+  //    shrink-to-1-page complete poll resets catalogExhausted (and clears page-2 warnings) so a later growth surfaces #catalog-more again!
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: makePage([clLive, ocLive], { cursor: 'c2', pendingCursorApps: ['opencode'] }) });
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage(
+      [{ app: 'opencode', session_id: 'oc-2', title: 'OpenCode 2', cwd: 'C:/work/oc2', live: true, last_contact_at: 1000, last_activity_at: 1500 }],
+      { cursor: null, pendingCursorApps: [], warnings: ['Page 2 transient warning.'] },
+    ));
+    await flush();
+    await h.bootstrap;
+
+    assert.equal(h.node('catalog-more').hidden, true, '2-page startup finished all pages');
+    assert.match(h.node('list-note').textContent, /Page 2 transient warning\./);
+
+    // 12s poll returns page 1 with cursor: 'c2' -> must NOT resurrect #catalog-more!
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([clLive, ocLive], { cursor: 'c2', pendingCursorApps: ['opencode'] }));
+    await flush();
+    assert.equal(h.node('catalog-more').hidden, true, 'multi-page startup exhaustion must prevent poll from resurrecting #catalog-more');
+    assert.match(h.node('list-note').textContent, /Page 2 transient warning\./);
+
+    // Shrink-to-1-page complete poll (cursor: null) resets catalogExhausted AND clears catalogMoreWarnings!
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([clLive, ocLive], { cursor: null, pendingCursorApps: [] }));
+    await flush();
+    assert.equal(h.node('catalog-more').hidden, true);
+    assert.equal(h.node('list-foot').hidden, true, 'complete poll must clear stale catalogMoreWarnings');
+    assert.equal(h.node('list-note').textContent, '');
+
+    // Subsequent growth on 12s poll (cursor: 'c2') now surfaces #catalog-more!
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([clLive, ocLive], { cursor: 'c2', pendingCursorApps: ['claude'] }));
+    await flush();
+    assert.equal(h.node('catalog-more').hidden, false, 'after shrink-to-1-page reset, multi-page growth poll must surface #catalog-more');
+    assert.equal(h.node('catalog-more').textContent, 'Search more archived conversations');
+  }
+
+  // 3. Append exhaustion (>6 pages -> user clicks #catalog-more -> cursor: null) -> subsequent 12s poll does NOT resurrect #catalog-more,
+  //    and shrink-to-1-page reset re-enables surfacing on later growth!
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: makePage([clLive, ocLive], { cursor: 'c2', pendingCursorApps: ['opencode'] }) });
+    await flush();
+    for (let i = 2; i <= 6; i++) {
+      h.result(h.requests('bridge_panel').at(-1), makePage([], { cursor: `c${i + 1}`, pendingCursorApps: ['opencode'] }));
+      await flush();
+    }
+    await h.bootstrap;
+    assert.equal(h.node('catalog-more').hidden, false);
+
+    // Click #catalog-more -> page 7 exhausts the catalog (cursor: null).
+    h.node('catalog-more').dispatch('click');
+    await flush();
+    assert.equal(h.requests('bridge_panel').at(-1).message.params.arguments.cursor, 'c7');
+    h.result(h.requests('bridge_panel').at(-1), makePage([{ app: 'opencode', session_id: 'oc-7', title: 'OpenCode 7', cwd: 'C:/oc7', live: true, last_contact_at: 1000, last_activity_at: 1200 }], { cursor: null, pendingCursorApps: [] }));
+    await flush();
+    assert.equal(h.node('catalog-more').hidden, true);
+
+    // 12s poll returns page 1 with cursor: 'c2' -> must NOT resurrect #catalog-more!
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([clLive, ocLive], { cursor: 'c2', pendingCursorApps: ['opencode'] }));
+    await flush();
+    assert.equal(h.node('catalog-more').hidden, true, 'append exhaustion must prevent poll from resurrecting #catalog-more');
+
+    // Shrink-to-1-page complete poll resets catalogExhausted.
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([clLive, ocLive], { cursor: null, pendingCursorApps: [] }));
+    await flush();
+    assert.equal(h.node('catalog-more').hidden, true);
+
+    // Catalog grows again -> 12s poll surfaces #catalog-more!
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), makePage([clLive, ocLive], { cursor: 'c2', pendingCursorApps: ['opencode'] }));
+    await flush();
+    assert.equal(h.node('catalog-more').hidden, false, 'after shrink-to-1-page reset from append exhaustion, multi-page poll must surface #catalog-more');
+    assert.equal(h.node('catalog-more').textContent, 'Load more conversations');
+  }
+});

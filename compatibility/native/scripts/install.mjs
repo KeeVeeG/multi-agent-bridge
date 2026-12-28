@@ -441,15 +441,17 @@ function snapshotDirectory(sourceDir, backupDir, retryOptions) {
   refuseLink(sourceDir);
   refuseLink(backupDir);
   let created = false;
-  const copySnapshotFile = (srcFile, dstFile) => {
+  const copySnapshotFile = (srcFile, dstFile, rel) => {
     let copyAttempted = false;
     retryOnSharingError(() => {
+      verifyAncestorsNoLinks(sourceDir, rel);
+      verifyAncestorsNoLinks(backupDir, rel);
+      refuseLink(dstFile);
       const currentStat = fs.lstatSync(srcFile);
       if (currentStat.isSymbolicLink() || !currentStat.isFile()) {
         throw new InstallerError('Refusing to copy symbolic link or non-regular entry during backup snapshot.');
       }
       if (copyAttempted) {
-        refuseLink(dstFile);
         try { fs.unlinkSync(dstFile); }
         catch (e) { if (e.code !== 'ENOENT') throw e; }
       }
@@ -460,44 +462,54 @@ function snapshotDirectory(sourceDir, backupDir, retryOptions) {
   try {
     fs.mkdirSync(backupDir, { mode: 0o700 });
     created = true;
+    retryOptions?.checkParent?.();
+    refuseLink(backupDir);
     restrictDirectory(backupDir);
     const rootStat = retryOnSharingError(() => fs.lstatSync(sourceDir), retryOptions);
     if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
       throw new InstallerError('Refusing to back up symbolic link or non-directory.');
     }
     let hasRootStageMarker = false;
-    const copyWalk = (srcDir, dstDir, depth = 0) => {
-      const names = retryOnSharingError(() => fs.readdirSync(srcDir), retryOptions).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const copyWalk = (srcDir, dstDir, relPrefix = '') => {
+      const names = retryOnSharingError(() => {
+        verifyAncestorsNoLinks(sourceDir, relPrefix ? `${relPrefix}/_` : '');
+        return fs.readdirSync(srcDir);
+      }, retryOptions).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       for (const name of names) {
-        if (depth === 0 && name === stageMarker) {
+        if (!relPrefix && name === stageMarker) {
           hasRootStageMarker = true;
           continue;
         }
+        const rel = relPrefix ? `${relPrefix}/${name}` : name;
         const srcEntry = path.join(srcDir, name);
         const dstEntry = path.join(dstDir, name);
-        const stat = retryOnSharingError(() => fs.lstatSync(srcEntry), retryOptions);
+        const stat = retryOnSharingError(() => {
+          verifyAncestorsNoLinks(sourceDir, rel);
+          return fs.lstatSync(srcEntry);
+        }, retryOptions);
         if (stat.isSymbolicLink()) throw new InstallerError('Refusing to copy symbolic link during backup snapshot.');
         if (stat.isDirectory()) {
           retryOnSharingError(() => {
+            verifyAncestorsNoLinks(backupDir, rel);
             refuseLink(dstEntry);
             try { fs.mkdirSync(dstEntry, { mode: 0o700 }); }
             catch (e) { if (e.code !== 'EEXIST') throw e; }
           }, retryOptions);
-          copyWalk(srcEntry, dstEntry, depth + 1);
+          copyWalk(srcEntry, dstEntry, rel);
         } else if (stat.isFile()) {
-          copySnapshotFile(srcEntry, dstEntry);
+          copySnapshotFile(srcEntry, dstEntry, rel);
         } else {
           throw new InstallerError('Refusing to copy non-regular entry during backup snapshot.');
         }
       }
     };
-    copyWalk(sourceDir, backupDir, 0);
+    copyWalk(sourceDir, backupDir, '');
     // Copy top-level .bridge-installed strictly last so a mid-snapshot crash never leaves a
     // truncated backup that could pass stage marker checks.
     if (hasRootStageMarker) {
       const srcMarker = path.join(sourceDir, stageMarker);
       const dstMarker = path.join(backupDir, stageMarker);
-      copySnapshotFile(srcMarker, dstMarker);
+      copySnapshotFile(srcMarker, dstMarker, stageMarker);
     }
   } catch (error) {
     if (created) {
@@ -717,8 +729,11 @@ function removeObsoleteDirs(baseDir, obsoleteDirs, retryOptions, { tolerateLocke
     try {
       rmdirWithDeletePendingRetry(full, allowedChildrenByDir?.get(fold(rel)), dirRetry, { beforeRemove });
     } catch (error) {
-      if (tolerateLockedEmpty && ['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(error?.code) && directoryHasOnlyEmptySubdirs(full)) {
-        continue;
+      if (tolerateLockedEmpty && ['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(error?.code)) {
+        retryOptions?.checkParent?.();
+        if (!verifyAncestorsNoLinks(baseDir, rel, { allowMissing: true })) continue;
+        refuseLink(full);
+        if (directoryHasOnlyEmptySubdirs(full)) continue;
       }
       throw attachLockedPath(error, full);
     }
@@ -938,9 +953,12 @@ function removeStageInPlace(destination, destTree, retryOptions) {
   try {
     rmdirWithDeletePendingRetry(destination, allowedChildrenByDir.get(''), dirRetry);
   } catch (error) {
-    if (!(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(error?.code) && directoryHasOnlyEmptySubdirs(destination))) {
-      throw attachLockedPath(error, destination);
+    if (['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(error?.code)) {
+      retryOptions?.checkParent?.();
+      refuseLink(destination);
+      if (directoryHasOnlyEmptySubdirs(destination)) return;
     }
+    throw attachLockedPath(error, destination);
   }
 }
 
@@ -1568,6 +1586,7 @@ function writeTemporaryNoFollow(filename, text, { existing, mode }) {
     }
     if (existing) fs.ftruncateSync(fd, 0);
     fs.writeFileSync(fd, text, 'utf8');
+    return opened;
   } finally {
     fs.closeSync(fd);
   }
@@ -1591,6 +1610,7 @@ function writeTextAtomic(filename, next, { expectedPrevious, label = 'marketplac
   const name = path.basename(filename), temporary = path.join(dir, `${name}.tmp-${randomUUID()}`);
   const backup = previous === null || !saveBackup ? null : path.join(dir, `${name}.previous`);
   const temporaryBackup = `${temporary}.prev`;
+  const checkBackupDir = () => { checkParent?.(); refuseLink(dir); };
   const verifyBeforePublish = () => {
     checkParent?.();
     refuseLink(filename);
@@ -1606,22 +1626,25 @@ function writeTextAtomic(filename, next, { expectedPrevious, label = 'marketplac
   let preserveTemporaryBackup = false;
   try {
     privateBackupFolder(dir, temporary, previous === null ? null : filename, backupCleanupRetryOptions);
-    checkParent?.();
+    checkBackupDir();
     let mode = 0o600;
     if (previous !== null) {
       const prevStat = fs.lstatSync(filename);
       if (!prevStat.isFile() || prevStat.isSymbolicLink()) throw new InstallerError('Refusing to replace a symbolic link or non-regular file.');
       mode = prevStat.mode & 0o600;
     }
-    writeTemporaryNoFollow(temporary, next, { existing: process.platform === 'win32' && previous !== null, mode });
+    const staged = writeTemporaryNoFollow(temporary, next, { existing: process.platform === 'win32' && previous !== null, mode });
     if (backup) {
+      checkBackupDir();
+      refuseLink(temporaryBackup);
       refuseLink(backup);
       fs.writeFileSync(temporaryBackup, previous, { flag: 'wx', mode });
     }
-    const staged = fs.lstatSync(temporary, { bigint: true });
     try {
       retryOnSharingError(() => {
         verifyBeforePublish();
+        refuseLink(dir);
+        refuseLink(temporary);
         try {
           if (previous === null) fs.linkSync(temporary, filename);
           else fs.renameSync(temporary, filename);
@@ -1658,7 +1681,8 @@ function writeTextAtomic(filename, next, { expectedPrevious, label = 'marketplac
     if (backup) {
       preserveTemporaryBackup = true;
       retryOnSharingError(() => {
-        checkParent?.();
+        checkBackupDir();
+        refuseLink(temporaryBackup);
         refuseLink(backup);
         fs.renameSync(temporaryBackup, backup);
       }, publishRetryOptions);
@@ -1671,7 +1695,8 @@ function writeTextAtomic(filename, next, { expectedPrevious, label = 'marketplac
     for (const file of cleanupFiles) {
       try {
         retryOnSharingError(() => {
-          checkParent?.();
+          checkBackupDir();
+          refuseLink(file);
           try { fs.unlinkSync(file); }
           catch (e) { if (e.code !== 'ENOENT') throw e; }
         }, cleanupRetryOptions);

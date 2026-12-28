@@ -3269,3 +3269,299 @@ test('R13 C10 P2-1: OpenCode renameDirectoryWithRetry, removeVacantDirectory, an
     }
   }
 });
+
+test('R14 C10 P2-2 & P2-3: OpenCode snapshotDirectory, removeObsoleteDirs catch, and removeStageInPlace catch enforce symlink checks', async t => {
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  const hookFs = (methodName, wrap) => {
+    const original = fs[methodName];
+    fs[methodName] = wrap(original);
+    const restore = () => { fs[methodName] = original; };
+    t.after(restore);
+    return restore;
+  };
+  const rewriteOcMarker = dir => {
+    const lines = [];
+    const walk = (cur, prefix) => {
+      for (const name of fs.readdirSync(cur).sort()) {
+        const full = path.join(cur, name);
+        const rel = prefix ? `${prefix}/${name}` : name;
+        const stat = fs.lstatSync(full);
+        if (stat.isDirectory()) walk(full, rel);
+        else if (stat.isFile() && rel !== '.bridge-installed') {
+          const digest = createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+          lines.push(`sha256 ${digest} ${rel}`);
+        }
+      }
+    };
+    walk(dir, '');
+    fs.writeFileSync(path.join(dir, '.bridge-installed'), `multi-agent-bridge installer v2\n${lines.join('\n')}\n`);
+  };
+
+  // 1. snapshotDirectory rechecks ocBackupDirectory before restrictDirectory(backupDir).
+  {
+    const { homeDir } = installerFixture(t);
+    const ocConfigDir = path.join(homeDir, 'oc-r14-snap-restrict');
+    const outsideTarget = path.join(homeDir, 'outside-oc-snap-restrict');
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    if (process.platform !== 'win32') fs.chmodSync(outsideTarget, 0o755);
+    const first = prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+      codex: false,
+      claude: false,
+      antigravity: false,
+      opencode: true,
+      log() {},
+    });
+    const ocDestination = first.opencodeDestination;
+
+    let swapped = false;
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('live oc dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookMkdir = hookFs('mkdirSync', original => (target, opts) => {
+      const res = original(target, opts);
+      const targetStr = String(target);
+      if (!swapped && path.basename(targetStr).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        swapped = true;
+        fs.rmdirSync(targetStr);
+        fs.symlinkSync(outsideTarget, targetStr, linkType);
+      }
+      return res;
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 500 },
+      }),
+      /Refusing to replace a symbolic link\./,
+    );
+    unhookMkdir();
+    unhookRename();
+
+    assert.equal(swapped, true);
+    assert.deepEqual(fs.readdirSync(outsideTarget), []);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.lstatSync(outsideTarget).mode & 0o777, 0o755, 'restrictDirectory must not chmod through symlinked ocBackupDirectory');
+    }
+  }
+
+  // 2. snapshotDirectory copySnapshotFile retry verifies backupDir ancestors before unlinkSync/copyPrivateFile.
+  {
+    const { homeDir } = installerFixture(t);
+    const ocConfigDir = path.join(homeDir, 'oc-r14-snap-copy');
+    const outsideLib = path.join(homeDir, 'outside-oc-snap-copy-lib');
+    const outsideDecoy = path.join(outsideLib, 'diagnostics.mjs');
+    fs.mkdirSync(outsideLib, { recursive: true });
+    fs.writeFileSync(outsideDecoy, 'keep-outside-oc-diagnostics');
+    const first = prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+      codex: false,
+      claude: false,
+      antigravity: false,
+      opencode: true,
+      log() {},
+    });
+    const ocDestination = first.opencodeDestination;
+
+    let backupDir = null;
+    let copyAttempts = 0;
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        backupDir = String(to);
+        throw Object.assign(new Error('live oc dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookCopy = hookFs('copyFileSync', original => (src, dst, mode) => {
+      if (backupDir && path.resolve(String(dst)) === path.resolve(backupDir, 'lib', 'diagnostics.mjs')) {
+        copyAttempts++;
+        if (copyAttempts === 1) {
+          const backupLib = path.join(backupDir, 'lib');
+          fs.renameSync(backupLib, path.join(homeDir, 'relocated-oc-snap-copy-lib'));
+          fs.symlinkSync(outsideLib, backupLib, linkType);
+          throw Object.assign(new Error('transient oc snapshot copyFile EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return original(src, dst, mode);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 500 },
+      }),
+      /Refusing to traverse symbolic link\./,
+    );
+    unhookCopy();
+    unhookRename();
+
+    assert.equal(copyAttempts, 1, 'copySnapshotFile must abort before retry 2 when backupDir/lib becomes a link');
+    assert.equal(fs.readFileSync(outsideDecoy, 'utf8'), 'keep-outside-oc-diagnostics');
+  }
+
+  // 3. removeObsoleteDirs catch verifies checkConfigParent, ancestor links, and target link before directoryHasOnlyEmptySubdirs.
+  for (const kind of ['parent', 'ancestor', 'target']) {
+    const { homeDir } = installerFixture(t);
+    const ocConfigDir = path.join(homeDir, `oc-r14-obsolete-${kind}`);
+    const outsideDir = path.join(homeDir, `outside-oc-obsolete-${kind}`);
+    fs.mkdirSync(path.join(outsideDir, PLUGIN_NAME, 'lib', 'obsolete-parent', 'obsolete-child'), { recursive: true });
+    fs.mkdirSync(path.join(outsideDir, 'obsolete-child'), { recursive: true });
+    const first = prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+      codex: false,
+      claude: false,
+      antigravity: false,
+      opencode: true,
+      log() {},
+    });
+    const ocDestination = first.opencodeDestination;
+    const obsoleteParent = path.join(ocDestination, 'lib', 'obsolete-parent');
+    const obsoleteChild = path.join(obsoleteParent, 'obsolete-child');
+    fs.mkdirSync(obsoleteChild, { recursive: true });
+    fs.writeFileSync(path.join(obsoleteChild, 'stale.txt'), 'stale\n');
+    rewriteOcMarker(ocDestination);
+    assert.equal(opencodeStageKind(ocDestination), 'owned');
+
+    let sawBusy = false;
+    let readdirAfterBusy = 0;
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('live oc dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRmdir = hookFs('rmdirSync', original => target => {
+      if (!sawBusy && path.resolve(String(target)) === path.resolve(obsoleteChild)) {
+        sawBusy = true;
+        if (kind === 'parent') {
+          fs.renameSync(ocConfigDir, path.join(homeDir, `relocated-oc-obsolete-${kind}`));
+          fs.symlinkSync(outsideDir, ocConfigDir, linkType);
+        } else if (kind === 'ancestor') {
+          fs.renameSync(obsoleteParent, path.join(homeDir, `relocated-oc-obsolete-${kind}`));
+          fs.symlinkSync(outsideDir, obsoleteParent, linkType);
+        } else {
+          fs.renameSync(obsoleteChild, path.join(homeDir, `relocated-oc-obsolete-${kind}`));
+          fs.symlinkSync(outsideDir, obsoleteChild, linkType);
+        }
+        throw Object.assign(new Error('obsolete oc dir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+    const unhookReaddir = hookFs('readdirSync', original => (target, opts) => {
+      if (sawBusy && path.resolve(String(target)) === path.resolve(obsoleteChild)) readdirAfterBusy++;
+      return original(target, opts);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      kind === 'ancestor' ? /Refusing to traverse symbolic link\./ : /Refusing to replace a symbolic link\./,
+    );
+    unhookReaddir();
+    unhookRmdir();
+    unhookRename();
+
+    assert.equal(sawBusy, true);
+    assert.equal(readdirAfterBusy, 0, `OpenCode removeObsoleteDirs catch (${kind}) must not call directoryHasOnlyEmptySubdirs through a link`);
+  }
+
+  // 4. removeStageInPlace catch verifies checkConfigParent and refuseLink(ocDestination) on EBUSY before directoryHasOnlyEmptySubdirs.
+  for (const kind of ['parent', 'destination']) {
+    const { homeDir } = installerFixture(t);
+    const ocConfigDir = path.join(homeDir, `oc-r14-remove-stage-${kind}`);
+    const ocDestination = path.join(ocConfigDir, PLUGIN_NAME);
+    const configPath = path.join(ocConfigDir, 'opencode.json');
+    const outsideDir = path.join(homeDir, `outside-oc-remove-stage-${kind}`);
+    fs.mkdirSync(path.join(outsideDir, PLUGIN_NAME), { recursive: true });
+
+    let inRollback = false;
+    let sawBusy = false;
+    let readdirAfterBusy = 0;
+    const unhookLink = hookFs('linkSync', original => (from, to) => {
+      if (path.resolve(String(to)) === path.resolve(configPath)) {
+        inRollback = true;
+        throw Object.assign(new Error('simulated opencode.json publish EIO'), { code: 'EIO' });
+      }
+      return original(from, to);
+    });
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (inRollback && path.resolve(String(from)) === path.resolve(ocDestination)) {
+        throw Object.assign(new Error('locked oc destination forces undoInPlace remove'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRmdir = hookFs('rmdirSync', original => target => {
+      if (inRollback && !sawBusy && path.resolve(String(target)) === path.resolve(ocDestination)) {
+        sawBusy = true;
+        if (kind === 'parent') {
+          fs.renameSync(ocConfigDir, path.join(homeDir, `relocated-oc-remove-stage-${kind}`));
+          fs.symlinkSync(outsideDir, ocConfigDir, linkType);
+        } else {
+          original(ocDestination);
+          fs.symlinkSync(outsideDir, ocDestination, linkType);
+        }
+        throw Object.assign(new Error('removeStageInPlace oc root EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+    const unhookReaddir = hookFs('readdirSync', original => (target, opts) => {
+      if (sawBusy && path.resolve(String(target)) === path.resolve(ocDestination)) readdirAfterBusy++;
+      return original(target, opts);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      error => /Rollback could not finish/.test(error.message) && /Refusing to replace a symbolic link\./.test(error.message),
+    );
+    unhookReaddir();
+    unhookRmdir();
+    unhookRename();
+    unhookLink();
+
+    assert.equal(sawBusy, true);
+    assert.equal(readdirAfterBusy, 0, `OpenCode removeStageInPlace catch (${kind}) must not call directoryHasOnlyEmptySubdirs through a link`);
+  }
+});

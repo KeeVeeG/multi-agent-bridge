@@ -4739,3 +4739,443 @@ test('R13 C10 P2-2: Antigravity prepareAntigravityStage cleans truncated sidecar
     assert.equal(fs.readFileSync(outsideMarker, 'utf8'), 'keep-outside-sidecar-marker\n', 'must never unlink outside decoy through symlinked sidecarDir');
   }
 });
+
+test('R14 C10 P2-2: Antigravity snapshotDirectory rechecks backupDir before restrictDirectory and verifies source/backup ancestors on every copyWalk and copySnapshotFile retry', async t => {
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+  // 1. Swapping backupDir to a symlink/junction right after mkdirSync aborts before restrictDirectory(backupDir).
+  {
+    const { homeDir } = installerFixture(t);
+    const outsideTarget = path.join(homeDir, 'outside-ag-snap-restrict');
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    if (process.platform !== 'win32') fs.chmodSync(outsideTarget, 0o755);
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+
+    let swapped = false;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('live dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookMkdir = hookFs(t, 'mkdirSync', original => (target, opts) => {
+      const res = original(target, opts);
+      const targetStr = String(target);
+      if (!swapped && path.basename(targetStr).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        swapped = true;
+        fs.rmdirSync(targetStr);
+        fs.symlinkSync(outsideTarget, targetStr, linkType);
+      }
+      return res;
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 500 },
+      }),
+      /Refusing to replace a symbolic link\./,
+    );
+    unhookMkdir();
+    unhookRename();
+
+    assert.equal(swapped, true);
+    assert.deepEqual(fs.readdirSync(outsideTarget), [], 'must not copy snapshot files into symlinked backupDir');
+    if (process.platform !== 'win32') {
+      assert.equal(fs.lstatSync(outsideTarget).mode & 0o777, 0o755, 'restrictDirectory must not chmod through symlinked backupDir');
+    }
+  }
+
+  // 2. Swapping sourceDir/lib to a symlink/junction during copyWalk readdirSync retry aborts via verifyAncestorsNoLinks(sourceDir, 'lib/_').
+  {
+    const { homeDir } = installerFixture(t);
+    const outsideLib = path.join(homeDir, 'outside-ag-snap-lib');
+    fs.mkdirSync(outsideLib, { recursive: true });
+    fs.writeFileSync(path.join(outsideLib, 'decoy.mjs'), 'export const decoy = true;\n');
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    const libDir = path.join(agDestination, 'lib');
+
+    let inSnapshot = false;
+    let libReaddirAttempts = 0;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        inSnapshot = true;
+        throw Object.assign(new Error('live dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookReaddir = hookFs(t, 'readdirSync', original => (target, opts) => {
+      if (inSnapshot && opts === undefined && path.resolve(String(target)) === path.resolve(libDir)) {
+        libReaddirAttempts++;
+        if (libReaddirAttempts === 1) {
+          fs.renameSync(libDir, path.join(homeDir, 'relocated-ag-snap-lib'));
+          fs.symlinkSync(outsideLib, libDir, linkType);
+          throw Object.assign(new Error('transient snapshot readdir EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return original(target, opts);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 500 },
+      }),
+      /Refusing to traverse symbolic link\./,
+    );
+    unhookReaddir();
+    unhookRename();
+
+    assert.equal(libReaddirAttempts, 1, 'verifyAncestorsNoLinks must abort before second readdirSync on symlinked source subdir');
+  }
+
+  // 3. Swapping sourceDir/config to a symlink/junction during copyWalk lstatSync(srcEntry) retry aborts via verifyAncestorsNoLinks(sourceDir, rel).
+  {
+    const { homeDir } = installerFixture(t);
+    const outsideConfig = path.join(homeDir, 'outside-ag-snap-config');
+    fs.mkdirSync(outsideConfig, { recursive: true });
+    fs.writeFileSync(path.join(outsideConfig, 'plugin-source.json'), '{}');
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    const configSubdir = path.join(agDestination, 'config');
+    const targetEntry = path.join(configSubdir, 'plugin-source.json');
+
+    let inSnapshot = false;
+    let entryLstatAttempts = 0;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        inSnapshot = true;
+        throw Object.assign(new Error('live dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookLstat = hookFs(t, 'lstatSync', original => (target, opts) => {
+      if (inSnapshot && path.resolve(String(target)) === path.resolve(targetEntry)) {
+        entryLstatAttempts++;
+        if (entryLstatAttempts === 1) {
+          fs.renameSync(configSubdir, path.join(homeDir, 'relocated-ag-snap-config'));
+          fs.symlinkSync(outsideConfig, configSubdir, linkType);
+          throw Object.assign(new Error('transient snapshot lstat EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return original(target, opts);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 500 },
+      }),
+      /Refusing to traverse symbolic link\./,
+    );
+    unhookLstat();
+    unhookRename();
+
+    assert.equal(entryLstatAttempts, 1, 'verifyAncestorsNoLinks must abort before second lstatSync(srcEntry)');
+  }
+
+  // 4. Swapping backupDir/lib to a symlink/junction during copyWalk mkdirSync(dstEntry) retry aborts via verifyAncestorsNoLinks(backupDir, rel).
+  {
+    const { homeDir } = installerFixture(t);
+    const outsideLib = path.join(homeDir, 'outside-ag-snap-dst-lib');
+    fs.mkdirSync(outsideLib, { recursive: true });
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+
+    let backupDir = null;
+    let nestedMkdirAttempts = 0;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        backupDir = String(to);
+        throw Object.assign(new Error('live dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookMkdir = hookFs(t, 'mkdirSync', original => (target, opts) => {
+      if (backupDir) {
+        const expectedProviders = path.resolve(backupDir, 'lib', 'providers');
+        if (path.resolve(String(target)) === expectedProviders) {
+          nestedMkdirAttempts++;
+          if (nestedMkdirAttempts === 1) {
+            const backupLib = path.join(backupDir, 'lib');
+            fs.renameSync(backupLib, path.join(homeDir, 'relocated-ag-snap-dst-lib'));
+            fs.symlinkSync(outsideLib, backupLib, linkType);
+            throw Object.assign(new Error('transient snapshot mkdir EBUSY'), { code: 'EBUSY' });
+          }
+        }
+      }
+      return original(target, opts);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 500 },
+      }),
+      /Refusing to traverse symbolic link\./,
+    );
+    unhookMkdir();
+    unhookRename();
+
+    assert.equal(nestedMkdirAttempts, 1, 'verifyAncestorsNoLinks must abort before second mkdirSync(dstEntry)');
+    assert.deepEqual(fs.readdirSync(outsideLib), [], 'must not create subdirectory inside symlinked backupDir/lib');
+  }
+
+  // 5. Swapping backupDir/lib to a symlink/junction during copySnapshotFile retry aborts before unlinkSync or second copyPrivateFile.
+  {
+    const { homeDir } = installerFixture(t);
+    const outsideLib = path.join(homeDir, 'outside-ag-snap-copy-lib');
+    const outsideDecoy = path.join(outsideLib, 'diagnostics.mjs');
+    fs.mkdirSync(outsideLib, { recursive: true });
+    fs.writeFileSync(outsideDecoy, 'keep-outside-diagnostics');
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+
+    let backupDir = null;
+    let copyAttempts = 0;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        backupDir = String(to);
+        throw Object.assign(new Error('live dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookCopy = hookFs(t, 'copyFileSync', original => (src, dst, mode) => {
+      if (backupDir && path.resolve(String(dst)) === path.resolve(backupDir, 'lib', 'diagnostics.mjs')) {
+        copyAttempts++;
+        if (copyAttempts === 1) {
+          const backupLib = path.join(backupDir, 'lib');
+          fs.renameSync(backupLib, path.join(homeDir, 'relocated-ag-snap-copy-lib'));
+          fs.symlinkSync(outsideLib, backupLib, linkType);
+          throw Object.assign(new Error('transient snapshot copyFile EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return original(src, dst, mode);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 500 },
+      }),
+      /Refusing to traverse symbolic link\./,
+    );
+    unhookCopy();
+    unhookRename();
+
+    assert.equal(copyAttempts, 1, 'copySnapshotFile retry must abort via verifyAncestorsNoLinks(backupDir, rel) before retry 2');
+    assert.equal(fs.readFileSync(outsideDecoy, 'utf8'), 'keep-outside-diagnostics', 'must neither unlink nor overwrite outside decoy through symlinked backupDir/lib');
+  }
+});
+
+test('R14 C10 P2-3: Antigravity removeObsoleteDirs and removeStageInPlace catch blocks verify parent, ancestors, and target links before directoryHasOnlyEmptySubdirs', async t => {
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+  // 1a & 1b. removeObsoleteDirs catch refuses symlinked ancestor or symlinked obsolete dir on EBUSY before calling directoryHasOnlyEmptySubdirs.
+  for (const kind of ['ancestor', 'target']) {
+    const { homeDir } = installerFixture(t);
+    const outsideDir = path.join(homeDir, `outside-ag-obsolete-${kind}`);
+    fs.mkdirSync(path.join(outsideDir, 'obsolete-child'), { recursive: true });
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    seedPriorAntigravityRelease(agDestination, {
+      version: '1.0.0',
+      staleFiles: { 'lib/obsolete-parent/obsolete-child/stale.txt': 'stale\n' },
+    });
+    const obsoleteParent = path.join(agDestination, 'lib', 'obsolete-parent');
+    const obsoleteChild = path.join(obsoleteParent, 'obsolete-child');
+
+    let sawBusy = false;
+    let readdirAfterBusy = 0;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('live dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => target => {
+      if (!sawBusy && path.resolve(String(target)) === path.resolve(obsoleteChild)) {
+        sawBusy = true;
+        if (kind === 'ancestor') {
+          fs.renameSync(obsoleteParent, path.join(homeDir, `relocated-ag-obsolete-${kind}`));
+          fs.symlinkSync(outsideDir, obsoleteParent, linkType);
+        } else {
+          fs.renameSync(obsoleteChild, path.join(homeDir, `relocated-ag-obsolete-${kind}`));
+          fs.symlinkSync(outsideDir, obsoleteChild, linkType);
+        }
+        throw Object.assign(new Error('obsolete dir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+    const unhookReaddir = hookFs(t, 'readdirSync', original => (target, opts) => {
+      if (sawBusy && path.resolve(String(target)) === path.resolve(obsoleteChild)) readdirAfterBusy++;
+      return original(target, opts);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      kind === 'ancestor' ? /Refusing to traverse symbolic link\./ : /Refusing to replace a symbolic link\./,
+    );
+    unhookReaddir();
+    unhookRmdir();
+    unhookRename();
+
+    assert.equal(sawBusy, true);
+    assert.equal(readdirAfterBusy, 0, `removeObsoleteDirs catch (${kind}) must not call directoryHasOnlyEmptySubdirs through a link`);
+  }
+
+  // 1c. removeObsoleteDirs catch continues cleanly when ancestor vanishes (ENOENT) before verifyAncestorsNoLinks(..., { allowMissing: true }).
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    seedPriorAntigravityRelease(agDestination, {
+      version: '1.0.0',
+      staleFiles: { 'lib/obsolete-parent/obsolete-child/stale.txt': 'stale\n' },
+    });
+    const obsoleteParent = path.join(agDestination, 'lib', 'obsolete-parent');
+    const obsoleteChild = path.join(obsoleteParent, 'obsolete-child');
+
+    let sawBusy = false;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('live dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => target => {
+      if (!sawBusy && path.resolve(String(target)) === path.resolve(obsoleteChild)) {
+        sawBusy = true;
+        original(obsoleteChild);
+        original(obsoleteParent);
+        throw Object.assign(new Error('obsolete dir raced EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+
+    const upgraded = prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: {},
+      codex: false,
+      claude: false,
+      antigravity: true,
+      log() {},
+      liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+    });
+    unhookRmdir();
+    unhookRename();
+
+    assert.equal(sawBusy, true);
+    assert.equal(upgraded.antigravityInPlaceReplaced, true);
+    assert.equal(fs.existsSync(obsoleteParent), false);
+  }
+
+  // 2a & 2b. removeStageInPlace catch refuses symlinked parent or symlinked destination on EBUSY before calling directoryHasOnlyEmptySubdirs.
+  for (const kind of ['parent', 'destination']) {
+    const { homeDir } = installerFixture(t);
+    const agPluginsDir = path.join(homeDir, '.gemini', 'config', 'plugins');
+    const agDestination = path.join(agPluginsDir, PLUGIN_NAME);
+    const sidecarPath = path.join(homeDir, '.gemini', 'config', 'sidecars', 'multi-agent-bridge-host', 'sidecar.json');
+    const outsideDir = path.join(homeDir, `outside-ag-remove-stage-${kind}`);
+    fs.mkdirSync(path.join(outsideDir, PLUGIN_NAME), { recursive: true });
+
+    let inRollback = false;
+    let sawBusy = false;
+    let readdirAfterBusy = 0;
+    const unhookLink = hookFs(t, 'linkSync', original => (from, to) => {
+      if (path.resolve(String(to)) === path.resolve(sidecarPath)) {
+        inRollback = true;
+        throw Object.assign(new Error('simulated sidecar publish EIO'), { code: 'EIO' });
+      }
+      return original(from, to);
+    });
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (inRollback && path.resolve(String(from)) === path.resolve(agDestination)) {
+        throw Object.assign(new Error('locked destination forces undoInPlace remove'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => target => {
+      if (inRollback && !sawBusy && path.resolve(String(target)) === path.resolve(agDestination)) {
+        sawBusy = true;
+        if (kind === 'parent') {
+          fs.renameSync(agPluginsDir, path.join(homeDir, `relocated-ag-remove-stage-${kind}`));
+          fs.symlinkSync(outsideDir, agPluginsDir, linkType);
+        } else {
+          original(agDestination);
+          fs.symlinkSync(outsideDir, agDestination, linkType);
+        }
+        throw Object.assign(new Error('removeStageInPlace root EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+    const unhookReaddir = hookFs(t, 'readdirSync', original => (target, opts) => {
+      if (sawBusy && path.resolve(String(target)) === path.resolve(agDestination)) readdirAfterBusy++;
+      return original(target, opts);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      error => /Rollback could not finish/.test(error.message) &&
+        (kind === 'parent' ? /Refusing to traverse symbolic link\./ : /Refusing to replace a symbolic link\./).test(error.message),
+    );
+    unhookReaddir();
+    unhookRmdir();
+    unhookRename();
+    unhookLink();
+
+    assert.equal(sawBusy, true);
+    assert.equal(readdirAfterBusy, 0, `removeStageInPlace catch (${kind}) must not call directoryHasOnlyEmptySubdirs through a link`);
+  }
+});

@@ -207,7 +207,7 @@
     }),
   });
   const state = { chats: new Map(), providers: new Map([['claude', LEGACY_CLAUDE_PROVIDER]]), defaultApp: 'claude', providerFilter: 'all',
-    catalogCursor: null, pendingCursorApps: null, catalogWarnings: [], catalogMoreWarnings: [], catalogAppendError: '', catalogSignature: '', catalogLoading: false, seenFullCatalog: false, ownerCopy: true,
+    catalogCursor: null, pendingCursorApps: null, catalogExhausted: false, catalogWarnings: [], catalogMoreWarnings: [], catalogAppendError: '', catalogSignature: '', catalogLoading: false, seenFullCatalog: false, ownerCopy: true,
     selected: null, tab: 'contacted', query: '', owner: null, ready: false, ownerChanged: false, stopped: false, connectionError: '',
     drafts: new Map(), revisions: new Map(), histories: new Map(), sends: new Map(), refusals: new Map(), outbox: new Map(),
     contacted: new Set(), noticeRetries: new Set(), refreshing: false, refreshQueued: false };
@@ -580,11 +580,13 @@
     if (!object(chat) || typeof chat.session_id !== 'string' || !chat.session_id) return null;
     const app = typeof chat.app === 'string' && APP_ID.test(chat.app) ? chat.app : state.defaultApp;
     const p = providerFor(app);
+    const rawTitle = string(chat.title);
     return {
       key: chatKey(app, chat.session_id),
       app,
       session_id: chat.session_id,
-      title: string(chat.title) || `${p.display_name} conversation`,
+      title: rawTitle || `${p.display_name} conversation`,
+      has_title: Boolean(rawTitle),
       cwd: string(chat.cwd),
       project_id: string(chat.project_id),
       status: string(chat.status),
@@ -594,13 +596,26 @@
       last_contact_at: chat.last_contact_at ?? null,
     };
   }
+  function mergeChat(prev, incoming) {
+    if (!prev) return incoming;
+    return {
+      ...incoming,
+      title: incoming.has_title ? incoming.title : (prev.has_title ? prev.title : incoming.title),
+      has_title: incoming.has_title || prev.has_title,
+      cwd: incoming.cwd || prev.cwd,
+      project_id: incoming.project_id || prev.project_id,
+      entrypoint: incoming.entrypoint || (incoming.live ? prev.entrypoint : ''),
+      last_activity_at: incoming.last_activity_at ?? prev.last_activity_at,
+      last_contact_at: incoming.last_contact_at ?? prev.last_contact_at,
+    };
+  }
   const ownerChangedMessage = 'The Codex context changed. Copy any drafts you need, then reopen in the original chat.';
   const restoredKeys = new Set();
   const restoredDrafts = new Map();
   const storedChatKey = id => id.includes('\0') ? id : chatKey(state.defaultApp, id);
   function freezeOwner() {
     if (!state.ownerChanged) saveFrozenDrafts();
-    state.ownerChanged = true; state.ready = false;
+    state.ownerChanged = true; state.ready = false; state.catalogExhausted = false;
     if (poll !== null && typeof clearInterval === 'function') clearInterval(poll);
     poll = null;
     const frozenError = new Error(ownerChangedMessage);
@@ -648,7 +663,9 @@
           const [app, session_id] = id.split('\0');
           if (!APP_ID.test(app) || !session_id || id !== chatKey(app, session_id)) continue;
           restoredKeys.add(id);
-          state.chats.set(id, normalizeChat({ app, session_id, title: `Draft · ${session_id}`, live: false }));
+          const restored = normalizeChat({ app, session_id, title: `Draft · ${session_id}`, live: false });
+          restored.has_title = false;
+          state.chats.set(id, restored);
         }
       } catch { /* isolated frames can deny tab storage */ }
     }
@@ -731,7 +748,7 @@
     const moreWarnings = new Set();
     const keepWarning = warning => !/^The catalog scan is incomplete/.test(warning);
     pages.forEach((page, index) => {
-      for (const chat of page.sessions.map(normalizeChat)) if (chat) seen.set(chat.key, chat);
+      for (const chat of page.sessions.map(normalizeChat)) if (chat) seen.set(chat.key, mergeChat(seen.get(chat.key), chat));
       const target = mode === 'append' || index > 0 ? moreWarnings : page1Warnings;
       for (const warning of page.warnings) if (keepWarning(warning)) target.add(warning);
     });
@@ -752,6 +769,8 @@
         const incoming = next.get(key);
         if (mode !== 'append' && preserveLive && !incoming.live) {
           next.set(key, { ...chat, last_contact_at: incoming.last_contact_at ?? chat.last_contact_at });
+        } else {
+          next.set(key, mergeChat(chat, incoming));
         }
         continue;
       }
@@ -765,9 +784,16 @@
     if (mode !== 'poll') {
       state.catalogCursor = cursor;
       state.pendingCursorApps = pagePendingApps;
-    } else if (complete && pages[0]?.full) {
-      state.catalogCursor = null;
-      state.pendingCursorApps = pagePendingApps;
+      state.catalogExhausted = !cursor && (mode === 'append' || pages.length > 1);
+    } else if (pages[0]?.full) {
+      if (complete) {
+        state.catalogCursor = null;
+        state.pendingCursorApps = pagePendingApps;
+        state.catalogExhausted = false;
+      } else if (!state.catalogCursor && !state.catalogExhausted && pages[0].cursor) {
+        state.catalogCursor = pages[0].cursor;
+        state.pendingCursorApps = pagePendingApps;
+      }
     }
     if (mode === 'append') {
       state.catalogMoreWarnings = [...new Set([...state.catalogMoreWarnings, ...moreWarnings])];

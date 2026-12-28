@@ -35,6 +35,9 @@ const validVersion = value => (typeof value === 'string' && VERSION_TOKEN_RE.tes
 const hostRuntimeVersion = validVersion(runtimeVersion.split('+')[0]) ?? runtimeVersion;
 const MAX_BG_BATCHES_PER_CYCLE = 40;
 const CALLER_GET_TIMEOUT_MS = 6_000;
+const LIST_HOST_TIMEOUT_MS = 15_000;
+const LIST_GROUP_HEADROOM_MS = 250;
+const LIST_GROUP_MIN_REM_MS = 500;
 const HOST_FILE = 'antigravity-host.json';
 const LS_EXITED_FILE = 'ls-exited.json';
 const MAX_LS_EXITED_BYTES = 512;
@@ -468,7 +471,10 @@ function pickPriorityError(current, incoming) {
 async function probeHostsConcurrently(hosts, { signal, timeoutMs, isMatch }) {
   throwIfStopped(signal);
   if (hosts.length === 0) return { matched: null, fallbackHealth: null, lastError: null };
-  const effectiveTimeoutMs = Math.max(1, timeoutMs);
+  const parentRem = remainingMs(signal);
+  const effectiveTimeoutMs = hosts.length > 1 && Number.isFinite(parentRem) && parentRem > LIST_GROUP_MIN_REM_MS
+    ? Math.min(Math.max(1, timeoutMs), Math.max(LIST_GROUP_HEADROOM_MS, Math.floor(parentRem - LIST_GROUP_HEADROOM_MS)))
+    : Math.max(1, timeoutMs);
   const probeController = new AbortController();
   const EARLY_STOP = Symbol('early_probe_stop');
   const onParentAbort = () => probeController.abort(signal.reason);
@@ -495,6 +501,7 @@ async function probeHostsConcurrently(hosts, { signal, timeoutMs, isMatch }) {
       try {
         const health = await requestAntigravityHost(host, '/health', {}, {
           signal: probeController.signal,
+          deadlineSignal: signal,
           timeoutMs: effectiveTimeoutMs,
         });
         outcomes[index] = { ok: true, host, health, matched: Boolean(isMatch(health, host)) };
@@ -1340,20 +1347,22 @@ export async function startAntigravityHostServer({
   }
 }
 
-function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 15_000, mutating = false, targetStatus } = {}) {
+function requestAntigravityHost(host, endpointPath, body, { signal, deadlineSignal, timeoutMs = 15_000, mutating = false, targetStatus } = {}) {
+  const budgetSignal = deadlineSignal ?? signal;
   throwIfStopped(signal);
+  if (budgetSignal !== signal) throwIfStopped(budgetSignal);
   if (hasUnsafeNodeDebug()) {
     throw failure(`Node debug tracing can expose Antigravity credentials and message text. ${UNSAFE_NODE_DEBUG_ADVICE}`, 'access_denied', { deliveryUnknown: false });
   }
-  if (mutating) beforeWrite(signal);
+  if (mutating) beforeWrite(budgetSignal);
   const payload = Buffer.from(JSON.stringify(body ?? {}), 'utf8');
   if (Buffer.byteLength(payload) > MAX_REQUEST_BYTES) {
     throw failure('Antigravity host request exceeds maximum size.', 'invalid_argument', { deliveryUnknown: false });
   }
   const useContinue = Buffer.byteLength(payload) > EXPECT_CONTINUE_BYTES;
   const pskKey = Buffer.from(host.token, 'hex');
-  const rem = remainingMs(signal);
-  if (rem <= 0) throwIfStopped(signal);
+  const rem = remainingMs(budgetSignal);
+  if (rem <= 0) throwIfStopped(budgetSignal);
   const signalBinds = Number.isFinite(rem) && rem <= timeoutMs;
   const waitMs = Math.max(1, Math.min(timeoutMs, rem));
   const trace = currentTraceId();
@@ -1376,6 +1385,7 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
       settled = true;
       if (timer) clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      if (budgetSignal && budgetSignal !== signal) budgetSignal.removeEventListener('abort', onDeadlineAbort);
       span.annotate({ wrote });
       if (error) {
         req.destroy();
@@ -1523,8 +1533,8 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
       });
     });
 
-    const onAbort = () => {
-      const deadline = signal?.reason?.code === 'BRIDGE_DEADLINE';
+    const abortFrom = source => {
+      const deadline = source?.reason?.code === 'BRIDGE_DEADLINE';
       if (deadline) span.annotate({ detail: 'host_http_timeout' });
       if (wrote) {
         const elapsedText = formatElapsedSeconds(performance.now() - startedAt);
@@ -1534,25 +1544,30 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
             : failure(`The Antigravity send (${safeEndpoint}) was cancelled after ${elapsedText}${statusNote}; delivery is unconfirmed.`, 'delivery_unconfirmed', { deliveryUnknown: true, name: 'AbortError', code: 'ABORT_ERR' }),
         );
       } else {
-        finish(stopError(signal));
+        finish(stopError(source));
       }
     };
+    const onAbort = () => abortFrom(signal);
+    const onDeadlineAbort = () => abortFrom(budgetSignal);
 
     const timer = signalBinds ? null : setTimeout(() => {
       span.annotate({ detail: 'host_http_timeout' });
       const elapsedText = formatElapsedSeconds(performance.now() - startedAt);
-      if (signal?.aborted || remainingMs(signal) <= 0) {
+      if (signal?.aborted || budgetSignal?.aborted || remainingMs(budgetSignal) <= 0) {
         if (wrote) {
-          const deadline = signal?.reason?.code === 'BRIDGE_DEADLINE' || remainingMs(signal) <= 0;
+          const deadline = signal?.reason?.code === 'BRIDGE_DEADLINE'
+            || budgetSignal?.reason?.code === 'BRIDGE_DEADLINE'
+            || remainingMs(budgetSignal) <= 0;
           finish(
             deadline
               ? failure(`The Antigravity send (${safeEndpoint}) reached its time limit after ${elapsedText}${statusNote}; delivery is unconfirmed.`, 'delivery_unconfirmed', { deliveryUnknown: true, code: 'BRIDGE_DEADLINE' })
               : failure(`The Antigravity send (${safeEndpoint}) was cancelled after ${elapsedText}${statusNote}; delivery is unconfirmed.`, 'delivery_unconfirmed', { deliveryUnknown: true, name: 'AbortError', code: 'ABORT_ERR' }),
           );
         } else {
+          const stopSource = budgetSignal?.aborted || remainingMs(budgetSignal) <= 0 ? budgetSignal : signal;
           let stopped;
-          try { throwIfStopped(signal); } catch (err) { stopped = err; }
-          finish(stopped ?? stopError(signal));
+          try { throwIfStopped(stopSource); } catch (err) { stopped = err; }
+          finish(stopped ?? stopError(stopSource));
         }
         return;
       }
@@ -1568,6 +1583,7 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
       if (settled) return;
       if (responseReceived && (error?.code === 'EPIPE' || error?.code === 'ECONNRESET')) return;
       if (signal?.aborted) return onAbort();
+      if (budgetSignal?.aborted) return onDeadlineAbort();
       const errCode = safeErrCode(error);
       const meta = [errCode, formatElapsedSeconds(performance.now() - startedAt)].filter(Boolean).join(', ');
       if (wrote) {
@@ -1582,13 +1598,15 @@ function requestAntigravityHost(host, endpointPath, body, { signal, timeoutMs = 
     });
 
     signal?.addEventListener('abort', onAbort, { once: true });
+    if (budgetSignal && budgetSignal !== signal) budgetSignal.addEventListener('abort', onDeadlineAbort, { once: true });
     if (signal?.aborted) return onAbort();
+    if (budgetSignal?.aborted) return onDeadlineAbort();
 
     const writePayload = () => {
       if (settled || responseReceived) return;
       if (mutating) {
         try {
-          beforeWrite(signal);
+          beforeWrite(budgetSignal);
         } catch (error) {
           return finish(error);
         }
@@ -1660,10 +1678,6 @@ function listBudgetFromSignal(signal) {
   return Math.max(1_000, Math.min(Math.floor(rem - 1_000), 14_000));
 }
 
-const LIST_HOST_TIMEOUT_MS = 15_000;
-const LIST_GROUP_HEADROOM_MS = 250;
-const LIST_GROUP_MIN_REM_MS = 500;
-
 async function listFromHostGroups(groups, { limit, signal, direct }) {
   const budgetMs = listBudgetFromSignal(signal);
   const body = budgetMs !== undefined ? { limit, budgetMs } : { limit };
@@ -1676,10 +1690,11 @@ async function listFromHostGroups(groups, { limit, signal, direct }) {
 
   const hosts = groups.map(async group => {
     let groupError;
+    const sliceBudget = !boundedByOuter && (Boolean(direct) || groups.length > 1 || group.length > 1);
     for (let i = 0; i < group.length; i++) {
       const host = group[i];
       let hostTimeoutMs = LIST_HOST_TIMEOUT_MS;
-      if (!boundedByOuter) {
+      if (sliceBudget) {
         const leftInGroup = Math.floor(groupDeadline - performance.now());
         if (leftInGroup <= 0) {
           groupError = pickPriorityError(groupError, failure('Antigravity host did not answer /list in time.', 'route_unverified'));
@@ -1690,7 +1705,7 @@ async function listFromHostGroups(groups, { limit, signal, direct }) {
           ? Math.min(leftInGroup, Math.max(LIST_GROUP_HEADROOM_MS, Math.floor(leftInGroup / remainingHosts)))
           : leftInGroup;
       }
-      const hostBody = !boundedByOuter && (budgetMs !== undefined || group.length > 1)
+      const hostBody = sliceBudget && (budgetMs !== undefined || group.length > 1)
         ? { limit, budgetMs: Math.max(1_000, Math.min(budgetMs ?? (LIST_HOST_TIMEOUT_MS - 1_000), Math.floor(hostTimeoutMs - 500))) }
         : body;
       try {
@@ -1744,7 +1759,7 @@ async function listFromHostGroups(groups, { limit, signal, direct }) {
     }
   }
   if (succeeded === 0) {
-    throw local?.error ?? lastError ?? failure('No registered Antigravity host answered the listing request.', 'route_unavailable');
+    throw pickPriorityError(local?.error, lastError) ?? failure('No registered Antigravity host answered the listing request.', 'route_unavailable');
   }
   if (lastError) {
     warnings.push('Some registered Antigravity hosts did not answer; the conversation list may be incomplete.');
@@ -1788,12 +1803,17 @@ export async function listAntigravityConversations({ stateDir, env = process.env
         },
       });
     }
+    const baseDirectTimeoutMs = listBudgetFromSignal(signal);
+    const directRem = remainingMs(signal);
+    const directTimeoutMs = otherGroups.length > 0 && Number.isFinite(directRem) && directRem > LIST_GROUP_MIN_REM_MS
+      ? Math.min(baseDirectTimeoutMs, Math.max(LIST_GROUP_HEADROOM_MS, Math.floor(directRem - LIST_GROUP_HEADROOM_MS)))
+      : baseDirectTimeoutMs;
     const direct = listAntigravityConversationsDirect({
       lsAddress,
       csrfToken,
       limit,
       signal,
-      timeoutMs: listBudgetFromSignal(signal),
+      timeoutMs: directTimeoutMs,
       env,
       stateDir,
       listState: getDirectListState(lsAddress, csrfToken),
@@ -1933,7 +1953,10 @@ async function resolveWithDirectLs({ stateDir, env, conversationId, signal, forC
     throw failedPreferredError ?? pickPriorityError(directError, found.lastError);
   }
   if (directError.reason !== 'target_unavailable' && found.targetMissingError) found.targetMissingError.viaSharedHost = true;
-  throw found.lastError ?? failedPreferredError ?? found.targetMissingError ?? directError;
+  const transportError = directError.reason === 'target_unavailable'
+    ? found.lastError
+    : (found.lastError ? pickPriorityError(directError, found.lastError) : undefined);
+  throw transportError ?? failedPreferredError ?? found.targetMissingError ?? directError;
 }
 
 export async function resolveAntigravityTarget({ stateDir, env = process.env, conversationId, signal, antigravity, forCaller = false, platform = process.platform } = {}) {

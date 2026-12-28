@@ -772,6 +772,7 @@ test('bridge_doctor covers all 4 Antigravity readiness matrices', async t => {
       registryDir: claude.registryDir,
       parentPid: process.pid,
       processProbe: claude.processProbe,
+      platform: 'win32',
       env: { CLAUDE_CODE_MESSAGING_SOCKET: claude.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
     });
     assert.equal(claudeDoctor.application, 'claude');
@@ -782,6 +783,7 @@ test('bridge_doctor covers all 4 Antigravity readiness matrices', async t => {
       stateDir: fixture.stateDir,
       registryDir: claude.registryDir,
       processProbe: claude.processProbe,
+      platform: 'win32',
       metadata: { 'openai/threadId': codex.threadId },
       env: { CODEX_APP_TOOLS_PIPE_PATH: codex.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
     });
@@ -821,6 +823,13 @@ test('bridge_doctor covers all 4 Antigravity readiness matrices', async t => {
     const fixture = await nativeFixture(t);
     const csrfToken = 'csrf-doc-3';
     const ls = await mockLsServer(t, { csrfToken, conversations: new Map() });
+    const host = await startAntigravityHostServer({
+      stateDir: fixture.stateDir,
+      lsAddress: ls.lsAddress,
+      csrfToken,
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: process.execPath },
+    });
+    t.after(() => host.close());
     const emptyRegistry = path.join(fixture.root, 'empty-claude-reg');
     fs.mkdirSync(emptyRegistry, { recursive: true });
     const codex = await codexDesktopFixture(t, fixture.cwd, { threadId: 'codex-doc-3' });
@@ -829,17 +838,16 @@ test('bridge_doctor covers all 4 Antigravity readiness matrices', async t => {
     const doc = await executeBridgeTool('bridge_doctor', {}, {
       stateDir: fixture.stateDir,
       registryDir: emptyRegistry,
+      platform: 'win32',
       metadata: { 'com.google.antigravity/conversationId': 'ag-doc-3' },
       env: {
-        ANTIGRAVITY_LS_ADDRESS: ls.lsAddress,
-        ANTIGRAVITY_CSRF_TOKEN: csrfToken,
-        MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: process.execPath,
         MULTI_AGENT_BRIDGE_DAEMON: 'off',
       },
     });
     assert.equal(doc.application, 'antigravity');
     assert.equal(doc.ready, true);
     assert.equal(doc.checks.find(c => c.name === 'antigravity_host')?.status, 'pass');
+    assert.equal(doc.checks.find(c => c.name === 'antigravity_binary')?.status, 'pass');
     assert.equal(doc.checks.find(c => c.name === 'codex_context')?.status, 'pass');
   }
 

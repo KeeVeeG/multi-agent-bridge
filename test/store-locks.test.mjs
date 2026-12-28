@@ -7,7 +7,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
 import { createSession, processAlive, readSession, updateSession, readMacProcessStart, macLockOwnerAlive, withStateLock, withStateLockAsync } from '../lib/store.mjs';
 import { inspectStateLocks } from '../lib/state-lock.mjs';
-import { CallDeadlineError, deadlineOf, startCall } from '../lib/call-time.mjs';
+import { readProcessStart, stopProcessProbe } from '../lib/providers/claude/process.mjs';
+import { CallDeadlineError, cancelledError, deadlineOf, startCall } from '../lib/call-time.mjs';
 import { nativeFixture as fixture } from './native-helpers.mjs';
 
 const storeUrl = new URL('../lib/store.mjs', import.meta.url).href;
@@ -2125,45 +2126,94 @@ test('R13 C7-P1-2: policy() eliminates double-clock subtraction drift and check(
   // 3. Binding deadline during live foreign probeWhileHeld and guard policy().start throws CallDeadlineError (never state_busy).
   if (['win32', 'darwin'].includes(process.platform)) {
     const setup = await fixture(t);
-    const startField = process.platform === 'win32'
-      ? { procStartFt: '133700000000000100' }
-      : { procStartUtc: '2026-10-15T07:08:09.000Z' };
+    const holder = spawn(process.execPath, ['-e', "process.stdout.write('ready\\n'); setInterval(() => {}, 60_000);"], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    const holderClosed = new Promise(resolve => holder.once('close', resolve));
+    t.after(async () => {
+      if (holder.exitCode === null && holder.signalCode === null) holder.kill();
+      await holderClosed;
+      stopProcessProbe();
+    });
+    await new Promise((resolve, reject) => {
+      let out = '';
+      const onError = err => { cleanup(); reject(err); };
+      const onExit = (code, sig) => { cleanup(); reject(new Error(`holder exited early (${code ?? sig})`)); };
+      const onData = chunk => {
+        out += chunk;
+        if (out.includes('ready\n')) { cleanup(); resolve(); }
+      };
+      const cleanup = () => {
+        holder.off('error', onError);
+        holder.off('exit', onExit);
+        holder.stdout.off('data', onData);
+      };
+      holder.once('error', onError);
+      holder.once('exit', onExit);
+      holder.stdout.setEncoding('utf8');
+      holder.stdout.on('data', onData);
+    });
 
-    // 3a. probeWhileHeld path (foreign live owner with creation identity).
-    const foreignDir = mkPrivateDir(setup.root, 'foreign-probe-deadline');
-    fs.writeFileSync(path.join(foreignDir, 'state.lock'), JSON.stringify({
-      pid: process.ppid, token: 'foreign-holder', createdAt: Date.now(), ...startField,
-    }));
-    const callA = startCall({ deadlineMs: 80 });
-    try {
-      await assert.rejects(
-        withStateLockAsync(foreignDir, () => assert.fail('foreign lock must block'), {
-          signal: callA.signal,
-          waitMs: 5000,
-        }),
-        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
-      );
-    } finally {
-      callA.dispose();
+    let startField;
+    if (process.platform === 'win32') {
+      const info = await readProcessStart(holder.pid);
+      assert.match(info?.start ?? '', /^\d{1,20}$/, 'must read real Windows FILETIME start for live child holder');
+      startField = { procStartFt: info.start };
+    } else {
+      const actual = readMacProcessStart(holder.pid);
+      assert.match(actual ?? '', /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/, 'must read real macOS ISO start for live child holder');
+      startField = { procStartUtc: actual };
     }
 
-    // 3b. policy().start path (dead lock + foreign live recovery guard).
+    const foreignDir = mkPrivateDir(setup.root, 'foreign-probe-deadline');
+    fs.writeFileSync(path.join(foreignDir, 'state.lock'), JSON.stringify({
+      pid: holder.pid, token: 'foreign-holder', createdAt: Date.now(), ...startField,
+    }));
+
     const guardDir = mkPrivateDir(setup.root, 'guard-probe-deadline');
     fs.writeFileSync(path.join(guardDir, 'state.lock'), JSON.stringify({ pid: DEAD_PID, token: 'dead-owner' }));
     fs.writeFileSync(path.join(guardDir, 'state.lock.recovery'), JSON.stringify({
-      pid: process.ppid, token: 'foreign-guard', createdAt: Date.now(), ...startField,
+      pid: holder.pid, token: 'foreign-guard', createdAt: Date.now(), ...startField,
     }));
-    const callB = startCall({ deadlineMs: 80 });
-    try {
-      await assert.rejects(
-        withStateLockAsync(guardDir, () => assert.fail('foreign guard must block'), {
-          signal: callB.signal,
-          waitMs: 5000,
-        }),
-        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
-      );
-    } finally {
-      callB.dispose();
+
+    const runDeadlineChecks = async () => {
+      // 3a. probeWhileHeld path (foreign live owner with real creation identity).
+      const callA = startCall({ deadlineMs: 80 });
+      try {
+        await assert.rejects(
+          withStateLockAsync(foreignDir, () => assert.fail('foreign lock must block'), {
+            signal: callA.signal,
+            waitMs: 5000,
+          }),
+          err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+        );
+      } finally {
+        callA.dispose();
+      }
+
+      // 3b. policy().start path (dead lock + foreign live recovery guard with real creation identity).
+      const callB = startCall({ deadlineMs: 80 });
+      try {
+        await assert.rejects(
+          withStateLockAsync(guardDir, () => assert.fail('foreign guard must block'), {
+            signal: callB.signal,
+            waitMs: 5000,
+          }),
+          err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+        );
+      } finally {
+        callB.dispose();
+      }
+    };
+
+    // Warm-helper (Windows, warmed by readProcessStart above) / fast /bin/ps (macOS) pass.
+    await runDeadlineChecks();
+
+    // Windows cold-helper pass: reset helper and confirm cold startup also hits CallDeadlineError cleanly.
+    if (process.platform === 'win32') {
+      stopProcessProbe();
+      await runDeadlineChecks();
     }
   }
 });
@@ -2218,5 +2268,233 @@ test('R13 C7-P2-1: inspectStateLocks retryTransient lets a < 1 ms binding outer 
     longCall.dispose();
     fs.lstatSync.mock.restore();
     performance.now.mock.restore();
+  }
+});
+
+test('R14 C7-P2-1: asyncStart and inspectStateLocks rethrow BRIDGE_DEADLINE and ABORT_ERR while mapping local ATTEMPT_TIMEOUT to null', async t => {
+  const mkPrivateDir = (base, name) => {
+    const dir = path.join(base, name);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') fs.chmodSync(dir, 0o700);
+    return dir;
+  };
+  const nativePlatform = process.platform;
+  const origPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+  if (!['win32', 'darwin'].includes(nativePlatform)) {
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    t.after(() => Object.defineProperty(process, 'platform', origPlatformDesc));
+  }
+  t.after(() => stopProcessProbe());
+
+  const startField = process.platform === 'win32'
+    ? { procStartFt: '133700000000000100' }
+    : { procStartUtc: '2026-10-15T07:08:09.000Z' };
+
+  // 1. Sub-millisecond remaining call deadline (0.4ms left, signal not yet aborted and now() < deadline):
+  //    inquire() throws CallDeadlineError (BRIDGE_DEADLINE); asyncStart and inspectStateLocks must rethrow it
+  //    instead of mapping to null (warning) or a lock-location failure.
+  {
+    const setup = await fixture(t);
+    const lockDir = mkPrivateDir(setup.root, 'inspect-subms-async-start');
+    fs.writeFileSync(path.join(lockDir, 'state.lock'), JSON.stringify({
+      pid: process.pid, token: 'live-owner', ...startField,
+    }));
+    fs.writeFileSync(path.join(lockDir, 'state.lock.recovery'), JSON.stringify({
+      pid: DEAD_PID, token: 'dead-guard',
+    }));
+
+    let monoNow = 60_000;
+    t.mock.method(performance, 'now', () => monoNow);
+    const call = startCall({ deadlineMs: 5000 });
+    monoNow = 64_999.6; // 0.4ms left: throwIfStopped(signal) does not throw, but inquire() throws BRIDGE_DEADLINE.
+    try {
+      await assert.rejects(
+        inspectStateLocks(lockDir, { signal: call.signal }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+      assert.equal(call.signal.aborted, false, 'CallDeadlineError must propagate directly from inquire/asyncStart before timer abort');
+    } finally {
+      call.dispose();
+      performance.now.mock.restore();
+    }
+  }
+
+  // 2. Contrast: local until budget expires (ATTEMPT_TIMEOUT) while outer deadline is far away ->
+  //    asyncStart still maps ATTEMPT_TIMEOUT to null (inconclusive warning, never CallDeadlineError).
+  {
+    const setup = await fixture(t);
+    const lockDir = mkPrivateDir(setup.root, 'inspect-local-until-timeout');
+    fs.writeFileSync(path.join(lockDir, 'state.lock'), JSON.stringify({
+      pid: process.pid, token: 'live-owner', ...startField,
+    }));
+    fs.writeFileSync(path.join(lockDir, 'state.lock.recovery'), JSON.stringify({
+      pid: DEAD_PID, token: 'dead-guard',
+    }));
+
+    let monoNow = 70_000;
+    let step = false;
+    t.mock.method(performance, 'now', () => {
+      if (step) monoNow += 800; // Crosses inspectStateLocks' local 750ms until budget while 100s call deadline stays far away.
+      return monoNow;
+    });
+    const longCall = startCall({ deadlineMs: 100_000 });
+    step = true;
+    try {
+      assert.deepEqual(
+        await inspectStateLocks(lockDir, { signal: longCall.signal }),
+        { status: 'warning', detail: 'Could not verify the lock owner. Leave the locks alone and check again after the current operation finishes.' },
+      );
+    } finally {
+      longCall.dispose();
+      performance.now.mock.restore();
+    }
+  }
+
+  // 3. Direct ABORT_ERR / BRIDGE_DEADLINE thrown from probe during inspectStateLocks propagates rather than returning a generic fail.
+  {
+    const setup = await fixture(t);
+    const lockDir = mkPrivateDir(setup.root, 'inspect-probe-abort-err');
+    fs.writeFileSync(path.join(lockDir, 'state.lock'), JSON.stringify({
+      pid: process.pid, token: 'live-owner', ...startField,
+    }));
+    fs.writeFileSync(path.join(lockDir, 'state.lock.recovery'), JSON.stringify({
+      pid: DEAD_PID, token: 'dead-guard',
+    }));
+
+    await assert.rejects(
+      inspectStateLocks(lockDir, { probe: async () => { throw cancelledError(); } }),
+      { code: 'ABORT_ERR' },
+    );
+    await assert.rejects(
+      inspectStateLocks(lockDir, { probe: async () => { throw new CallDeadlineError({ deadlineMs: 5000 }); } }),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+    );
+  }
+
+  // 4. Native win32/darwin withStateLockAsync guard probe with < 1ms remaining call deadline rethrows CallDeadlineError immediately.
+  if (['win32', 'darwin'].includes(nativePlatform) && processAlive(process.ppid) && process.ppid !== process.pid) {
+    const setup = await fixture(t);
+    const lockDir = mkPrivateDir(setup.root, 'lock-guard-subms-async-start');
+    fs.writeFileSync(path.join(lockDir, 'state.lock'), JSON.stringify({ pid: DEAD_PID, token: 'dead-owner' }));
+    fs.writeFileSync(path.join(lockDir, 'state.lock.recovery'), JSON.stringify({
+      pid: process.ppid, token: 'foreign-guard', ...startField,
+    }));
+
+    let monoNow = 80_000;
+    t.mock.method(performance, 'now', () => monoNow);
+    const call = startCall({ deadlineMs: 5000 });
+    monoNow = 84_999.6; // 0.4ms left before binding deadline; inquire throws BRIDGE_DEADLINE without starting a subprocess.
+    try {
+      await assert.rejects(
+        withStateLockAsync(lockDir, () => assert.fail('must reject with CallDeadlineError'), {
+          signal: call.signal,
+          waitMs: 10_000,
+        }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+      assert.equal(call.signal.aborted, false, 'withStateLockAsync must rethrow BRIDGE_DEADLINE immediately without looping to timer expiry');
+    } finally {
+      call.dispose();
+      performance.now.mock.restore();
+    }
+  }
+});
+
+test('R14 C7-P2-2: inspectStateLocks checks guardPath existence after post-probe ownerPath ENOENT before returning vacant', async t => {
+  const mkPrivateDir = (base, name) => {
+    const dir = path.join(base, name);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') fs.chmodSync(dir, 0o700);
+    return dir;
+  };
+  const origPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+  if (!['win32', 'darwin'].includes(process.platform)) {
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    t.after(() => Object.defineProperty(process, 'platform', origPlatformDesc));
+  }
+
+  const startField = process.platform === 'win32'
+    ? { procStartFt: '133700000000000100' }
+    : { procStartUtc: '2026-10-15T07:08:09.000Z' };
+  const mismatchToken = process.platform === 'win32'
+    ? '133700000000000999'
+    : '2026-10-15T08:09:10.000Z';
+
+  // 1. Completed reaper unlinks both state.lock and state.lock.recovery while prove(guard) is in flight -> undefined (no spurious vacant).
+  {
+    const setup = await fixture(t);
+    const lockDir = mkPrivateDir(setup.root, 'reaper-completed-both');
+    const lock = path.join(lockDir, 'state.lock');
+    const guard = path.join(lockDir, 'state.lock.recovery');
+    fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-lock' }));
+    fs.writeFileSync(guard, JSON.stringify({ pid: process.pid, token: 'reaper-guard', ...startField }));
+
+    const result = await inspectStateLocks(lockDir, {
+      probe: async () => {
+        fs.unlinkSync(lock);
+        fs.unlinkSync(guard);
+        return mismatchToken;
+      },
+    });
+    assert.equal(result, undefined, 'completed reaper removing both lock and guard must return undefined, not vacant');
+  }
+
+  // 2. Partial reaper unlinks state.lock while leaving state.lock.recovery in place -> vacant (pass).
+  {
+    const setup = await fixture(t);
+    const lockDir = mkPrivateDir(setup.root, 'reaper-orphan-guard');
+    const lock = path.join(lockDir, 'state.lock');
+    const guard = path.join(lockDir, 'state.lock.recovery');
+    fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-lock' }));
+    fs.writeFileSync(guard, JSON.stringify({ pid: process.pid, token: 'orphan-guard', ...startField }));
+
+    const result = await inspectStateLocks(lockDir, {
+      probe: async () => {
+        fs.unlinkSync(lock);
+        return mismatchToken;
+      },
+    });
+    assert.deepEqual(result, {
+      status: 'pass',
+      detail: 'A recovery marker remains, but no owner lock is present. The marker does not block a new acquisition while the owner lock is absent. Leave it in place.',
+    });
+  }
+
+  // 3. Transient Windows sharing error on the post-ENOENT guardPath lstatSync retries and resolves cleanly when guard disappears.
+  {
+    const setup = await fixture(t);
+    const lockDir = mkPrivateDir(setup.root, 'reaper-guard-lstat-retry');
+    const lock = path.join(lockDir, 'state.lock');
+    const guard = path.join(lockDir, 'state.lock.recovery');
+    fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-lock' }));
+    fs.writeFileSync(guard, JSON.stringify({ pid: process.pid, token: 'reaper-guard', procStartFt: '133700000000000100' }));
+
+    const prevPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    const origLstat = fs.lstatSync;
+    let afterProbe = false;
+    let ebusyInjected = 0;
+    t.mock.method(fs, 'lstatSync', (file, ...args) => {
+      if (afterProbe && file === guard && ebusyInjected === 0) {
+        ebusyInjected++;
+        throw Object.assign(new Error('transient sharing'), { code: 'EBUSY' });
+      }
+      return origLstat(file, ...args);
+    });
+    try {
+      const result = await inspectStateLocks(lockDir, {
+        probe: async () => {
+          fs.unlinkSync(lock);
+          fs.unlinkSync(guard);
+          afterProbe = true;
+          return '133700000000000999';
+        },
+      });
+      assert.equal(ebusyInjected, 1);
+      assert.equal(result, undefined, 'transient sharing error on guardPath lstatSync must retry before observing ENOENT');
+    } finally {
+      fs.lstatSync.mock.restore();
+      Object.defineProperty(process, 'platform', prevPlatformDesc);
+    }
   }
 });

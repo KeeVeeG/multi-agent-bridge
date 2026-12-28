@@ -1021,9 +1021,11 @@ test('Post-Review 1 (HIGH): readSession retries concurrent atomic replacements i
       fileLstats++;
       if (fileLstats === 2) {
         return {
-          dev: stat.dev + 1,
-          ino: 0,
+          dev: typeof stat.dev === 'bigint' ? stat.dev + 1n : stat.dev + 1,
+          ino: typeof stat.ino === 'bigint' ? 0n : 0,
           size: stat.size,
+          mtimeNs: stat.mtimeNs,
+          ctimeNs: stat.ctimeNs,
           isFile: () => stat.isFile(),
           isSymbolicLink: () => stat.isSymbolicLink(),
         };

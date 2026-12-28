@@ -119,6 +119,22 @@ test('honors native inbound precedence and treats malformed settings as a hold',
   }
 });
 
+test('a chat switch during the final settings read blocks submission before session.load arrives', async () => {
+  const h = runtime();
+  h.take = () => {
+    h.readSetting = source => { if (source === 'local') h.id = 'second'; };
+    return { id: 'old', text: 'first only', recoverable: true, nativeHandoff: true };
+  };
+  await h.start();
+  await h.tick();
+  assert.equal(h.id, 'second');
+  assert.deepEqual(h.prompts, []);
+  assert.deepEqual(h.calls.map(c => [c.action, c.session_id]), [
+    ['take', 'first'], ['settle', 'first'], ['discard', 'first'],
+  ]);
+  assert.equal(h.calls[1].accepted, false);
+});
+
 test('a policy tightened during the poll hands the unseen claim and the queue to the native inbox', async () => {
   const h = runtime();
   h.take = () => {
@@ -294,7 +310,7 @@ test('lost take and settlement replies recover the same claim without losing or 
     const items = [{ id: 'one', text: 'first' }, { id: 'two', text: 'second' }];
     const completed = [];
     const receiver = claudeModReceiver({ resolve: async () => ({ sessionId: h.id, entrypoint: 'cli' }), open: () => ({
-      take: () => items.shift(), hasPending: () => items.length > 0, close() {},
+      take: () => items.shift(), hasPending: () => items.length > 0, renew() {}, close() {},
       settle(id, ok) { assert.equal(ok, true); completed.push(['settle', id]); return true; },
       abandon(id) { completed.push(['abandon', id]); return true; },
     }) });

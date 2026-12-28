@@ -109,6 +109,24 @@ test('MU29: replay leaves a live pending notice claim alone', windowsOnly, async
   assert.deepEqual(fs.readFileSync(fixture.ledgerFile), before);
 });
 
+test('a live manual retry keeps its claim while the previous primary failure is still visible', windowsOnly, async t => {
+  const f = await setup(t);
+  const session = createSession({ ...ownerLedger(f), cwd: f.cwd });
+  const { message } = recordMessage(session, { id: f.ids.message_id, direction, message: f.args.message,
+    route: f.route, manual: true });
+  finishMessage(session, message.id, { route: f.route, status: 'failed', reason: 'target_busy', attemptId: message.attemptId });
+  seedSupplementary(f, { send_status: 'sending', notice_status: 'pending', notice_attempted: false,
+    notice_retryable: false, sender_pid: process.pid, writer_id: randomUUID(), attempt_id: randomUUID() });
+  const before = fs.readFileSync(f.ledgerFile);
+  for (const retry_failed of [false, true]) {
+    const result = await manualSend({ ...f.args, retry_failed }, f.context);
+    assert.equal(result.delivery.status, 'sending');
+    assert.equal(result.outcome.reason, 'in_flight');
+    assert.deepEqual(fs.readFileSync(f.ledgerFile), before);
+    assert.deepEqual(transportCounts(f), noTransport);
+  }
+});
+
 test('MU27: submitted primary binds text even without the supplementary row', windowsOnly, async t => {
   const fixture = await setup(t);
   const first = await manualSend(fixture.args, fixture.context);

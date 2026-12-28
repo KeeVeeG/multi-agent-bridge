@@ -8,7 +8,7 @@ import { CLAUDE_ENTRYPOINTS, callerSessionId, resolveClaudeCaller, sendToClaude 
 import { createClaudeModInbox } from '../lib/providers/claude/mod-inbox.mjs';
 import { claudeModReceiver } from '../lib/providers/claude/mod-receiver.mjs';
 import { stopProcessProbe } from '../lib/providers/claude/process.mjs';
-import { CALL_DEADLINE_MS, WRITE_RESERVE_MS, startCall, throwIfStopped } from '../lib/call-time.mjs';
+import { CALL_DEADLINE_MS, WRITE_RESERVE_MS, cancelledError, startCall, stopError, throwIfStopped } from '../lib/call-time.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.mjs';
 import { OUTCOME_SCHEMA, REASONS, errorOutcome, outcome, reasonOf, sendErrorText, tagged } from '../lib/outcome.mjs';
 import {
@@ -560,7 +560,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
   function stop() {
     if (stopped) return;
     stopped = true;
-    const closed = new Error('Bridge connection closed.');
+    const closed = cancelledError('Bridge connection closed.');
     for (const request of requests.values()) {
       request.controller.abort(closed);
       request.call?.dispose();
@@ -579,6 +579,9 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     output.off('close', stop);
     output.off('finish', stop);
     output.off('error', stop);
+    // EOF can race the last stdout write. Its asynchronous EPIPE must still
+    // have a listener after the server has detached from the streams.
+    if (output.writableLength > 0 || output.errored) output.once('error', () => {});
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
     stopProcessProbe();
@@ -775,6 +778,15 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     });
   }
 
+  function cancelRequest(params) {
+    if (!object(params) || !validId(params.requestId) ||
+        (params.reason !== undefined && typeof params.reason !== 'string')) return;
+    const request = requests.get(params.requestId);
+    if (request && !request.finished && request.message.method !== 'initialize') {
+      request.controller.abort(cancelledError('Bridge tool request cancelled.'));
+    }
+  }
+
   function receive(message, { kind, error }, complete, ids) {
     if (error) return complete(error);
     if (kind === 'response') return complete();
@@ -787,13 +799,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     }
     if (kind === 'notification') {
       if (method === 'notifications/initialized' && protocolVersion) initialized = true;
-      if (method === 'notifications/cancelled' && validId(params?.requestId) &&
-          (params.reason === undefined || typeof params.reason === 'string')) {
-        const request = requests.get(params.requestId);
-        if (request && !request.finished && request.message.method !== 'initialize') {
-          request.controller.abort(new Error('Bridge tool request cancelled.'));
-        }
-      }
+      if (method === 'notifications/cancelled') cancelRequest(params);
       return complete();
     }
     if (requests.has(id)) return complete(rpcError(id, -32600, 'Request ID is already outstanding.', invalidReason));
@@ -826,7 +832,8 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     ids.push(id);
     if (initialized && method === 'tools/call' && SENDING.includes(params?.name)) {
       request.abortQueued = () => {
-        const err = request.call.signal.reason;
+        if (stopped) return;
+        const err = stopError(request.call.signal);
         const out = errorOutcome(err);
         diagEvent({
           comp: 'mcp',
@@ -889,6 +896,13 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     }
     const count = batch ? message.length : 1;
     if (outstanding + count > maxOutstanding || queuedBytes + bytes > maxQueuedBytes) {
+      // Busy batches admit no new requests, but their control notifications
+      // still apply to work already admitted on this connection.
+      if (batch) {
+        for (const item of message) {
+          if (item?.method === 'notifications/cancelled' && envelope(item).kind === 'notification') cancelRequest(item.params);
+        }
+      }
       diagEvent({
         comp: 'mcp',
         lvl: 'warn',
@@ -958,7 +972,10 @@ export async function runMcpServer({ input = process.stdin, output = process.std
         if (newline >= 0) {
           let line;
           try { line = new TextDecoder('utf-8', { fatal: true }).decode(partialBytes ? partial.subarray(0, bytes) : part); }
-          catch { send(jsonLine(rpcError(null, -32700, 'MCP input is not valid UTF-8.'))); }
+          catch {
+            suspendMutation();
+            send(jsonLine(rpcError(null, -32700, 'MCP input is not valid UTF-8.')));
+          }
           partial = undefined;
           partialBytes = 0;
           if (line !== undefined) enqueue(line, bytes);

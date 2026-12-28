@@ -7,8 +7,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { prepareInstallation } from '../scripts/install.mjs';
 import { buildPackages, zipEntries } from '../scripts/package.mjs';
+import { runFixtureChild } from './fixture-child.mjs';
 import { PLUGIN_NAME, PLUGIN_SCHEMA, MCP_SCHEMA, PORTABLE_RUNTIME_FILES, NATIVE_RUNTIME_FILES,
-  checkManifests, compatibilityFiles, opencodeMcpServerEntry, syncManifests, validateCanonical } from '../scripts/manifests.mjs';
+  antigravitySidecarConfig, checkManifests, compatibilityFiles, opencodeMcpServerEntry, syncManifests, validateCanonical } from '../scripts/manifests.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const work = path.join(root, 'work');
@@ -374,6 +375,71 @@ test('release gates refuse env overrides in native source adapters without repla
   }
 });
 
+test('duplicate JSON members cannot hide private overrides in the bytes shipped to plugin hosts', t => {
+  const { directory, source } = copySource(t);
+  const outputDir = path.join(directory, 'output');
+  for (const relative of ['mcp.json', '.claude-plugin/plugin.json']) {
+    const file = path.join(source, relative);
+    const original = fs.readFileSync(file, 'utf8');
+    const ambiguous = original.replace('"mcpServers": {',
+      '"mcpServers": {"multi-agent-bridg\\u0065":{"env":{"CODEX_HOME":"synthetic-private"}},');
+    fs.writeFileSync(file, ambiguous);
+    for (const action of [() => checkManifests(source), () => syncManifests(source), () => buildPackages({ sourceRoot: source, outputDir })]) {
+      assert.throws(action, error => /Duplicate JSON member/.test(error.message) && !error.message.includes('synthetic-private'));
+    }
+    assert.equal(fs.readFileSync(file, 'utf8'), ambiguous);
+    assert.equal(fs.existsSync(outputDir), false);
+    fs.writeFileSync(file, original);
+  }
+});
+
+test('local MCP source and generated OpenCode entries refuse credentials in URL and username overrides', t => {
+  const { source } = copySource(t);
+  const config = path.join(source, 'mcp.json');
+  const mcp = JSON.parse(fs.readFileSync(config));
+  for (const env of [
+    { MULTI_AGENT_BRIDGE_OPENCODE_URL: 'http://user:synthetic-private@127.0.0.1:4096' },
+    { MULTI_AGENT_BRIDGE_OPENCODE_USERNAME: 'user:synthetic-private' },
+  ]) {
+    mcp.mcpServers[PLUGIN_NAME].env = env;
+    fs.writeFileSync(config, json(mcp));
+    const refused = error => /nonsecret/.test(error.message) && !error.message.includes('synthetic-private');
+    assert.throws(() => checkManifests(source, { checkNative: false, allowConfiguredSource: true }), refused);
+    assert.throws(() => opencodeMcpServerEntry({ mcpScriptPath: '/opt/bridge/scripts/mcp.mjs', env }), refused);
+  }
+});
+
+test('manifest sync and package output refuse linked destinations before overwriting unrelated files', t => {
+  const { directory, source } = copySource(t);
+  const outputDir = path.join(directory, 'output');
+  fs.mkdirSync(outputDir);
+  const unrelated = path.join(directory, 'unrelated');
+  fs.writeFileSync(unrelated, 'preserve');
+  fs.linkSync(unrelated, path.join(outputDir, 'SHA256SUMS'));
+  assert.throws(() => buildPackages({ sourceRoot: source, outputDir }), /linked/);
+  assert.deepEqual(fs.readdirSync(outputDir), ['SHA256SUMS']);
+  const mirrorFile = path.join(source, 'compatibility/native/README.md');
+  fs.unlinkSync(mirrorFile);
+  fs.linkSync(unrelated, mirrorFile);
+  assert.throws(() => syncManifests(source), /linked/);
+  assert.equal(fs.readFileSync(unrelated, 'utf8'), 'preserve');
+
+  const adapter = path.join(source, '.codex-plugin');
+  fs.renameSync(adapter, path.join(directory, 'saved-adapter'));
+  fs.symlinkSync(outputDir, adapter, process.platform === 'win32' ? 'junction' : 'dir');
+  try {
+    assert.throws(() => syncManifests(source), /linked/);
+    assert.equal(fs.existsSync(path.join(outputDir, 'plugin.json')), false);
+  } finally { fs.unlinkSync(adapter); }
+});
+
+test('Antigravity sidecar needs a local literal launch path', () => {
+  for (const installRoot of ['//host/share', '\\\\host\\share', '\\rooted', 'D:relative', '/tmp/${HOME}', '/opt/bad\nname', '/opt/bad\0name']) {
+    assert.throws(() => antigravitySidecarConfig({ installRoot }), /local absolute/);
+  }
+  assert.deepEqual(antigravitySidecarConfig({ installRoot: '/' }).args, ['/scripts/antigravity-host.mjs']);
+});
+
 test('a root project MCP file blocks release rather than being read or overwritten', t => {
   const { source } = copySource(t);
   const projectMcp = path.join(source, '.mcp.json');
@@ -384,21 +450,22 @@ test('a root project MCP file blocks release rather than being read or overwritt
   assert.equal(fs.readFileSync(projectMcp, 'utf8'), 'synthetic-private-project-config');
 });
 
-test('manifest and package commands run through a linked entry with preserve-symlinks-main', t => {
+test('manifest and package commands run through a linked entry with preserve-symlinks-main', async t => {
   const { directory, source } = copySource(t);
   fs.copyFileSync(path.join(root, 'scripts/package.mjs'), path.join(source, 'scripts/package.mjs'));
   const link = path.join(directory, 'linked source');
   fs.symlinkSync(source, link, process.platform === 'win32' ? 'junction' : 'dir');
   for (const [script, args, output] of [['manifests.mjs', ['--check'], /are aligned/], ['package.mjs', [], /"archives"/]]) {
     const entry = path.join(link, 'scripts', script);
-    const launch = spawnSync(process.execPath, ['--preserve-symlinks-main', entry, ...args],
-      { cwd: directory, encoding: 'utf8', timeout: 15_000, windowsHide: true });
-    assert.equal(launch.status, 0, launch.stderr);
-    assert.match(launch.stdout, output);
-    const imported = spawnSync(process.execPath, ['--input-type=module', '-e',
+    const options = { cwd: directory, env: isolatedEnv(directory), idleMs: 15_000 };
+    const launch = await runFixtureChild(['--preserve-symlinks-main', entry, ...args],
+      { ...options, outputDir: source });
+    assert.equal(launch.code, 0, `linked ${script} launch failed`);
+    assert.ok(output.test(launch.stdout), `missing ${script} success output`);
+    const imported = await runFixtureChild(['--input-type=module', '-e',
       `await import(${JSON.stringify(new URL(`./scripts/${script}`, pathToFileURL(`${link}${path.sep}`)).href)});`, 'nonexistent-entry'],
-    { cwd: directory, encoding: 'utf8', timeout: 15_000, windowsHide: true });
-    assert.equal(imported.status, 0, imported.stderr);
+    options);
+    assert.equal(imported.code, 0, `importing ${script} failed`);
     assert.equal(imported.stdout, '');
   }
 });
@@ -430,12 +497,12 @@ test('portable archive expands PLUGIN_ROOT to a cached Unicode installation and 
   const child = spawn(config.command, config.args.map(expand), { cwd: unrelated, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
   const result = await new Promise((resolve, reject) => {
-    let stdout = '', stderr = '';
+    let stdout = '';
     const timeout = setTimeout(() => { child.kill(); reject(new Error('Portable MCP startup timeout')); }, 10_000);
-    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
-    child.stdout.on('data', chunk => { stdout += chunk; }); child.stderr.on('data', chunk => { stderr += chunk; });
+    child.stdout.setEncoding('utf8'); child.stderr.resume();
+    child.stdout.on('data', chunk => { stdout += chunk; });
     child.once('error', error => { clearTimeout(timeout); reject(error); });
-    child.once('close', code => { clearTimeout(timeout); code === 0 ? resolve(stdout) : reject(new Error(stderr)); });
+    child.once('close', code => { clearTimeout(timeout); code === 0 ? resolve(stdout) : reject(new Error('Portable MCP failed to start')); });
     child.stdin.end([
       { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'portable-startup-test', version: '1' } } },
       { method: 'notifications/initialized' },
@@ -453,7 +520,7 @@ function probeInitialize(command, args, { cwd, env }) {
   const request = `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize',
     params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'packaging-test', version: '0' } } })}\n`;
   const result = spawnSync(command, args, { cwd, env, input: request, encoding: 'utf8', timeout: 15_000, windowsHide: true });
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, 'packaged MCP did not initialize');
   return JSON.parse(result.stdout).result.serverInfo.version;
 }
 
@@ -464,7 +531,7 @@ test('the generated native runtime starts from an unrelated cwd and reports the 
   assert.equal(probeInitialize(process.execPath, [script], { cwd: directory, env: isolatedEnv(directory) }), version);
 });
 
-test('the native archive installer stages an inline Claude server that starts from an unrelated cwd', t => {
+test('the native archive installer stages an inline Claude server that starts from an unrelated cwd', async t => {
   const { directory, source } = copySource(t);
   const built = buildPackages({ sourceRoot: source, outputDir: path.join(directory, 'output') });
   const unpacked = path.join(directory, 'unpacked plugin café');
@@ -475,10 +542,9 @@ test('the native archive installer stages an inline Claude server that starts fr
     fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, data);
   }
   const env = isolatedEnv(profile);
-  const prepared = spawnSync(process.execPath, [path.join(unpacked, 'scripts/install.mjs'), '--claude', '--prepare-only'],
-    { cwd: directory, env, encoding: 'utf8', timeout: 15_000, windowsHide: true });
-  assert.ifError(prepared.error);
-  assert.equal(prepared.status, 0, prepared.stderr);
+  const prepared = await runFixtureChild([path.join(unpacked, 'scripts/install.mjs'), '--claude', '--prepare-only'],
+    { cwd: directory, env, idleMs: 15_000, outputDir: profile });
+  assert.equal(prepared.code, 0, 'archive installer failed');
   const installed = path.join(profile, 'plugins', PLUGIN_NAME);
   assert.equal(fs.existsSync(path.join(installed, '.mcp.json')), false);
   const manifest = JSON.parse(fs.readFileSync(path.join(installed, '.claude-plugin/plugin.json')));
@@ -497,7 +563,7 @@ test('the native archive installer stages an inline Claude server that starts fr
   assert.equal(fs.existsSync(forbiddenOutput), false);
 });
 
-test('the native archive installer stages an Antigravity plugin and sidecar whose MCP starts from an unrelated cwd', t => {
+test('the native archive installer stages an Antigravity plugin and sidecar whose MCP starts from an unrelated cwd', async t => {
   const { directory, source } = copySource(t);
   const built = buildPackages({ sourceRoot: source, outputDir: path.join(directory, 'output') });
   const unpacked = path.join(directory, 'unpacked antigravity café');
@@ -508,10 +574,9 @@ test('the native archive installer stages an Antigravity plugin and sidecar whos
     fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, data);
   }
   const env = isolatedEnv(profile);
-  const installedRun = spawnSync(process.execPath, [path.join(unpacked, 'scripts/install.mjs'), '--antigravity'],
-    { cwd: directory, env, encoding: 'utf8', timeout: 15_000, windowsHide: true });
-  assert.ifError(installedRun.error);
-  assert.equal(installedRun.status, 0, installedRun.stderr);
+  const installedRun = await runFixtureChild([path.join(unpacked, 'scripts/install.mjs'), '--antigravity'],
+    { cwd: directory, env, idleMs: 15_000, outputDir: profile });
+  assert.equal(installedRun.code, 0, 'archive installer failed');
 
   const agConfigDir = path.join(profile, '.gemini', 'config');
   const agPluginDir = path.join(agConfigDir, 'plugins', PLUGIN_NAME);
@@ -550,7 +615,7 @@ test('the native archive installer stages an Antigravity plugin and sidecar whos
   );
 });
 
-test('the native archive installer stages an OpenCode runtime, skill, and opencode.json whose MCP starts from an unrelated cwd', t => {
+test('the native archive installer stages an OpenCode runtime, skill, and opencode.json whose MCP starts from an unrelated cwd', async t => {
   const { directory, source } = copySource(t);
   const built = buildPackages({ sourceRoot: source, outputDir: path.join(directory, 'output') });
   const unpacked = path.join(directory, 'unpacked opencode café');
@@ -561,10 +626,9 @@ test('the native archive installer stages an OpenCode runtime, skill, and openco
     fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, data);
   }
   const env = isolatedEnv(profile);
-  const installedRun = spawnSync(process.execPath, [path.join(unpacked, 'scripts/install.mjs'), '--opencode'],
-    { cwd: directory, env, encoding: 'utf8', timeout: 15_000, windowsHide: true });
-  assert.ifError(installedRun.error);
-  assert.equal(installedRun.status, 0, installedRun.stderr);
+  const installedRun = await runFixtureChild([path.join(unpacked, 'scripts/install.mjs'), '--opencode'],
+    { cwd: directory, env, idleMs: 15_000, outputDir: profile });
+  assert.equal(installedRun.code, 0, 'archive installer failed');
 
   // Deleting the unpacked source must not affect the staged OpenCode runtime.
   fs.rmSync(unpacked, { recursive: true, force: true });

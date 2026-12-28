@@ -521,3 +521,129 @@ test('Wave 1B: ANTIGRAVITY_AGENTAPI_EXE resolves with full guards and falls thro
     { command: posixDefault, prefixArgs: ['agentapi'] },
   );
 });
+
+test('R1-11: Windows last-key case-insensitive env, isolated homeDir (no os.homedir leak), quoted PATH segments, and LOCALAPPDATA\\agy\\bin\\agy.exe order', () => {
+  const winHome = 'C:\\Users\\Alice';
+  const localAppData = 'C:\\Users\\Alice\\AppData\\Local';
+  const defaultBat = path.win32.join(winHome, '.gemini', 'antigravity', 'bin', 'agentapi.bat');
+  const defaultAgy = path.win32.join(winHome, '.gemini', 'bin', 'agy.exe');
+  const localAgy = path.win32.join(localAppData, 'agy', 'bin', 'agy.exe');
+  const pathDir = 'C:\\Program Files\\Antigravity\\bin';
+  const pathAgy = path.win32.join(pathDir, 'agy.exe');
+
+  // 1. Last-key case-insensitive Windows lookup honors overrides (including empty override!).
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: winHome,
+      env: {
+        MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: 'C:\\old\\agy.exe',
+        multi_agent_bridge_antigravity_bin: 'C:\\new\\agy.exe',
+      },
+      exists: filesOnly(['C:\\old\\agy.exe', 'C:\\new\\agy.exe']),
+    }),
+    { command: 'C:\\new\\agy.exe', prefixArgs: ['agentapi'] },
+  );
+  assert.equal(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: winHome,
+      env: {
+        PATH: pathDir,
+        Path: '',
+      },
+      exists: filesOnly([pathAgy]),
+    }),
+    null,
+    'last-key empty Path must override earlier PATH on win32',
+  );
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: winHome,
+      env: {
+        ANTIGRAVITY_AGENTAPI_EXE: 'C:\\old\\agentapi.exe',
+        antigravity_agentapi_exe: 'C:\\new\\agentapi.exe',
+      },
+      exists: filesOnly(['C:\\old\\agentapi.exe', 'C:\\new\\agentapi.exe']),
+    }),
+    { command: 'C:\\new\\agentapi.exe', prefixArgs: [] },
+  );
+
+  // 2. Default homeDir is derived from env (USERPROFILE/HOME) and NEVER leaks host os.homedir() for isolated env!
+  const hostHomeAgy = path.win32.join(os.homedir(), '.gemini', 'bin', 'agy.exe');
+  const probedWhenIsolated = [];
+  assert.equal(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      env: { PATH: '', LOCALAPPDATA: '' },
+      exists: candidate => {
+        probedWhenIsolated.push(candidate);
+        return candidate === hostHomeAgy;
+      },
+    }),
+    null,
+    'isolated env without USERPROFILE/HOME must NOT fall back to host os.homedir()',
+  );
+  assert.equal(probedWhenIsolated.includes(hostHomeAgy), false);
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      env: { USERPROFILE: 'C:\\Users\\Old', userprofile: winHome },
+      exists: filesOnly([defaultAgy]),
+    }),
+    { command: defaultAgy, prefixArgs: ['agentapi'] },
+  );
+
+  // 3. Trimmed & surrounding-quoted Windows PATH segments resolve cleanly (UNC/relative still rejected).
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: winHome,
+      env: { Path: ` "relative\\dir" ; "\\\\evil\\share\\bin" ;  "${pathDir}"  ` },
+      exists: filesOnly([pathAgy, '\\\\evil\\share\\bin\\agy.exe']),
+    }),
+    { command: pathAgy, prefixArgs: ['agentapi'] },
+  );
+
+  // 4. %LOCALAPPDATA%\agy\bin\agy.exe is probed AFTER .gemini\bin\agy.exe / agentapi.bat and BEFORE PATH.
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: winHome,
+      env: { localappdata: localAppData, Path: pathDir },
+      exists: filesOnly([defaultBat, 'C:\\bat\\agy.exe', defaultAgy, localAgy, pathAgy]),
+      read: () => '@echo off\r\n"C:\\bat\\agy.exe" agentapi %*\r\n',
+    }),
+    { command: 'C:\\bat\\agy.exe', prefixArgs: ['agentapi'] },
+  );
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: winHome,
+      env: { localappdata: localAppData, Path: pathDir },
+      exists: filesOnly([defaultAgy, localAgy, pathAgy]),
+    }),
+    { command: defaultAgy, prefixArgs: ['agentapi'] },
+  );
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: winHome,
+      env: { localappdata: localAppData, Path: pathDir },
+      exists: filesOnly([localAgy, pathAgy]),
+    }),
+    { command: localAgy, prefixArgs: ['agentapi'] },
+  );
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: winHome,
+      env: { LOCALAPPDATA: localAppData, localappdata: '', Path: pathDir },
+      exists: filesOnly([localAgy, pathAgy]),
+    }),
+    { command: pathAgy, prefixArgs: ['agentapi'] },
+    'empty last-key localappdata must skip LOCALAPPDATA probe and fall through to PATH',
+  );
+});

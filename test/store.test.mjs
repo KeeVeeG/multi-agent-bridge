@@ -6,8 +6,11 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {
   defaultStateDir, createSession, getSession, loadSession, readSession, updateSession,
-  recordMessage, finishMessage, getMessages, withStateLock,
+  recordMessage, finishMessage, getMessages, withStateLock, allocateOrder,
 } from '../lib/store.mjs';
+import { readBoundedJson, replaceTextSync } from '../lib/state-files.mjs';
+import { pinnedPowerShellPath } from '../lib/child-env.mjs';
+import { hasUnsafeNodeDebug } from '../lib/node-debug.mjs';
 import { defaultStatePath, ensureStateDirectory, stateDirectoryWarning } from '../lib/state-directory.mjs';
 import { nativeFixture as fixture } from './native-helpers.mjs';
 
@@ -515,4 +518,229 @@ test('2A-L8: rejected legacy pin does not pollute legacyPins after offline recon
 
   // Must succeed cleanly instead of falsely throwing movedPin() from the earlier rejected calls.
   assert.equal(defaultStateDir({ homeDir, env: { MULTI_AGENT_BRIDGE_STATE_DIR: legacyV1 } }), legacyV1);
+});
+
+test('C4-P1#2: createSession refuses a symlink/junction session directory before writing state.json', async t => {
+  const setup = await fixture(t);
+  const threadId = 'symlink-session-target';
+  const sessionKey = createHash('sha256').update(threadId).digest('hex');
+  const realTarget = path.join(setup.root, 'outside-dir');
+  fs.mkdirSync(realTarget, { recursive: true });
+  fs.mkdirSync(setup.stateDir, { recursive: true });
+  const linkDir = path.join(setup.stateDir, sessionKey);
+  fs.symlinkSync(realTarget, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+  // Default lock path rejects in state-lock.mjs before creating state.lock.
+  assert.throws(() => createSession({ ...setup, threadId }), { reason: 'state_unavailable' });
+  // Even with an injected lock, createSession itself verifies lstatSync(session.dir) before save().
+  assert.throws(
+    () => createSession({ ...setup, threadId }, { lock: (_s, fn) => fn() }),
+    { reason: 'state_unavailable' },
+  );
+  assert.deepEqual(fs.readdirSync(realTarget), []);
+});
+
+test('C4-P1#4: readBoundedJson uses BigInt stat identity, classifies in-place growth as retryable read, and replaceTextSync does not mask rename errors', async t => {
+  const setup = await fixture(t);
+  const file = path.join(setup.root, 'bounded.json');
+  fs.writeFileSync(file, JSON.stringify({ ok: 1 }));
+
+  // 1. BigInt 64-bit inode collision above MAX_SAFE_INTEGER is caught via { bigint: true } stat calls.
+  const origLstat = fs.lstatSync;
+  const origFstat = fs.fstatSync;
+  const seenBigInt = [];
+  t.mock.method(fs, 'lstatSync', (target, opts) => {
+    if (target === file) seenBigInt.push(opts?.bigint === true);
+    const s = origLstat(target, opts);
+    if (target !== file) return s;
+    return Object.assign(Object.create(Object.getPrototypeOf(s)), s, { ino: 9007199254740993n });
+  });
+  t.mock.method(fs, 'fstatSync', (fd, opts) => {
+    seenBigInt.push(opts?.bigint === true);
+    const s = origFstat(fd, opts);
+    return Object.assign(Object.create(Object.getPrototypeOf(s)), s, { ino: 9007199254740992n });
+  });
+  const phases = [];
+  assert.throws(
+    () => readBoundedJson(file, 4096, {
+      invalid(phase) { phases.push(phase); return new Error(`phase:${phase}`); },
+      validate: v => v,
+    }),
+    /phase:open/,
+  );
+  assert.ok(seenBigInt.length >= 2 && seenBigInt.every(Boolean), 'all lstatSync/fstatSync calls must pass { bigint: true }');
+  assert.deepEqual(phases, ['open']);
+  fs.lstatSync.mock.restore();
+  fs.fstatSync.mock.restore();
+
+  // 2. In-place growth between fstatSync and readSync throws invalid('read') instead of invalid('json'),
+  // and readSession retries STATE_CHANGED cleanly.
+  const session = createSession({ ...setup, threadId: 'inplace-growth' });
+  const origRead = fs.readSync;
+  let grew = false;
+  t.mock.method(fs, 'readSync', (fd, buf, offset, len, pos) => {
+    if (!grew) {
+      grew = true;
+      fs.appendFileSync(session.stateFile, '   ');
+    }
+    return origRead(fd, buf, offset, len, pos);
+  });
+  const growthPhases = [];
+  assert.throws(
+    () => readBoundedJson(session.stateFile, 1024 * 1024, {
+      invalid(phase) { growthPhases.push(phase); return new Error(`phase:${phase}`); },
+      validate: v => v,
+    }),
+    /phase:read/,
+  );
+  assert.deepEqual(growthPhases, ['read']);
+  grew = false;
+  // readSession automatically retries the in-place growth and returns the valid session!
+  assert.equal(readSession(session).threadId, 'inplace-growth');
+  fs.readSync.mock.restore();
+
+  // 3. replaceTextSync finally unlink failure must NOT mask the original rename error.
+  const renameErr = Object.assign(new Error('Original rename busy'), { code: 'EBUSY' });
+  const unlinkErr = Object.assign(new Error('Cleanup denied'), { code: 'EPERM' });
+  const origRename = fs.renameSync;
+  const origUnlink = fs.unlinkSync;
+  let tmpSeen;
+  t.mock.method(fs, 'renameSync', (src, dst) => {
+    if (dst === file) { tmpSeen = src; throw renameErr; }
+    return origRename(src, dst);
+  });
+  t.mock.method(fs, 'unlinkSync', target => {
+    if (target === tmpSeen) throw unlinkErr;
+    return origUnlink(target);
+  });
+  let ticks = 0;
+  assert.throws(() => replaceTextSync(file, '{"ok":2}\n', { now: () => (ticks += 2000) }), err => err === renameErr);
+  fs.unlinkSync.mock.restore();
+  if (tmpSeen && fs.existsSync(tmpSeen)) fs.unlinkSync(tmpSeen);
+});
+
+test('C4-P2#7: allocateOrder retries transient Windows sharing errors and concurrent clock swaps', async t => {
+  const setup = await fixture(t);
+  const session = createSession({ ...setup, threadId: 'order-retry' });
+  const clockFile = path.join(setup.stateDir, 'order', 'clock.json');
+  const firstOrder = allocateOrder(session);
+  assert.equal(fs.existsSync(clockFile), true);
+
+  // 1. Concurrent swap (lstatSync sees an older/different file on first open, then normal file on retry).
+  const alt = path.join(setup.root, 'alt-clock.json');
+  fs.writeFileSync(alt, `${firstOrder + 50}\n`);
+  const origLstat = fs.lstatSync;
+  let swapped = false;
+  t.mock.method(fs, 'lstatSync', (target, opts) => {
+    if (target === clockFile && !swapped) {
+      swapped = true;
+      return origLstat(alt, opts);
+    }
+    return origLstat(target, opts);
+  });
+  const secondOrder = allocateOrder(session);
+  assert.equal(swapped, true);
+  assert.ok(secondOrder > firstOrder);
+  fs.lstatSync.mock.restore();
+
+  // 2. Transient Windows sharing violation on openSync retries cleanly.
+  if (process.platform === 'win32') {
+    const origOpen = fs.openSync;
+    let sharingHits = 0;
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      if (target === clockFile && ++sharingHits <= 2) {
+        throw Object.assign(new Error('Temporary sharing violation'), { code: 'EBUSY' });
+      }
+      return origOpen(target, ...args);
+    });
+    const thirdOrder = allocateOrder(session);
+    assert.equal(sharingHits, 3);
+    assert.ok(thirdOrder > secondOrder);
+  }
+});
+
+test('C4-P2#10: hasUnsafeNodeDebug parses custom env NODE_DEBUG and NODE_DEBUG_NATIVE with case-insensitive keys and wildcards', () => {
+  assert.equal(hasUnsafeNodeDebug({}), false);
+  assert.equal(hasUnsafeNodeDebug(null), false);
+  assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: '' }), false);
+  assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: 'fs,cluster,module' }), false);
+  assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: 'http?' }), false);
+  assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: 'http' }), true);
+  assert.equal(hasUnsafeNodeDebug({ node_debug: 'HTTP*' }), true);
+  assert.equal(hasUnsafeNodeDebug({ Node_Debug: 'foo, *_process ,bar' }), true);
+  assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: '*' }), true);
+  assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: 'http', node_debug: '' }), false, 'last-key override clears earlier key');
+  assert.equal(hasUnsafeNodeDebug({ node_debug: '', NODE_DEBUG: 'tls' }), true, 'last-key override enables later key');
+  assert.equal(hasUnsafeNodeDebug({ node_debug_native: 'tls' }), true);
+  assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG_NATIVE: '   ' }), false);
+  assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG_NATIVE: '1' }), true);
+});
+
+test('R2-C4-P2#9: createSession fails closed with state_unavailable on dangling symlink state.json without overwriting it', async t => {
+  const setup = await fixture(t);
+  const threadId = 'dangling-symlink-state';
+  const sessionKey = createHash('sha256').update(threadId).digest('hex');
+  const sessionDir = path.join(setup.stateDir, sessionKey);
+  const stateFile = path.join(sessionDir, 'state.json');
+  const missingTarget = path.join(setup.root, 'does-not-exist.json');
+  fs.mkdirSync(sessionDir, { recursive: true });
+
+  // Attempt real dangling file symlink when permitted by OS, plus deterministic mock check if OS refuses file symlink.
+  let createdRealSymlink = false;
+  try {
+    fs.symlinkSync(missingTarget, stateFile, 'file');
+    createdRealSymlink = true;
+  } catch (err) {
+    if (err.code !== 'EPERM') throw err;
+  }
+
+  if (createdRealSymlink) {
+    assert.equal(fs.existsSync(stateFile), false, 'dangling symlink makes existsSync return false');
+    assert.equal(fs.lstatSync(stateFile).isSymbolicLink(), true);
+    assert.throws(() => createSession({ ...setup, threadId }), { reason: 'state_unavailable' });
+    assert.equal(fs.lstatSync(stateFile).isSymbolicLink(), true, 'dangling symlink must not be overwritten');
+    assert.equal(fs.existsSync(missingTarget), false);
+  } else {
+    // Fallback on unprivileged Windows without Developer Mode: simulate dangling symlink via lstatSync while existsSync is false.
+    const origLstat = fs.lstatSync;
+    const sample = origLstat(sessionDir);
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      if (target === stateFile) {
+        return Object.assign(Object.create(Object.getPrototypeOf(sample)), sample, {
+          size: opts?.bigint ? 0n : 0,
+          isFile: () => false,
+          isDirectory: () => false,
+          isSymbolicLink: () => true,
+        });
+      }
+      return origLstat(target, opts);
+    });
+    assert.throws(() => createSession({ ...setup, threadId }), { reason: 'state_unavailable' });
+    assert.equal(fs.existsSync(stateFile), false, 'createSession must not write over simulated dangling symlink');
+  }
+});
+
+test('R2-C4-P2#10a: pinnedPowerShellPath honors last-key-wins case-insensitive SYSTEMROOT and defaults only when final value is undefined', () => {
+  assert.equal(pinnedPowerShellPath({}), 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+  assert.equal(pinnedPowerShellPath(null), 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+  assert.equal(
+    pinnedPowerShellPath({ SystemRoot: 'C:\\Windows', SYSTEMROOT: 'D:\\Win' }),
+    'D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+  );
+  assert.equal(
+    pinnedPowerShellPath({ SYSTEMROOT: 'D:\\Win', systemroot: 'E:\\CustomWin' }),
+    'E:\\CustomWin\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+  );
+  assert.equal(
+    pinnedPowerShellPath({ SystemRoot: 'D:\\Win', SYSTEMROOT: undefined }),
+    'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+  );
+  assert.throws(
+    () => pinnedPowerShellPath({ SystemRoot: 'C:\\Windows', SYSTEMROOT: '' }),
+    /local Windows drive path/,
+  );
+  assert.throws(
+    () => pinnedPowerShellPath({ SystemRoot: 'C:\\Windows', systemroot: '\\\\server\\share' }),
+    /local Windows drive path/,
+  );
 });

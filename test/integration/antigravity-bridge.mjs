@@ -52,7 +52,7 @@ function createCrossPlatformFakeBinary(dir, scriptPath) {
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'commonjs' }));
     fs.writeFileSync(
       path.join(dir, 'agentapi.js'),
-      `const { pathToFileURL } = require('node:url');\nimport(pathToFileURL(${JSON.stringify(scriptPath)}).href).catch(err => { console.error(err); process.exit(1); });\n`,
+      `const { pathToFileURL } = require('node:url');\nimport(pathToFileURL(${JSON.stringify(scriptPath)}).href).catch(() => { process.exit(1); });\n`,
     );
     const batPath = path.join(dir, 'agentapi.bat');
     fs.writeFileSync(batPath, `@echo off\r\n"${process.execPath}" agentapi %*\r\n`);
@@ -158,7 +158,6 @@ async function spawnMcpClient(t, { env, cwd = repoRoot, clientInfo = { name: 'in
     windowsHide: true,
   });
   let buffer = '';
-  let stderr = '';
   let exited = false;
   let exitCode = null;
   const pending = new Map();
@@ -168,7 +167,7 @@ async function spawnMcpClient(t, { env, cwd = repoRoot, clientInfo = { name: 'in
       exitCode = code;
       for (const { reject, timer } of pending.values()) {
         clearTimeout(timer);
-        reject(new Error(`MCP process exited early (code ${code}): ${stderr}`));
+        reject(new Error(`MCP process exited early (code ${code})`));
       }
       pending.clear();
       resolve(code);
@@ -176,8 +175,7 @@ async function spawnMcpClient(t, { env, cwd = repoRoot, clientInfo = { name: 'in
   });
 
   child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-16_000); });
+  child.stderr.resume();
   child.stdout.on('data', chunk => {
     buffer += chunk;
     for (;;) {
@@ -198,11 +196,11 @@ async function spawnMcpClient(t, { env, cwd = repoRoot, clientInfo = { name: 'in
 
   let nextId = 1;
   const request = (method, params = {}) => new Promise((resolve, reject) => {
-    if (exited) return reject(new Error(`MCP process already exited (code ${exitCode}): ${stderr}`));
+    if (exited) return reject(new Error(`MCP process already exited (code ${exitCode})`));
     const id = nextId++;
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error(`MCP request ${method} timed out: ${stderr}`));
+      reject(new Error(`MCP request ${method} timed out`));
     }, 15_000);
     pending.set(id, { resolve, reject, timer });
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
@@ -223,10 +221,10 @@ async function spawnMcpClient(t, { env, cwd = repoRoot, clientInfo = { name: 'in
   t.after(close);
 
   const initReply = await request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo });
-  assert.equal(initReply.error, undefined, `initialize failed: ${JSON.stringify(initReply.error)}`);
+  assert.ok(initReply.error === undefined, 'MCP initialization failed');
   notify('notifications/initialized', {});
 
-  return { pid: child.pid, request, initReply, close, getStderr: () => stderr };
+  return { pid: child.pid, request, initReply, close };
 }
 
 function runHookSubprocess(payload, { env, cwd = repoRoot, args = [] }) {
@@ -238,19 +236,17 @@ function runHookSubprocess(payload, { env, cwd = repoRoot, args = [] }) {
       windowsHide: true,
     });
     let stdout = '';
-    let stderr = '';
     const timer = setTimeout(() => {
       child.kill();
-      reject(new Error(`Hook subprocess timed out: ${stderr}`));
+      reject(new Error(`Hook subprocess timed out`));
     }, 15_000);
     child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
+    child.stderr.resume();
     child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
     child.on('error', err => { clearTimeout(timer); reject(err); });
     child.once('close', code => {
       clearTimeout(timer);
-      resolve({ code, stdout, stderr });
+      resolve({ code, stdout });
     });
     child.stdin.end(JSON.stringify(payload));
   });
@@ -349,9 +345,7 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
-  let sidecarStderr = '';
-  sidecar.stderr.setEncoding('utf8');
-  sidecar.stderr.on('data', chunk => { sidecarStderr += chunk; });
+  sidecar.stderr.resume();
   const sidecarClosed = new Promise(resolve => sidecar.once('close', resolve));
   t.after(async () => {
     if (sidecar.exitCode === null) {
@@ -499,9 +493,9 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
   // Close standalone sidecar via stdin EOF -> exits 0 and cleans up antigravity-host.json!
   sidecar.stdin.end();
   const sidecarExit = await raceWithTimeout(sidecarClosed, 10_000, () => {
-    throw new Error(`Sidecar failed to exit on stdin close: ${sidecarStderr}`);
+    throw new Error(`Sidecar failed to exit on stdin close`);
   });
-  assert.equal(sidecarExit, 0, sidecarStderr);
+  assert.equal(sidecarExit, 0);
   assert.equal(fs.existsSync(hostFile), false, 'antigravity-host.json must be removed on clean sidecar shutdown');
 
   // 5 & 6. Real scripts/mcp.mjs child process for Antigravity (auto-starts TLS-PSK host on initialize!)
@@ -537,7 +531,7 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
     { hookEventName: 'PreInvocation', conversationId: 'ag-caller-9', cwd: fixture.cwd },
     { env: hookEnv },
   );
-  assert.equal(hookRes.code, 0, hookRes.stderr);
+  assert.equal(hookRes.code, 0);
   assert.equal(hookRes.stdout, '{}\n');
 
   // Antigravity -> Claude (list_conversations + PreInvocation-only fail closed + PreToolUse hook + _meta)
@@ -574,7 +568,7 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
     },
     { env: hookEnv, args: ['--event=PreToolUse'] },
   );
-  assert.equal(ptuClaude.code, 0, ptuClaude.stderr);
+  assert.equal(ptuClaude.code, 0);
   assert.equal(ptuClaude.stdout, '');
 
   const agSendClaudeViaHook = await agMcp.request('tools/call', {
@@ -628,7 +622,7 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
       },
       { env: hookEnv, args: ['--event=PreToolUse'] },
     );
-    assert.equal(ptuCodex.code, 0, ptuCodex.stderr);
+    assert.equal(ptuCodex.code, 0);
     assert.equal(ptuCodex.stdout, '');
 
     const agSendCodex = await agMcp.request('tools/call', {
@@ -661,7 +655,7 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
     },
     { env: hookEnv, args: ['--event=PreToolUse'] },
   );
-  assert.equal(ptuDeliveries.code, 0, ptuDeliveries.stderr);
+  assert.equal(ptuDeliveries.code, 0);
   assert.equal(ptuDeliveries.stdout, '');
 
   const agDeliveries = await agMcp.request('tools/call', {
@@ -689,6 +683,6 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
   assert.equal(agDoctor.result.structuredContent.checks.find(c => c.name === 'claude_inbox')?.status, 'pass');
 
   // Clean shutdown of Antigravity scripts/mcp.mjs unpublishes its auto-started antigravity-host.json!
-  assert.equal(await agMcp.close(), 0, agMcp.getStderr());
+  assert.equal(await agMcp.close(), 0);
   assert.equal(fs.existsSync(hostFile), false, 'auto-started antigravity-host.json must be removed on MCP shutdown');
 });

@@ -9,6 +9,8 @@ import { REASONS, failure, outcome } from './outcome.mjs';
 import { KNOWN_DIRECTIONS, KNOWN_PROVIDER_IDS } from './provider-ids.mjs';
 import { readBoundedJson, replaceTextSync, waitForSharingRetry } from './state-files.mjs';
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
+const MAX_STATE_BYTES = 32 * 1024 * 1024;
+const MAX_METADATA_BYTES = 131072;
 const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
 function retryChanged(until) {
   const remaining = until - performance.now();
@@ -66,28 +68,60 @@ function sessionAt(stateDir, key) {
   return { key, dir, stateFile: path.join(dir, 'state.json') };
 }
 
+// Every published generation must be readable by the next writer. A new
+// reservation also needs room for its terminal error, receipt and status fields.
+export function encodeState(data, { reserve = false } = {}, indent) {
+  const text = JSON.stringify(data, null, indent) + '\n';
+  const limit = MAX_STATE_BYTES - (reserve ? 2 * MAX_METADATA_BYTES + 1024 : 0);
+  if (Buffer.byteLength(text) <= limit) return text;
+  if (indent) return encodeState(data, { reserve });
+  throw failure('The delivery ledger reached its storage limit. Keep the existing records and inspect saved deliveries before sending.', 'state_unavailable');
+}
+
 function atomicJson(file, data, options) {
-  replaceTextSync(file, JSON.stringify(data, null, 2) + '\n', options);
+  replaceTextSync(file, encodeState(data, options, 2), options);
 }
 
 // The small root-wide clock orders new reservations across sender ledgers and process restarts.
 // It contains no delivery facts: losing it cannot free a message ID. Old rows use civil time.
 export function allocateOrder(session, { lock = withStateLock, save = atomicJson, signal } = {}) {
   const directory = path.join(path.dirname(session.dir), 'order');
+  const invalidClock = () => failure('The delivery ordering clock cannot be read. Stop all apps and check the shared state before sending.', 'state_unavailable');
   return lock(directory, () => {
     const file = path.join(directory, 'clock.json');
     let previous = 0;
     try {
       const dirStat = fs.lstatSync(directory);
-      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw new Error();
-      previous = readBoundedJson(file, 64, {
-        invalid: () => new Error(),
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw invalidClock();
+      const until = performance.now() + 1000;
+      let observedFile = false;
+      const checks = {
+        found: () => { observedFile = true; },
+        invalid(phase) {
+          if (phase === 'open' || phase === 'read') {
+            const error = new Error('Delivery ordering clock changed while reading.');
+            error.code = 'STATE_CHANGED';
+            return error;
+          }
+          return invalidClock();
+        },
         validate(value) {
-          if (!Number.isSafeInteger(value) || value < 0 || value >= Number.MAX_SAFE_INTEGER) throw new Error();
+          if (!Number.isSafeInteger(value) || value < 0 || value >= Number.MAX_SAFE_INTEGER) throw invalidClock();
           return value;
         },
-      });
-    } catch (e) { if (e.code !== 'ENOENT') throw failure('The delivery ordering clock cannot be read. Stop all apps and check the shared state before sending.', 'state_unavailable'); }
+      };
+      for (;;) {
+        try {
+          previous = readBoundedJson(file, 64, checks);
+          break;
+        } catch (error) {
+          const changed = error?.code === 'STATE_CHANGED' || (error?.code === 'ENOENT' && observedFile);
+          if ((changed && retryChanged(until)) || waitForSharingRetry(error, until)) continue;
+          if (changed) throw invalidClock();
+          throw error;
+        }
+      }
+    } catch (e) { if (e.code !== 'ENOENT') throw invalidClock(); }
     const order = Math.max(Math.floor(performance.timeOrigin + performance.now()), previous + 1);
     const saved = save(file, order, { signal });
     return saved ? saved.then(() => order) : order;
@@ -96,11 +130,15 @@ export function allocateOrder(session, { lock = withStateLock, save = atomicJson
 
 function withLock(session, fn, options) { return withStateLock(session.dir, fn, options); }
 
-export function readSession(session) {
-  const file = session.stateFile || path.join(session.dir, 'state.json');
-  const invalidRead = () => failure('Invalid bridge state: the saved delivery records could not be read. Run bridge_doctor before sending.', 'state_unavailable');
+const invalidRead = () => failure('Invalid bridge state: the saved delivery records could not be read. Run bridge_doctor before sending.', 'state_unavailable');
+export function verifySessionDirectory(file) {
   const dirStat = fs.lstatSync(path.dirname(file));
   if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw invalidRead();
+}
+
+export function readSession(session) {
+  const file = session.stateFile || path.join(session.dir, 'state.json');
+  verifySessionDirectory(file);
   const until = performance.now() + 1000;
   let observedFile = false;
   const checks = {
@@ -118,12 +156,12 @@ export function readSession(session) {
   let state;
   for (;;) {
     try {
-      state = readBoundedJson(file, 32 * 1024 * 1024, checks);
+      state = readBoundedJson(file, MAX_STATE_BYTES, checks);
       break;
     } catch (error) {
       const changed = error?.code === 'STATE_CHANGED' || (error?.code === 'ENOENT' && observedFile);
       if ((changed && retryChanged(until)) || waitForSharingRetry(error, until)) continue;
-      if (error?.code === 'STATE_CHANGED') throw invalidRead();
+      if (changed) throw invalidRead();
       throw error;
     }
   }
@@ -154,11 +192,18 @@ export function createSession({ stateDir, threadId, cwd }, { lock = withLock, sa
   if (!fs.statSync(realCwd).isDirectory()) throw new Error('cwd must be a directory');
   const session = { ...sessionAt(stateDir, hash(threadId)), threadId };
   return lock(session, () => {
+    let missing = false;
+    try { fs.lstatSync(session.stateFile); }
+    catch (error) { if (error.code === 'ENOENT') missing = true; }
     let state;
-    if (fs.existsSync(session.stateFile)) {
+    if (!missing) {
       state = readSession(session);
       if (state.cwd !== realCwd) throw failure('This chat is already bound to a different directory. Check the configured state location before sending.', 'state_unavailable');
     } else {
+      const dirStat = fs.lstatSync(session.dir);
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+        throw failure('The session state location must be a real local directory. Check the configured state directory.', 'state_unavailable');
+      }
       state = { schemaVersion: 1, key: session.key, threadId, cwd: realCwd,
         createdAt: Date.now(), desktop: null, messages: {} };
       const written = save(session.stateFile, state);
@@ -358,7 +403,7 @@ export function recordMessage(session, { id = crypto.randomUUID(), pairId, direc
   return lock(session, () => {
     const state = load(session);
     const { result, changed } = decide(state);
-    const written = changed && save(session.stateFile || path.join(session.dir, 'state.json'), state);
+    const written = changed && save(session.stateFile || path.join(session.dir, 'state.json'), state, { reserve: result.created });
     return written ? written.then(() => result) : result;
   });
 }
@@ -367,10 +412,10 @@ function jsonValue(value, name) {
   if (value === undefined) return undefined;
   try {
     const serialized = JSON.stringify(value);
-    if (serialized === undefined || Buffer.byteLength(serialized) > 131072) throw new Error('Invalid JSON value');
+    if (serialized === undefined || Buffer.byteLength(serialized) > MAX_METADATA_BYTES) throw new Error('Invalid JSON value');
     return JSON.parse(serialized);
   } catch {
-    throw new Error(`${name} must be JSON-serializable and at most 131072 UTF-8 bytes`);
+    throw new Error(`${name} must be JSON-serializable and at most ${MAX_METADATA_BYTES} UTF-8 bytes`);
   }
 }
 

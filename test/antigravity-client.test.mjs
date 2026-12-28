@@ -21,6 +21,8 @@ import {
   validateLoopbackAddress,
 } from '../lib/providers/antigravity/client.mjs';
 import { listAntigravityConversations, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
+import { startCall } from '../lib/call-time.mjs';
+import { readDiagnosticEvents, resetDiagnosticsCache, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
 const fakeCliPath = fileURLToPath(new URL('./fixtures/fake-antigravity-cli.mjs', import.meta.url));
@@ -72,6 +74,13 @@ async function mockConnectServer(t, handler) {
 function readJsonl(file) {
   if (!fs.existsSync(file)) return [];
   return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+}
+
+function mockUnimplementedSendServer(t) {
+  return mockConnectServer(t, (_info, _req, res) => {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ code: 'unimplemented' }));
+  });
 }
 
 test('validateLoopbackAddress accepts localhost, 127.0.0.1, and [::1] with valid ports and rejects all others', () => {
@@ -339,6 +348,7 @@ test('Connect RPC maps HTTP 401/403, 404/not_found, malformed JSON, >4 MiB, ECON
 
 test('sendAntigravityMessageDirect uses shell:false, preserves metacharacters, strips caller env, and confirms recipientId', async t => {
   const fixture = await nativeFixture(t);
+  const fallbackServer = await mockUnimplementedSendServer(t);
   const logFile = path.join(fixture.root, 'cli.jsonl');
   const trickyBody = 'Hello & | > < ^ %PATH% $HOME "double" \'single\' `tick`\nLine 2 🦊';
   const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
@@ -350,7 +360,7 @@ test('sendAntigravityMessageDirect uses shell:false, preserves metacharacters, s
   };
 
   const result = await sendAntigravityMessageDirect({
-    lsAddress: '127.0.0.1:44444',
+    lsAddress: fallbackServer.lsAddress,
     csrfToken: 'csrf-tok-abc',
     conversationId: 'conv-target-1',
     title: 'Bridge\nTitle',
@@ -374,7 +384,7 @@ test('sendAntigravityMessageDirect uses shell:false, preserves metacharacters, s
   assert.equal(calls[0].title, 'Bridge Title');
   assert.equal(calls[0].recipientId, 'conv-target-1');
   assert.equal(calls[0].content, trickyBody);
-  assert.equal(calls[0].lsAddress, '127.0.0.1:44444');
+  assert.equal(calls[0].lsAddress, fallbackServer.lsAddress);
   assert.equal(calls[0].csrfToken, 'csrf-tok-abc');
   assert.equal(calls[0].hasConversationIdEnv, false, 'ANTIGRAVITY_CONVERSATION_ID must be stripped');
   assert.equal(calls[0].hasProjectIdEnv, false, 'ANTIGRAVITY_PROJECT_ID must be stripped');
@@ -382,13 +392,14 @@ test('sendAntigravityMessageDirect uses shell:false, preserves metacharacters, s
 
 test('sendAntigravityMessageDirect distinguishes pre-spawn ENOENT and pre-delivery errors from post-spawn deliveryUnknown failures', async t => {
   const fixture = await nativeFixture(t);
+  const fallbackServer = await mockUnimplementedSendServer(t);
   const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
   const baseEnv = { ...process.env };
 
   // 1. Pre-spawn ENOENT -> deliveryUnknown: false, route_unavailable.
   await assert.rejects(
     sendAntigravityMessageDirect({
-      lsAddress: '127.0.0.1:44444',
+      lsAddress: fallbackServer.lsAddress,
       csrfToken: 'tok',
       conversationId: 'conv-1',
       text: 'hello',
@@ -401,7 +412,7 @@ test('sendAntigravityMessageDirect distinguishes pre-spawn ENOENT and pre-delive
   // 2. Non-zero pre-delivery JSON error -> deliveryUnknown: false, request_rejected.
   await assert.rejects(
     sendAntigravityMessageDirect({
-      lsAddress: '127.0.0.1:44444',
+      lsAddress: fallbackServer.lsAddress,
       csrfToken: 'tok',
       conversationId: 'conv-1',
       text: 'hello',
@@ -414,7 +425,7 @@ test('sendAntigravityMessageDirect distinguishes pre-spawn ENOENT and pre-delive
   // 3. Wrong recipientId mismatch -> deliveryUnknown: true, delivery_unconfirmed.
   await assert.rejects(
     sendAntigravityMessageDirect({
-      lsAddress: '127.0.0.1:44444',
+      lsAddress: fallbackServer.lsAddress,
       csrfToken: 'tok',
       conversationId: 'conv-1',
       text: 'hello',
@@ -427,7 +438,7 @@ test('sendAntigravityMessageDirect distinguishes pre-spawn ENOENT and pre-delive
   // 4. Malformed stdout -> deliveryUnknown: true, delivery_unconfirmed.
   await assert.rejects(
     sendAntigravityMessageDirect({
-      lsAddress: '127.0.0.1:44444',
+      lsAddress: fallbackServer.lsAddress,
       csrfToken: 'tok',
       conversationId: 'conv-1',
       text: 'hello',
@@ -440,7 +451,7 @@ test('sendAntigravityMessageDirect distinguishes pre-spawn ENOENT and pre-delive
   // 5. Non-zero opaque failure -> deliveryUnknown: true, delivery_unconfirmed.
   await assert.rejects(
     sendAntigravityMessageDirect({
-      lsAddress: '127.0.0.1:44444',
+      lsAddress: fallbackServer.lsAddress,
       csrfToken: 'tok',
       conversationId: 'conv-1',
       text: 'hello',
@@ -454,7 +465,7 @@ test('sendAntigravityMessageDirect distinguishes pre-spawn ENOENT and pre-delive
   const logFile = path.join(fixture.root, 'abort-cli.jsonl');
   const controller = new AbortController();
   const sending = sendAntigravityMessageDirect({
-    lsAddress: '127.0.0.1:44444',
+    lsAddress: fallbackServer.lsAddress,
     csrfToken: 'tok',
     conversationId: 'conv-1',
     text: 'hello slow',
@@ -503,14 +514,15 @@ test('H3: getAntigravityConversationDirect rejects empty { conversation: {} } an
   }
 });
 
-test('H6: ENAMETOOLONG and E2BIG spawn errors map to queued_message_too_long with deliveryUnknown: false', async () => {
+test('H6: ENAMETOOLONG and E2BIG spawn errors map to queued_message_too_long with deliveryUnknown: false', async t => {
+  const fallbackServer = await mockUnimplementedSendServer(t);
   const binary = { command: process.execPath, prefixArgs: ['agentapi'] };
 
   // Async callback spawn errors
   for (const code of ['ENAMETOOLONG', 'E2BIG']) {
     await assert.rejects(
       sendAntigravityMessageDirect({
-        lsAddress: '127.0.0.1:44444',
+        lsAddress: fallbackServer.lsAddress,
         csrfToken: 'tok',
         conversationId: 'conv-1',
         text: 'hello',
@@ -529,7 +541,7 @@ test('H6: ENAMETOOLONG and E2BIG spawn errors map to queued_message_too_long wit
   for (const code of ['ENAMETOOLONG', 'E2BIG']) {
     await assert.rejects(
       sendAntigravityMessageDirect({
-        lsAddress: '127.0.0.1:44444',
+        lsAddress: fallbackServer.lsAddress,
         csrfToken: 'tok',
         conversationId: 'conv-1',
         text: 'hello',
@@ -587,7 +599,7 @@ test('2A-M6: HTTP 404 decodes JSON first so unimplemented, non-JSON, empty, and 
     err => err.reason === 'protocol_incompatible',
   );
 
-  // 4. Bare JSON 404 {} -> protocol_incompatible for ListConversations, target_unavailable for GetConversation.
+  // 4. Bare JSON 404 {} (no Connect {"code":"not_found"}) -> protocol_incompatible for BOTH ListConversations and GetConversation.
   responseBody = '{}';
   contentType = 'application/json';
   await assert.rejects(
@@ -596,14 +608,14 @@ test('2A-M6: HTTP 404 decodes JSON first so unimplemented, non-JSON, empty, and 
   );
   await assert.rejects(
     getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok', conversationId: 'conv-1' }),
-    err => err.reason === 'target_unavailable',
+    err => err.reason === 'protocol_incompatible',
   );
 
   // 5. GetConversation HTTP 404 with {"code":"not_found"} -> target_unavailable.
   responseBody = JSON.stringify({ code: 'not_found', message: 'conversation not found' });
   await assert.rejects(
     getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok', conversationId: 'conv-1' }),
-    err => err.reason === 'target_unavailable',
+    err => err.reason === 'target_unavailable' && err.rpcCode === 'not_found',
   );
 });
 
@@ -717,7 +729,8 @@ test('Live Antigravity 2.0 ListConversations/GetConversation metadata.projectId 
   );
 });
 
-test('security M5: sendAntigravityMessageDirect scrubs OPENCODE_SERVER_PASSWORD and MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD from child env', async () => {
+test('security M5: sendAntigravityMessageDirect scrubs OPENCODE_SERVER_PASSWORD and MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD from child env', async t => {
+  const fallbackServer = await mockUnimplementedSendServer(t);
   let capturedEnv = null;
   const mockExecFile = (_command, _args, options, callback) => {
     capturedEnv = options.env;
@@ -726,7 +739,7 @@ test('security M5: sendAntigravityMessageDirect scrubs OPENCODE_SERVER_PASSWORD 
   };
 
   const result = await sendAntigravityMessageDirect({
-    lsAddress: '127.0.0.1:44555',
+    lsAddress: fallbackServer.lsAddress,
     csrfToken: 'ag-csrf-secret',
     conversationId: 'conv-scrub-1',
     text: 'Hello scrubbed child',
@@ -750,12 +763,13 @@ test('security M5: sendAntigravityMessageDirect scrubs OPENCODE_SERVER_PASSWORD 
   assert.equal(capturedEnv.opencode_server_password, undefined);
   assert.equal(capturedEnv.ANTIGRAVITY_CONVERSATION_ID, undefined);
   assert.equal(capturedEnv.ANTIGRAVITY_PROJECT_ID, undefined);
-  assert.equal(capturedEnv.ANTIGRAVITY_LS_ADDRESS, '127.0.0.1:44555');
+  assert.equal(capturedEnv.ANTIGRAVITY_LS_ADDRESS, fallbackServer.lsAddress);
   assert.equal(capturedEnv.ANTIGRAVITY_CSRF_TOKEN, 'ag-csrf-secret');
   assert.equal(capturedEnv.SAFE_KEEP_VAR, 'kept');
 });
 
-test('Wave 1B: sendAntigravityMessageDirect splits auth vs CLI pre-delivery errors (including CamelCase PermissionDenied) and scrubs all ANTIGRAVITY_*', async () => {
+test('Wave 1B: sendAntigravityMessageDirect splits auth vs CLI pre-delivery errors (including CamelCase PermissionDenied) and scrubs all ANTIGRAVITY_*', async t => {
+  const fallbackServer = await mockUnimplementedSendServer(t);
   const binary = { command: 'fake-agy', prefixArgs: ['agentapi'] };
 
   // Auth errors -> access_denied, deliveryUnknown: false
@@ -766,7 +780,7 @@ test('Wave 1B: sendAntigravityMessageDirect splits auth vs CLI pre-delivery erro
   ]) {
     await assert.rejects(
       sendAntigravityMessageDirect({
-        lsAddress: '127.0.0.1:44555',
+        lsAddress: fallbackServer.lsAddress,
         csrfToken: 'tok',
         conversationId: 'conv-auth-err',
         text: 'hello',
@@ -793,7 +807,7 @@ test('Wave 1B: sendAntigravityMessageDirect splits auth vs CLI pre-delivery erro
   ]) {
     await assert.rejects(
       sendAntigravityMessageDirect({
-        lsAddress: '127.0.0.1:44555',
+        lsAddress: fallbackServer.lsAddress,
         csrfToken: 'tok',
         conversationId: 'conv-cli-err',
         text: 'hello',
@@ -812,7 +826,7 @@ test('Wave 1B: sendAntigravityMessageDirect splits auth vs CLI pre-delivery erro
   // Opaque error still stays delivery_unconfirmed with deliveryUnknown: true
   await assert.rejects(
     sendAntigravityMessageDirect({
-      lsAddress: '127.0.0.1:44555',
+      lsAddress: fallbackServer.lsAddress,
       csrfToken: 'tok',
       conversationId: 'conv-opaque',
       text: 'hello',
@@ -865,9 +879,14 @@ test('Wave 1B: subagents are filtered from listing while public GetConversation 
   assert.equal('archived' in listed.conversations[0], false);
 
   const gotSub = await getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: token, conversationId: 'sub-1' });
-  assert.deepEqual(Object.keys(gotSub).sort(), ['archived', 'conversation_id', 'project_id', 'status', 'title', 'updated_at']);
+  assert.deepEqual(Object.keys(gotSub).sort(), ['archived', 'conversation_id', 'isSubagent', 'project_id', 'status', 'title', 'updated_at']);
   assert.equal(gotSub.archived, false);
-  assert.equal('isSubagent' in gotSub, false);
+  assert.equal(gotSub.isSubagent, true);
+
+  const gotRoot = await getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: token, conversationId: 'root-1' });
+  assert.deepEqual(Object.keys(gotRoot).sort(), ['archived', 'conversation_id', 'project_id', 'status', 'title', 'updated_at']);
+  assert.equal(gotRoot.archived, false);
+  assert.equal('isSubagent' in gotRoot, false);
 });
 
 test('Wave 1B: discoverDiskCandidateIds never falls back to os.homedir(), validates paths/symlinks, deduplicates .db/.db-wal/.pb, and never opens files', async t => {
@@ -1550,4 +1569,524 @@ test('v2.1.1: knownRootIds-first, caller-hook seeding, foreground cap, timeoutBa
     true,
   );
   assert.equal(listCalls, listBeforeHealth, 'boundConversationsDir must keep health probes on GetConversation without reverting to ListConversations');
+});
+
+test('R1-2/R1-3/R1-8: Connect 404 body dispatch, ECONNREFUSED direct route_unavailable, HTTP 400 wrote=false & bounded code, and probeViaGetConversation invalid_argument', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  let responseStatus = 404;
+  let responseBody = '';
+  let responseContentType = 'application/json';
+  const server = await mockConnectServer(t, (_info, _req, res) => {
+    res.writeHead(responseStatus, { 'Content-Type': responseContentType });
+    res.end(responseBody);
+  });
+
+  let cliSpawns = 0;
+  const spyExecFile = (_cmd, args, _opts, cb) => {
+    cliSpawns++;
+    const recipientId = args.at(-2);
+    queueMicrotask(() => cb(null, JSON.stringify({ response: { sendMessage: { recipientId } } }), ''));
+    return { kill() {} };
+  };
+  const binary = { command: 'fake-agy', prefixArgs: ['agentapi'] };
+
+  // R1-2: HTTP 404 with Connect JSON error codes dispatches directly without CLI fallback!
+  responseStatus = 404;
+  responseContentType = 'application/json';
+  responseBody = JSON.stringify({ code: 'not_found', message: 'conversation not found' });
+  await assert.rejects(
+    sendAntigravityMessageDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'tok',
+      conversationId: 'conv-missing',
+      text: 'hi',
+      binary,
+      execFileImpl: spyExecFile,
+    }),
+    err => err.reason === 'target_unavailable' && err.deliveryUnknown === false && err.notFound === true,
+  );
+  assert.equal(cliSpawns, 0, 'HTTP 404 {"code":"not_found"} must NOT fall back to CLI');
+
+  for (const authCode of ['unauthenticated', 'permission_denied']) {
+    responseBody = JSON.stringify({ code: authCode });
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress: server.lsAddress,
+        csrfToken: 'tok',
+        conversationId: 'conv-1',
+        text: 'hi',
+        binary,
+        execFileImpl: spyExecFile,
+      }),
+      err => err.reason === 'access_denied' && err.deliveryUnknown === false,
+    );
+  }
+  for (const rejectCode of ['invalid_argument', 'failed_precondition']) {
+    responseBody = JSON.stringify({ code: rejectCode });
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress: server.lsAddress,
+        csrfToken: 'tok',
+        conversationId: 'conv-1',
+        text: 'hi',
+        binary,
+        execFileImpl: spyExecFile,
+      }),
+      err => err.reason === 'request_rejected' && err.deliveryUnknown === false && err.message.includes(rejectCode),
+    );
+  }
+  responseBody = JSON.stringify({ code: 'internal' });
+  await assert.rejects(
+    sendAntigravityMessageDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'tok',
+      conversationId: 'conv-1',
+      text: 'hi',
+      binary,
+      execFileImpl: spyExecFile,
+    }),
+    err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true,
+  );
+  assert.equal(cliSpawns, 0, 'non-unimplemented Connect codes on HTTP 404 must NEVER fall back to CLI');
+
+  // HTTP 404/405/501 with empty body, non-JSON body, {}, or {"code":"unimplemented"} DO fall back to CLI!
+  const fallbackCases = [
+    [404, 'application/json', JSON.stringify({ code: 'unimplemented' })],
+    [404, 'application/json', ''],
+    [404, 'text/plain', '404 page not found'],
+    [405, 'text/plain', 'Method Not Allowed'],
+    [501, 'application/json', '[]'],
+  ];
+  for (const [idx, [status, ct, body]] of fallbackCases.entries()) {
+    responseStatus = status;
+    responseContentType = ct;
+    responseBody = body;
+    const res = await sendAntigravityMessageDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'tok',
+      conversationId: 'conv-1',
+      text: 'hi',
+      binary,
+      execFileImpl: spyExecFile,
+    });
+    assert.equal(res.method, 'agentapi');
+    assert.equal(cliSpawns, idx + 1);
+  }
+
+  // R1-2: HTTP 400 invalid body sets wrote:false on diagnostic span AND overly long parsed.code (>40 chars) is NOT echoed!
+  const spawnsBefore400 = cliSpawns;
+  responseStatus = 400;
+  responseContentType = 'application/json';
+  const longCode = 'a'.repeat(60);
+  responseBody = JSON.stringify({ code: longCode });
+  await assert.rejects(
+    sendAntigravityMessageDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'tok',
+      conversationId: 'conv-1',
+      text: 'hi',
+      binary,
+      execFileImpl: spyExecFile,
+    }),
+    err => err.reason === 'request_rejected' && err.deliveryUnknown === false && !err.message.includes(longCode),
+  );
+
+  for (const badBody of ['{broken-json', '[]', Buffer.from([0xff, 0xfe])]) {
+    responseBody = badBody;
+    await assert.rejects(
+      runWithDiagContext({
+        stateDir: fixture.stateDir,
+        env: { MULTI_AGENT_BRIDGE_LOG: 'warn' },
+        comp: 'antigravity',
+        op: 'send',
+        app: 'antigravity',
+      }, () => sendAntigravityMessageDirect({
+        lsAddress: server.lsAddress,
+        csrfToken: 'tok',
+        conversationId: 'conv-1',
+        text: 'hi',
+        binary,
+        execFileImpl: spyExecFile,
+      })),
+      err => err.reason === 'request_rejected' && err.deliveryUnknown === false,
+    );
+  }
+  assert.equal(cliSpawns, spawnsBefore400);
+  const invalid400Spans = readDiagnosticEvents({ stateDir: fixture.stateDir, limit: 50 })
+    .filter(ev => ev.phase === 'ls_rpc' && ev.http_status === 400 && ev.detail === 'ls_invalid_json');
+  assert.equal(invalid400Spans.length, 3);
+  assert.ok(invalid400Spans.every(ev => ev.wrote === false), `expected wrote:false on HTTP 400 invalid-body spans; got ${JSON.stringify(invalid400Spans)}`);
+
+  // R1-8: probeViaGetConversation treats Connect HTTP 400 invalid_argument as LS-reachable, never bare non-Connect HTTP 400!
+  const healthState = createAntigravityListState();
+  healthState.preferDiskIndexUntil = performance.now() + 60_000;
+  responseStatus = 400;
+  responseContentType = 'application/json';
+  responseBody = JSON.stringify({ code: 'invalid_argument', message: 'invalid uuid' });
+  assert.equal(
+    await probeAntigravityLsHealth({ lsAddress: server.lsAddress, csrfToken: 'tok', listState: healthState }),
+    true,
+    'Connect HTTP 400 invalid_argument must confirm LS is reachable',
+  );
+  await assert.rejects(
+    getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok', conversationId: 'conv-bad' }),
+    err => err.reason === 'request_rejected' && err.rpcCode === 'invalid_argument',
+  );
+
+  for (const [ct, body] of [
+    ['application/json', '{}'],
+    ['application/json', JSON.stringify({ error: 'bad request' })],
+    ['application/json', JSON.stringify({ code: 'a'.repeat(50) })],
+    ['text/plain', '400 Bad Request'],
+  ]) {
+    responseStatus = 400;
+    responseContentType = ct;
+    responseBody = body;
+    await assert.rejects(
+      probeAntigravityLsHealth({ lsAddress: server.lsAddress, csrfToken: 'tok', listState: healthState }),
+      err => err.reason === 'request_rejected' || err.reason === 'protocol_incompatible',
+      `bare non-Connect HTTP 400 (${body}) must NOT be treated as LS-reachable`,
+    );
+  }
+
+  // R1-3: ECONNREFUSED fails directly with route_unavailable (deliveryUnknown: false) and 0 CLI spawns!
+  const deadAddress = server.lsAddress;
+  await server.close();
+  const spawnsBeforeDead = cliSpawns;
+  await assert.rejects(
+    sendAntigravityMessageDirect({
+      lsAddress: deadAddress,
+      csrfToken: 'tok',
+      conversationId: 'conv-1',
+      text: 'hi',
+      binary,
+      execFileImpl: spyExecFile,
+    }),
+    err => err.reason === 'route_unavailable' && err.deliveryUnknown === false,
+  );
+  assert.equal(cliSpawns, spawnsBeforeDead, 'ECONNREFUSED must fail directly without spawning CLI');
+});
+
+test('R2-6/R2-7/R2-9: win32 readEnvValue last-key override, scanDiskBackedConversations softStopAt during waitForIdle, and rounded integer budget_ms', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+
+  // 1. R2-6: win32 readEnvValue honors last-key case-insensitive override (including empty-string clearing!).
+  const dirA = path.join(fixture.root, 'app-data-a');
+  const dirB = path.join(fixture.root, 'app-data-b');
+  const homeA = path.join(fixture.root, 'home-a');
+  const homeAConv = path.join(homeA, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(path.join(dirA, 'conversations'), { recursive: true });
+  fs.mkdirSync(path.join(dirB, 'conversations'), { recursive: true });
+  fs.mkdirSync(homeAConv, { recursive: true });
+  const idA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const idB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const idHome = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  fs.writeFileSync(path.join(dirA, 'conversations', `${idA}.pb`), '');
+  fs.writeFileSync(path.join(dirB, 'conversations', `${idB}.pb`), '');
+  fs.writeFileSync(path.join(homeAConv, `${idHome}.pb`), '');
+
+  const overridden = discoverDiskCandidateIds({
+    env: { ANTIGRAVITY_APP_DATA_DIR: dirA, antigravity_app_data_dir: dirB },
+    platform: 'win32',
+  });
+  assert.equal(overridden.explicitAppData, true);
+  assert.deepEqual(overridden.candidates.map(c => c.id), [idB], 'last case-variant key must win on win32');
+
+  const clearedToEmpty = discoverDiskCandidateIds({
+    env: { ANTIGRAVITY_APP_DATA_DIR: dirA, antigravity_app_data_dir: '', USERPROFILE: homeA, userprofile: '' },
+    platform: 'win32',
+  });
+  assert.equal(clearedToEmpty.explicitAppData, false);
+  assert.deepEqual(clearedToEmpty.candidates, [], 'empty last case-variant key must clear earlier win32 value');
+
+  const clearedAppDataFallsBackHome = discoverDiskCandidateIds({
+    env: { ANTIGRAVITY_APP_DATA_DIR: dirA, antigravity_app_data_dir: '   ', USERPROFILE: homeA },
+    platform: 'win32',
+  });
+  assert.equal(clearedAppDataFallsBackHome.explicitAppData, false);
+  assert.deepEqual(clearedAppDataFallsBackHome.candidates.map(c => c.id), [idHome]);
+
+  // 2. R2-7: scanDiskBackedConversations honors softStopAt while awaiting waitForIdle (both worker loop and ownership probe).
+  const scanAppData = path.join(fixture.root, 'scan-softstop-data');
+  const scanConvDir = path.join(scanAppData, 'conversations');
+  fs.mkdirSync(scanConvDir, { recursive: true });
+  const rootId = '11111111-1111-4111-8111-111111111111';
+  const subIds = [];
+  const baseMtimeSec = Math.floor(Date.now() / 1000);
+  const rootFile = path.join(scanConvDir, `${rootId}.pb`);
+  fs.writeFileSync(rootFile, '');
+  fs.utimesSync(rootFile, baseMtimeSec, baseMtimeSec + 100);
+  for (let i = 1; i <= 35; i++) {
+    const subId = `22222222-2222-4222-8222-${String(i).padStart(12, '0')}`;
+    subIds.push(subId);
+    const f = path.join(scanConvDir, `${subId}.pb`);
+    fs.writeFileSync(f, '');
+    fs.utimesSync(f, baseMtimeSec, baseMtimeSec + 50 - i);
+  }
+  const server = await mockConnectServer(t, (info, _req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (info.url === '/product.v1.ConversationService/GetConversation') {
+      const id = info.json.conversationId;
+      res.end(JSON.stringify({
+        conversation: {
+          id,
+          metadata: id === rootId ? {} : { parentConversationId: rootId },
+          annotations: { title: id === rootId ? 'Root Before Idle Hang' : `Sub ${id}` },
+          state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-28T01:00:00Z' },
+        },
+      }));
+      return;
+    }
+    if (info.url === '/product.v1.ConversationService/ListConversations') {
+      res.end(JSON.stringify({
+        conversations: [{
+          id: rootId,
+          annotations: { title: 'Root Before Idle Hang' },
+          state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-28T01:00:00Z' },
+        }],
+      }));
+      return;
+    }
+    if (info.url === '/exa.language_server_pb.LanguageServerService/SendAgentMessage') {
+      res.end(JSON.stringify({}));
+      return;
+    }
+    res.end('{}');
+  });
+
+  const blockUntilAbort = sig => new Promise((_resolve, reject) => {
+    if (sig?.aborted) {
+      reject(sig.reason ?? new Error('aborted'));
+      return;
+    }
+    const timer = setTimeout(() => reject(new Error('waitForIdle was never aborted by softStopAt')), 30_000);
+    timer.unref?.();
+    sig?.addEventListener('abort', () => {
+      clearTimeout(timer);
+      reject(sig.reason ?? new Error('aborted'));
+    }, { once: true });
+  });
+
+  // 2a. Worker loop blocks in waitForIdle after ownership probe finds rootId -> returns partial list near softStopAt!
+  let idleCallsWorker = 0;
+  const workerState = createAntigravityListState();
+  const workerStart = performance.now();
+  const workerResult = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-r2-7',
+    limit: 20,
+    timeoutMs: 350,
+    env: { ANTIGRAVITY_APP_DATA_DIR: scanAppData },
+    listState: workerState,
+    concurrency: 1,
+    waitForIdle: sig => {
+      idleCallsWorker++;
+      if (idleCallsWorker === 1) return Promise.resolve();
+      return blockUntilAbort(sig);
+    },
+  });
+  const workerElapsed = performance.now() - workerStart;
+  assert.ok(workerElapsed < 2_000, `worker waitForIdle must abort at softStopAt (took ${Math.round(workerElapsed)}ms)`);
+  assert.deepEqual(workerResult.conversations.map(c => c.conversation_id), [rootId]);
+  assert.ok(workerResult.warnings.includes(ANTIGRAVITY_PARTIAL_LIST_WARNING), `expected partial warning; got ${JSON.stringify(workerResult.warnings)}`);
+
+  // 2b. Ownership probe blocks immediately in waitForIdle -> returns stale snapshot if fresh, or route_unverified if none!
+  const staleState = createAntigravityListState();
+  staleState.lastSnapshot = {
+    conversations: [{ conversation_id: rootId, title: 'Cached Stale Root', status: 'idle', project_id: '', updated_at: '' }],
+    capturedAt: performance.now(),
+  };
+  const ownerStaleStart = performance.now();
+  const staleResult = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-r2-7',
+    limit: 20,
+    timeoutMs: 300,
+    env: { ANTIGRAVITY_APP_DATA_DIR: scanAppData },
+    listState: staleState,
+    waitForIdle: blockUntilAbort,
+  });
+  const ownerStaleElapsed = performance.now() - ownerStaleStart;
+  assert.ok(ownerStaleElapsed < 2_000, `ownership waitForIdle must abort at softStopAt (took ${Math.round(ownerStaleElapsed)}ms)`);
+  assert.deepEqual(staleResult.conversations.map(c => c.conversation_id), [rootId]);
+  assert.ok(staleResult.warnings.includes(ANTIGRAVITY_STALE_LIST_WARNING));
+
+  const emptyState = createAntigravityListState();
+  const ownerEmptyStart = performance.now();
+  await assert.rejects(
+    listAntigravityConversationsDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'tok-r2-7',
+      limit: 20,
+      timeoutMs: 300,
+      env: { ANTIGRAVITY_APP_DATA_DIR: scanAppData },
+      listState: emptyState,
+      waitForIdle: blockUntilAbort,
+    }),
+    err => err.reason === 'route_unverified',
+  );
+  const ownerEmptyElapsed = performance.now() - ownerEmptyStart;
+  assert.ok(ownerEmptyElapsed < 2_000, `ownership waitForIdle without snapshot must fail promptly (took ${Math.round(ownerEmptyElapsed)}ms)`);
+
+  // 3. R2-9: Non-integer float remainingMs(signal) is rounded to integer budget_ms so sanitizeEvent preserves it!
+  const call1 = startCall({ deadlineMs: 4_321.75 });
+  t.after(() => call1.dispose());
+  await new Promise(resolve => setTimeout(resolve, 15));
+  await runWithDiagContext({
+    stateDir: fixture.stateDir,
+    env: { MULTI_AGENT_BRIDGE_LOG: 'debug' },
+    comp: 'antigravity',
+    op: 'list_conversations',
+    app: 'antigravity',
+  }, () => listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-r2-9',
+    limit: 5,
+    signal: call1.signal,
+    env: {},
+  }));
+
+  const call2 = startCall({ deadlineMs: 5_432.65 });
+  t.after(() => call2.dispose());
+  await new Promise(resolve => setTimeout(resolve, 15));
+  await runWithDiagContext({
+    stateDir: fixture.stateDir,
+    env: { MULTI_AGENT_BRIDGE_LOG: 'debug' },
+    comp: 'antigravity',
+    op: 'send',
+    app: 'antigravity',
+  }, () => sendAntigravityMessageDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-r2-9',
+    conversationId: rootId,
+    text: 'hello float budget',
+    signal: call2.signal,
+  }));
+
+  const diagEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, limit: 100 });
+  const listRpcSpans = diagEvents.filter(ev => ev.op === 'list_conversations' && ev.phase === 'ls_rpc');
+  const sendRpcSpans = diagEvents.filter(ev => ev.op === 'send' && ev.phase === 'ls_rpc');
+  assert.ok(listRpcSpans.length >= 1, `expected list ls_rpc span; got ${JSON.stringify(diagEvents)}`);
+  assert.ok(sendRpcSpans.length >= 1, `expected send ls_rpc span; got ${JSON.stringify(diagEvents)}`);
+  for (const span of [...listRpcSpans, ...sendRpcSpans]) {
+    assert.equal(Number.isSafeInteger(span.budget_ms) && span.budget_ms > 0, true, `budget_ms must survive sanitizeEvent as positive int: ${JSON.stringify(span)}`);
+  }
+});
+
+test('Antigravity Connect refuses generic health JSON as a target or a list response', async t => {
+  const { lsAddress } = await mockConnectServer(t, (_info, _req, res) => res.end('{"status":"ok"}'));
+  const options = { lsAddress, csrfToken: 'test' };
+  const incompatible = error => error.reason === 'protocol_incompatible';
+  await assert.rejects(getAntigravityConversationDirect({ ...options, conversationId: 'target' }), incompatible);
+  await assert.rejects(probeAntigravityLsHealth(options), incompatible);
+  await assert.rejects(listAntigravityConversationsDirect(options), incompatible);
+});
+
+test('Antigravity Connect filters mismatched roots and parent markers masked by empty aliases', async t => {
+  const conversations = [
+    { id: 'main', metadata: { rootConversationId: 'main', parentConversationId: '' } },
+    { id: 'sub', metadata: { root_conversation_id: 'main' } },
+    { id: 'mixed', metadata: { parentConversationId: '' }, parent_conversation_id: 'main' },
+  ];
+  const { lsAddress } = await mockConnectServer(t, ({ json }, _req, res) => {
+    res.end(JSON.stringify(json.conversationId ? { conversation: conversations[1] } : { conversations }));
+  });
+  const options = { lsAddress, csrfToken: 'test' };
+  const list = await listAntigravityConversationsDirect(options);
+  assert.deepEqual(list.conversations.map(c => c.conversation_id), ['main']);
+  const record = await getAntigravityConversationDirect({ ...options, conversationId: 'sub' });
+  assert.equal(record.isSubagent, true);
+});
+
+test('Antigravity Connect never resends a written message on a 200 list response', async t => {
+  const { lsAddress, requests } = await mockConnectServer(t, (_info, _req, res) => res.end('{"conversations":[]}'));
+  let cliCalls = 0;
+  await assert.rejects(sendAntigravityMessageDirect({
+    lsAddress, csrfToken: 'test', conversationId: 'target', text: 'once',
+    binary: { command: 'fake-agy', prefixArgs: [] },
+    execFileImpl(_cmd, _args, _options, callback) {
+      cliCalls++;
+      callback(null, '{"response":{"sendMessage":{"recipientId":"target"}}}');
+    },
+  }), error => error.reason === 'delivery_unconfirmed' && error.deliveryUnknown === true);
+  assert.equal(cliCalls, 0);
+  assert.equal(requests.length, 1);
+});
+
+test('Antigravity Connect never echoes arbitrary short response codes in errors', async t => {
+  const marker = 'private_detail';
+  const { lsAddress } = await mockConnectServer(t, (_info, _req, res) => {
+    res.writeHead(400).end(JSON.stringify({ code: marker }));
+  });
+  await assert.rejects(sendAntigravityMessageDirect({
+    lsAddress, csrfToken: 'test', conversationId: 'target', text: 'once',
+  }), error => error.reason === 'request_rejected' && !error.message.includes(marker));
+});
+
+test('R3-3: foreign JSON HTTP servers on a reused port fail GetConversation and probeViaGetConversation with protocol_incompatible and clear snapshot', async t => {
+  let status = 404;
+  let body = {};
+  const foreignServer = await mockConnectServer(t, (_info, _req, res) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  });
+
+  const makeDiskBoundState = () => {
+    const state = createAntigravityListState();
+    state.boundConversationsDir = '/fake/disk/dir';
+    state.lastSnapshot = {
+      conversations: [{ conversation_id: 'stale-root-r3-3', title: 'Stale', status: 'idle', project_id: '', updated_at: '' }],
+      capturedAt: performance.now(),
+    };
+    return state;
+  };
+
+  // 1. Foreign HTTP 404 JSON without Connect code:"not_found" -> protocol_incompatible + clears snapshot.
+  for (const foreign404 of [{}, { error: 'route not found' }, { message: 'Cannot POST /product.v1.ConversationService/GetConversation' }]) {
+    status = 404;
+    body = foreign404;
+    await assert.rejects(
+      getAntigravityConversationDirect({ lsAddress: foreignServer.lsAddress, csrfToken: 'tok-r3-3', conversationId: 'conv-r3-3' }),
+      err => err.reason === 'protocol_incompatible',
+      `GetConversation must reject foreign 404 ${JSON.stringify(foreign404)} as protocol_incompatible`,
+    );
+    const state = makeDiskBoundState();
+    await assert.rejects(
+      probeAntigravityLsHealth({ lsAddress: foreignServer.lsAddress, csrfToken: 'tok-r3-3', listState: state }),
+      err => err.reason === 'protocol_incompatible',
+      `probeViaGetConversation must reject foreign 404 ${JSON.stringify(foreign404)} as protocol_incompatible`,
+    );
+    assert.equal(state.lastSnapshot, null, 'protocol_incompatible health probe must clear cached snapshot');
+  }
+
+  // 2. Foreign HTTP 200 JSON {} or {"hello":"world"} -> probeViaGetConversation rejects as protocol_incompatible + clears snapshot!
+  for (const foreign200 of [{}, { hello: 'world' }, { ok: true }]) {
+    status = 200;
+    body = foreign200;
+    const state = makeDiskBoundState();
+    await assert.rejects(
+      probeAntigravityLsHealth({ lsAddress: foreignServer.lsAddress, csrfToken: 'tok-r3-3', listState: state }),
+      err => err.reason === 'protocol_incompatible',
+      `probeViaGetConversation must reject foreign 200 ${JSON.stringify(foreign200)} as protocol_incompatible`,
+    );
+    assert.equal(state.lastSnapshot, null, 'foreign 200 JSON health probe must clear cached snapshot');
+  }
+
+  // 3. Genuine Connect HTTP 404 {"code":"not_found"} -> healthy probe, preserves snapshot, and GetConversation returns target_unavailable!
+  status = 404;
+  body = { code: 'not_found', message: 'conversation not found' };
+  const healthyState = makeDiskBoundState();
+  assert.equal(
+    await probeAntigravityLsHealth({ lsAddress: foreignServer.lsAddress, csrfToken: 'tok-r3-3', listState: healthyState }),
+    true,
+  );
+  assert.notEqual(healthyState.lastSnapshot, null, 'healthy Connect not_found probe must preserve cached snapshot');
+  await assert.rejects(
+    getAntigravityConversationDirect({ lsAddress: foreignServer.lsAddress, csrfToken: 'tok-r3-3', conversationId: 'conv-r3-3' }),
+    err => err.reason === 'target_unavailable' && err.rpcCode === 'not_found',
+  );
 });

@@ -1488,3 +1488,79 @@ test('bridge_doctor outputSchema exposes optional strict recent_diagnostics and 
     assert.equal(Object.hasOwn(afterFailure.recent_diagnostics[0], stripped), false);
   }
 });
+
+test('C4-P2#8: abortQueued classifies notifications/cancelled as cancelled and skips error logs on clean shutdown', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  fs.mkdirSync(fixture.stateDir, { recursive: true });
+
+  let releaseFirst;
+  let firstStarted;
+  const firstEntered = new Promise(resolve => { firstStarted = resolve; });
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+  t.after(() => releaseFirst?.());
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const replies = [];
+  let buf = '';
+  output.setEncoding('utf8');
+  output.on('data', chunk => {
+    buf += chunk;
+    for (;;) {
+      const nl = buf.indexOf('\n');
+      if (nl < 0) break;
+      replies.push(JSON.parse(buf.slice(0, nl)));
+      buf = buf.slice(nl + 1);
+    }
+  });
+  const env = {
+    MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+    MULTI_AGENT_BRIDGE_LOG: 'warn',
+    CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+  };
+  const done = runMcpServer({
+    input,
+    output,
+    env,
+    async executor(_name, args) {
+      if (args.message_id === 'hold-1') {
+        firstStarted();
+        await firstGate;
+      }
+      return { delivery: { message_id: args.message_id, from: { app: 'codex', id: 'o' }, to: { app: 'claude', id: 'c' }, message: args.message, created_at: 1, status: 'submitted' } };
+    },
+  });
+  t.after(async () => { input.end(); await done; });
+
+  const write = msg => input.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`);
+  write({ id: 'init', method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
+  write({ method: 'notifications/initialized', params: {} });
+  write({ id: 'send-1', method: 'tools/call', params: { name: 'send', arguments: { app: 'claude', target_id: 'c', message: 'first', message_id: 'hold-1' } } });
+  await firstEntered;
+
+  // Queue send-2 and cancel it via notifications/cancelled -> diagnostic event must classify as 'cancelled', not 'internal_error'.
+  write({ id: 'send-2', method: 'tools/call', params: { name: 'send', arguments: { app: 'claude', target_id: 'c', message: 'second', message_id: 'cancel-2' } } });
+  write({ id: 'ping-1', method: 'ping', params: {} });
+  while (!replies.some(r => r.id === 'ping-1')) await new Promise(r => setImmediate(r));
+  write({ method: 'notifications/cancelled', params: { requestId: 'send-2' } });
+  write({ id: 'ping-2', method: 'ping', params: {} });
+  while (!replies.some(r => r.id === 'ping-2')) await new Promise(r => setImmediate(r));
+
+  const afterCancel = readDiagnosticEvents({ stateDir: fixture.stateDir }).filter(e => e.detail === 'queued_send_aborted');
+  assert.equal(afterCancel.length, 1);
+  assert.equal(afterCancel[0].reason, 'cancelled');
+  assert.equal(afterCancel[0].retry, 'same_id');
+  assert.equal(afterCancel[0].delivered, false);
+
+  // Queue send-3 and shut down cleanly via stdin EOF -> stop() must NOT emit a queued_send_aborted error log!
+  write({ id: 'send-3', method: 'tools/call', params: { name: 'send', arguments: { app: 'claude', target_id: 'c', message: 'third', message_id: 'eof-3' } } });
+  write({ id: 'ping-3', method: 'ping', params: {} });
+  while (!replies.some(r => r.id === 'ping-3')) await new Promise(r => setImmediate(r));
+  input.end();
+  releaseFirst();
+  await done;
+
+  const afterShutdown = readDiagnosticEvents({ stateDir: fixture.stateDir }).filter(e => e.detail === 'queued_send_aborted');
+  assert.equal(afterShutdown.length, 1, 'clean shutdown must not emit queued_send_aborted error logs');
+});

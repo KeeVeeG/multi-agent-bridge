@@ -25,6 +25,7 @@ const SERVICE_JSON_RETRY_MS = 250;
 const SERVICE_JSON_STALE_MTIME_MS = 2_000;
 const CHANNEL_FILE_RE = /^service-[A-Za-z0-9._-]{1,64}\.json$/;
 const LOOPBACK_URL_RE = /^http:\/\/(127\.0\.0\.1|\[::1\]|localhost):([1-9]\d{0,4})\/?$/i;
+const LOOPBACK_REQUEST_PREFIX_RE = /^http:\/\/(127\.0\.0\.1|\[::1\]|localhost):([1-9]\d{0,4})(?:[/?#]|$)/i;
 const ALLOWED_LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', '::1', 'localhost']);
 const PRE_CONNECT_UNREACHABLE_CODES = new Set([
   'ECONNREFUSED',
@@ -128,6 +129,12 @@ export function basicAuthHeader(username = 'opencode', password = '') {
   return `Basic ${Buffer.from(`${user}:${password}`, 'utf8').toString('base64')}`;
 }
 
+// process.kill(pid, 0) accepts a signed 32-bit PID. Out-of-range values are damaged
+// registrations and must never be treated as evidence of standalone mode.
+function validServicePid(pid) {
+  return Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff;
+}
+
 /**
  * True when discovery saw a damaged registration or any registration backed by a live PID (or non-disk override).
  */
@@ -135,7 +142,7 @@ export function hasLiveOrDamagedRegistration(discovered, { isAlive = processAliv
   if (!discovered) return false;
   if (Array.isArray(discovered.issues) && discovered.issues.length > 0) return true;
   return (discovered.registrations ?? []).some(
-    reg => !reg.fromDisk || (Number.isInteger(reg.pid) && reg.pid > 0 && isAlive(reg.pid)),
+    reg => !reg.fromDisk || (validServicePid(reg.pid) && isAlive(reg.pid)),
   );
 }
 
@@ -147,11 +154,17 @@ function isContainedInDir(parentReal, childReal, platform = process.platform) {
 
 function checkPosixSafety(stat, label, platform) {
   if (platform === 'win32') return;
-  if (typeof process.getuid === 'function' && typeof stat.uid === 'number' && stat.uid !== process.getuid()) {
-    throw failure(`${label} must be owned by the current user.`, 'state_unavailable');
+  if (typeof process.getuid === 'function' && (typeof stat.uid === 'bigint' || typeof stat.uid === 'number')) {
+    const uid = typeof stat.uid === 'bigint' ? stat.uid : BigInt(stat.uid);
+    if (uid !== BigInt(process.getuid())) {
+      throw failure(`${label} must be owned by the current user.`, 'state_unavailable');
+    }
   }
-  if (typeof stat.mode === 'number' && (stat.mode & 0o002) !== 0) {
-    throw failure(`${label} must not be world-writable.`, 'state_unavailable');
+  if (typeof stat.mode === 'bigint' || typeof stat.mode === 'number') {
+    const mode = typeof stat.mode === 'bigint' ? stat.mode : BigInt(stat.mode);
+    if ((mode & 0o002n) !== 0n) {
+      throw failure(`${label} must not be world-writable.`, 'state_unavailable');
+    }
   }
 }
 
@@ -185,12 +198,36 @@ async function waitForServiceRetryAsync(until, signal, now = () => performance.n
   return true;
 }
 
+const STAT_OPTIONS = Object.freeze({ bigint: true });
+
+function statMtimeMs(stat) {
+  if (typeof stat?.mtimeNs === 'bigint') return Number(stat.mtimeNs / 1_000_000n);
+  if (typeof stat?.mtimeMs === 'bigint') return Number(stat.mtimeMs);
+  return typeof stat?.mtimeMs === 'number' && Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : null;
+}
+
+function statSizeBigInt(stat) {
+  if (typeof stat?.size === 'bigint') return stat.size;
+  if (typeof stat?.size === 'number' && Number.isSafeInteger(stat.size) && stat.size >= 0) return BigInt(stat.size);
+  return null;
+}
+
+function sameStatValue(a, b) {
+  if (a === b) return true;
+  if ((typeof a === 'bigint' || Number.isInteger(a)) && (typeof b === 'bigint' || Number.isInteger(b))) {
+    return BigInt(a) === BigInt(b);
+  }
+  return false;
+}
+
 function sameJsonSnapshot(a, b) {
   return Boolean(
     a && b &&
-    a.dev === b.dev &&
-    a.ino === b.ino &&
-    a.size === b.size &&
+    sameStatValue(a.dev, b.dev) &&
+    sameStatValue(a.ino, b.ino) &&
+    sameStatValue(a.size, b.size) &&
+    sameStatValue(a.mtimeNs, b.mtimeNs) &&
+    sameStatValue(a.ctimeNs, b.ctimeNs) &&
     a.mtimeMs === b.mtimeMs &&
     a.text === b.text,
   );
@@ -228,22 +265,31 @@ function decodeStrictUtf8(bytes) {
   }
 }
 
+function sameNode(a, b) {
+  return sameStatValue(a.dev, b.dev) && sameStatValue(a.ino, b.ino);
+}
+
 function sameEntry(a, b) {
-  return a.dev === b.dev && a.ino === b.ino;
+  return sameNode(a, b) &&
+    sameStatValue(a.size, b.size) &&
+    sameStatValue(a.mtimeNs, b.mtimeNs) &&
+    sameStatValue(a.ctimeNs, b.ctimeNs);
 }
 
 function readServiceRegistrationOnce(filePath, { source = 'disk', channel = 'default', platform = process.platform, fsImpl = fs } = {}) {
   const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const maxBytesBigInt = BigInt(MAX_SERVICE_FILE_BYTES);
   const dir = pathMod.dirname(filePath);
-  const dirBefore = fsImpl.lstatSync(dir);
+  const dirBefore = fsImpl.lstatSync(dir, STAT_OPTIONS);
   if (!dirBefore.isDirectory() || dirBefore.isSymbolicLink()) {
     throw failure('OpenCode service registration directory is unsafe.', 'state_unavailable');
   }
   checkPosixSafety(dirBefore, 'OpenCode service registration directory', platform);
   const dirRealBefore = fsImpl.realpathSync(dir);
 
-  const before = fsImpl.lstatSync(filePath);
-  if (!before.isFile() || before.isSymbolicLink() || before.size > MAX_SERVICE_FILE_BYTES) {
+  const before = fsImpl.lstatSync(filePath, STAT_OPTIONS);
+  const beforeSize = statSizeBigInt(before);
+  if (!before.isFile() || before.isSymbolicLink() || beforeSize === null || beforeSize > maxBytesBigInt) {
     throw failure('OpenCode service registration file is unsafe or exceeds size limits.', 'state_unavailable');
   }
   checkPosixSafety(before, 'OpenCode service registration file', platform);
@@ -264,8 +310,9 @@ function readServiceRegistrationOnce(filePath, { source = 'disk', channel = 'def
 
   let value;
   try {
-    const opened = fsImpl.fstatSync(fd);
-    if (!opened.isFile() || opened.size > MAX_SERVICE_FILE_BYTES) {
+    const opened = fsImpl.fstatSync(fd, STAT_OPTIONS);
+    const openedSize = statSizeBigInt(opened);
+    if (!opened.isFile() || openedSize === null || openedSize > maxBytesBigInt) {
       throw failure('OpenCode service registration file is unsafe or exceeds size limits.', 'state_unavailable');
     }
     if (!sameEntry(opened, before)) {
@@ -275,7 +322,8 @@ function readServiceRegistrationOnce(filePath, { source = 'disk', channel = 'def
     }
     checkPosixSafety(opened, 'OpenCode service registration file', platform);
 
-    const data = Buffer.allocUnsafe(Math.min(MAX_SERVICE_FILE_BYTES, opened.size) + 1);
+    const expectedBytes = Number(openedSize);
+    const data = Buffer.allocUnsafe(Math.min(MAX_SERVICE_FILE_BYTES, expectedBytes) + 1);
     let bytesRead = 0;
     while (bytesRead < data.length) {
       const n = fsImpl.readSync(fd, data, bytesRead, data.length - bytesRead, bytesRead);
@@ -285,12 +333,17 @@ function readServiceRegistrationOnce(filePath, { source = 'disk', channel = 'def
     if (bytesRead > MAX_SERVICE_FILE_BYTES) {
       throw failure('OpenCode service registration file is unsafe or exceeds size limits.', 'state_unavailable');
     }
+    if (BigInt(bytesRead) !== openedSize) {
+      const changed = new Error('OpenCode service registration file changed during read.');
+      changed.code = 'SERVICE_FILE_CHANGED';
+      throw changed;
+    }
 
-    const dirAfter = fsImpl.lstatSync(dir);
+    const dirAfter = fsImpl.lstatSync(dir, STAT_OPTIONS);
     if (!dirAfter.isDirectory() || dirAfter.isSymbolicLink()) {
       throw failure('OpenCode service registration directory is unsafe.', 'state_unavailable');
     }
-    if (platform !== 'win32' && !sameEntry(dirAfter, dirBefore)) {
+    if (platform !== 'win32' && !sameNode(dirAfter, dirBefore)) {
       const changed = new Error('OpenCode service registration directory changed during read.');
       changed.code = 'SERVICE_FILE_CHANGED';
       throw changed;
@@ -303,7 +356,7 @@ function readServiceRegistrationOnce(filePath, { source = 'disk', channel = 'def
       throw changed;
     }
 
-    const after = fsImpl.lstatSync(filePath);
+    const after = fsImpl.lstatSync(filePath, STAT_OPTIONS);
     if (!after.isFile() || after.isSymbolicLink() || !sameEntry(after, opened)) {
       const changed = new Error('OpenCode service registration file changed during read.');
       changed.code = 'SERVICE_FILE_CHANGED';
@@ -331,7 +384,9 @@ function readServiceRegistrationOnce(filePath, { source = 'disk', channel = 'def
         dev: after.dev,
         ino: after.ino,
         size: after.size,
-        mtimeMs: typeof after.mtimeMs === 'number' && Number.isFinite(after.mtimeMs) ? after.mtimeMs : null,
+        mtimeNs: after.mtimeNs ?? null,
+        ctimeNs: after.ctimeNs ?? null,
+        mtimeMs: statMtimeMs(after),
         text,
       };
       throw incomplete;
@@ -344,7 +399,7 @@ function readServiceRegistrationOnce(filePath, { source = 'disk', channel = 'def
     throw failure('OpenCode service registration file has an invalid format.', 'state_unavailable');
   }
   const origin = validateLoopbackUrl(value.url, { reason: 'state_unavailable' });
-  if (!Number.isInteger(value.pid) || value.pid <= 0) {
+  if (!validServicePid(value.pid)) {
     throw failure('OpenCode service registration file contains an invalid PID.', 'state_unavailable');
   }
   if (value.version !== undefined && (typeof value.version !== 'string' || !value.version.trim() || value.version.length > 128)) {
@@ -439,7 +494,7 @@ function listStateDirEntries(stateDir, { platform = process.platform, fsImpl = f
   }
   let dirStat;
   try {
-    dirStat = fsImpl.lstatSync(stateDir);
+    dirStat = fsImpl.lstatSync(stateDir, STAT_OPTIONS);
   } catch (error) {
     if (error?.code === 'ENOENT') return { early: { configured: false, registrations: [], issues: [] } };
     return {
@@ -818,19 +873,26 @@ function verifiedLoopbackLookup(lookupImpl = dns.lookup) {
   };
 }
 
-function parseLoopbackRequestUrl(url) {
+export function parseLoopbackRequestUrl(url) {
+  if (typeof url !== 'string' || !url || url !== url.trim() || /[\r\n\0]/.test(url)) {
+    throw failure('OpenCode request URL is invalid.', 'invalid_argument', { deliveryUnknown: false });
+  }
   let parsed;
   try {
     parsed = new URL(url);
   } catch {
     throw failure('OpenCode request URL is invalid.', 'invalid_argument', { deliveryUnknown: false });
   }
+  const match = LOOPBACK_REQUEST_PREFIX_RE.exec(url);
   const rawHost = parsed.hostname.toLowerCase();
-  const port = Number.parseInt(parsed.port, 10);
+  const port = match ? Number.parseInt(match[2], 10) : NaN;
+  const parsedPortMatches = parsed.port === '' ? port === 80 : parsed.port === String(port);
   if (
+    !match ||
     parsed.protocol !== 'http:' ||
     !ALLOWED_LOOPBACK_HOSTS.has(rawHost) ||
     !Number.isInteger(port) || port < 1 || port > 65535 ||
+    !parsedPortMatches ||
     parsed.username !== '' || parsed.password !== ''
   ) {
     throw failure('OpenCode request URL must target a loopback http:// endpoint.', 'invalid_argument', { deliveryUnknown: false });
@@ -1191,7 +1253,7 @@ async function probeOneRegistration(reg, {
   isAlive = processAlive,
 } = {}) {
   throwIfStopped(signal);
-  if ((reg.fromDisk || reg.pid !== undefined) && (!Number.isInteger(reg.pid) || reg.pid <= 0 || !isAlive(reg.pid))) {
+  if ((reg.fromDisk || reg.pid !== undefined) && (!validServicePid(reg.pid) || !isAlive(reg.pid))) {
     return {
       reachable: false,
       reason: 'route_unavailable',
@@ -1280,7 +1342,7 @@ async function probeOneRegistration(reg, {
   if (
     !info || typeof info !== 'object' || Array.isArray(info) ||
     typeof info.version !== 'string' || !info.version.trim() ||
-    !Number.isInteger(info.pid) || info.pid <= 0
+    !validServicePid(info.pid)
   ) {
     return {
       reachable: false,
@@ -1310,6 +1372,15 @@ async function probeOneRegistration(reg, {
     };
   }
 
+  // Some OpenCode builds report "unknown". Refuse a positively identified legacy server.
+  if (/^v?1(?:\.|$)/i.test(info.version.trim())) {
+    return {
+      reachable: false,
+      reason: 'protocol_incompatible',
+      detail: 'OpenCode v1 responded on this address. Upgrade to OpenCode v2 (@opencode/cli >= 2.0).',
+      liveServiceError: true,
+    };
+  }
   return {
     reachable: true,
     version: sanitizeSingleLine(info.version, 64, 'unknown'),
@@ -1398,14 +1469,18 @@ export async function probeOpenCodeService({
       isAlive: effectiveIsAlive,
     });
     if (result.reachable) {
+      // The service controls this field. Only a numeric version belongs in public diagnostics.
+      const version = /^v?(\d+\.\d+(?:\.\d+)?)(?:[-+].*)?$/i.exec(result.version)?.[1] ?? 'unknown';
       return {
         configured: true,
         reachable: true,
-        version: result.version,
+        version,
         pid: result.pid,
         source: result.source,
         channel: result.channel,
-        detail: `OpenCode v2 local service (v${result.version}) is reachable and verified.`,
+        detail: version === 'unknown'
+          ? 'OpenCode local service is reachable. Its version is unknown.'
+          : `OpenCode v2 local service (v${version}) is reachable and verified.`,
       };
     }
     failures.push({

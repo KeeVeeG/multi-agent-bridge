@@ -189,3 +189,186 @@ test('Windows falls back to LOCALAPPDATA Programs\\OpenAI\\Codex\\bin\\codex.exe
     null,
   );
 });
+
+test('R1-10: Windows PATH quoting, case-insensitive env overrides, MSIX fallback, %APPDATA%\\npm lookup, and platform delimiter', () => {
+  const localAppData = 'C:\\Users\\Alice\\AppData\\Local';
+  const appData = 'C:\\Users\\Alice\\AppData\\Roaming';
+  const quotedDir = 'C:\\Program Files\\OpenAI\\Codex\\bin';
+  const quotedExe = path.win32.join(quotedDir, 'codex.exe');
+
+  // 1. Trimmed and quoted Windows PATH segments resolve codex.exe even when platform: 'win32' is passed explicitly.
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: ` "C:\\Empty" ; "${quotedDir}" ; C:\\Windows ` },
+      exists: filesOnly([quotedExe]),
+      platform: 'win32',
+    }),
+    quotedExe,
+  );
+
+  // 2. Last-key case-insensitive lookup on win32 for MULTI_AGENT_BRIDGE_CODEX_BIN.
+  const overrideExe = 'C:\\Tools\\Codex\\codex.exe';
+  assert.equal(
+    resolveCodexExecutable({
+      env: { multi_agent_bridge_codex_bin: overrideExe, PATH: '' },
+      exists: filesOnly([overrideExe]),
+      platform: 'win32',
+    }),
+    overrideExe,
+  );
+  assert.equal(
+    resolveCodexExecutable({
+      env: { multi_agent_bridge_codex_bin: 'C:\\missing\\codex.exe', MULTI_AGENT_BRIDGE_CODEX_BIN: '', PATH: `"${quotedDir}"` },
+      exists: filesOnly([quotedExe]),
+      platform: 'win32',
+    }),
+    quotedExe,
+    'later empty MULTI_AGENT_BRIDGE_CODEX_BIN key overrides earlier lowercase key on win32',
+  );
+
+  // 3. MSIX / alternative %LOCALAPPDATA%\\OpenAI\\Codex\\bin\\codex.exe fallback when Programs\\ path is absent.
+  const altLocalExe = path.win32.join(localAppData, 'OpenAI', 'Codex', 'bin', 'codex.exe');
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: '', LOCALAPPDATA: localAppData },
+      exists: filesOnly([altLocalExe]),
+      platform: 'win32',
+    }),
+    altLocalExe,
+  );
+
+  // 4. %APPDATA%\\npm fallback resolves both direct codex.exe and vendored codex.cmd shim when APPDATA is set in env.
+  const npmDir = path.win32.join(appData, 'npm');
+  const npmDirectExe = path.win32.join(npmDir, 'codex.exe');
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: '', LOCALAPPDATA: '', AppData: appData },
+      exists: filesOnly([npmDirectExe]),
+      platform: 'win32',
+    }),
+    npmDirectExe,
+  );
+
+  const npmShimPath = path.win32.join(npmDir, 'codex.cmd');
+  const npmVendored = path.win32.join(npmDir, 'node_modules', '@openai', 'codex', 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe');
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: '', LOCALAPPDATA: '', APPDATA: appData },
+      exists: filesOnly([npmShimPath, npmVendored]),
+      read: () => npmShim('%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js'),
+      realpath: p => p,
+      arch: 'x64',
+      platform: 'win32',
+    }),
+    npmVendored,
+  );
+
+  // 5. Last-key empty APPDATA, UNC/relative APPDATA, and non-win32 platforms never trigger %APPDATA%\\npm fallback.
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: '', LOCALAPPDATA: '', AppData: appData, APPDATA: '' },
+      exists: filesOnly([npmDirectExe]),
+      platform: 'win32',
+    }),
+    null,
+  );
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: '', LOCALAPPDATA: '', APPDATA: '\\\\evil\\share' },
+      exists: () => true,
+      platform: 'win32',
+    }),
+    null,
+  );
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: '', LOCALAPPDATA: localAppData, APPDATA: appData },
+      exists: filesOnly([altLocalExe, npmDirectExe]),
+      platform: 'darwin',
+    }),
+    null,
+  );
+
+  // 6. POSIX platform uses ':' delimiter and path.posix.
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: '/usr/local/bin:/opt/codex/bin' },
+      exists: filesOnly(['/opt/codex/bin/codex.exe']),
+      platform: 'darwin',
+    }),
+    '/opt/codex/bin/codex.exe',
+  );
+});
+
+test('R2-3: Windows %~dp0 and %dp0% shims without a redundant backslash resolve codex.js cleanly', () => {
+  const dir = 'C:\\pnpm';
+  const nested = path.win32.join(dir, 'node_modules', '@openai', 'codex');
+  const vendoredX64 = path.win32.join(nested, 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe');
+  const readNoSlash = text => file => {
+    assert.equal(file, path.win32.join(dir, 'codex.cmd'));
+    return text;
+  };
+
+  // 1. %~dp0node_modules\... (no backslash after %~dp0, matching cmd.exe's trailing backslash expansion)
+  const noSlashPnpm = pnpmShim('%~dp0node_modules\\@openai\\codex\\bin\\codex.js');
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: dir },
+      exists: filesOnly([path.win32.join(dir, 'codex.cmd'), vendoredX64]),
+      read: readNoSlash(noSlashPnpm),
+      realpath: p => p,
+      arch: 'x64',
+      platform: 'win32',
+    }),
+    vendoredX64,
+  );
+
+  // 2. Same shim when the PATH directory itself has a trailing backslash
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: `${dir}\\` },
+      exists: filesOnly([path.win32.join(dir, 'codex.cmd'), vendoredX64]),
+      read: readNoSlash(noSlashPnpm),
+      realpath: p => p,
+      arch: 'x64',
+      platform: 'win32',
+    }),
+    vendoredX64,
+  );
+
+  // 3. %dp0%node_modules\... without backslash and forward-slash %~dp0node_modules/...
+  for (const text of [
+    npmShim('%dp0%node_modules\\@openai\\codex\\bin\\codex.js'),
+    pnpmShim('%~dp0node_modules/@openai/codex/bin/codex.js'),
+  ]) {
+    assert.equal(
+      resolveCodexExecutable({
+        env: { PATH: dir },
+        exists: filesOnly([path.win32.join(dir, 'codex.cmd'), vendoredX64]),
+        read: readNoSlash(text),
+        realpath: p => p,
+        arch: 'x64',
+        platform: 'win32',
+      }),
+      vendoredX64,
+    );
+  }
+
+  // 4. Upward relative %~dp0..\global\5\... without redundant backslash, resolved through realpath junction
+  const binDir = path.win32.join(dir, 'bin');
+  const linked = path.win32.join(dir, 'global', '5', 'node_modules', '@openai', 'codex');
+  const store = path.win32.join(dir, 'global', '5', '.pnpm', '@openai+codex@0.162.1', 'node_modules', '@openai');
+  const junctionExe = path.win32.join(store, 'codex-win32-x64', 'vendor', X64[1], 'bin', 'codex.exe');
+  const upwardNoSlash = pnpmShim('%~dp0..\\global\\5\\node_modules\\@openai\\codex\\bin\\codex.js');
+  assert.equal(
+    resolveCodexExecutable({
+      env: { PATH: binDir },
+      exists: filesOnly([path.win32.join(binDir, 'codex.cmd'), junctionExe]),
+      read: () => upwardNoSlash,
+      realpath: file => (file === linked ? path.win32.join(store, 'codex') : file),
+      arch: 'x64',
+      platform: 'win32',
+    }),
+    junctionExe,
+  );
+});

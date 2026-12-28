@@ -547,6 +547,36 @@ test('rejects symlink/junction diagnostics directory and symlink segment files w
   }
 });
 
+test('diagnostic segments cannot read or append through another hard link, even on a cache hit', t => {
+  const stateDir = makeTempDir(t);
+  const now = Date.UTC(2026, 11, 11, 12);
+  const opts = { stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug' }, now: () => now };
+  const event = { comp: 'service', lvl: 'error', op: 'send' };
+  diagEvent(event, opts);
+  const segment = path.join(stateDir, 'diagnostics', 'bridge-20261211-00.jsonl');
+  const other = path.join(stateDir, 'unrelated');
+  fs.linkSync(segment, other);
+  const bytes = fs.statSync(other).size;
+  diagEvent(event, opts);
+  assert.equal(fs.statSync(other).size, bytes);
+  assert.deepEqual(readDiagnosticEvents({ stateDir }), []);
+  assert.deepEqual(readRecentDoctorDiagnostics({ stateDir, now }), []);
+  assert.equal(diagnosticStorageSummary({ stateDir }).segmentCount, 0);
+});
+
+test('diagnostic tail reads only the segments needed for matched events, in append order', t => {
+  const stateDir = makeTempDir(t);
+  const diagDir = path.join(stateDir, 'diagnostics');
+  fs.mkdirSync(diagDir, { mode: 0o700 });
+  for (const index of [0, 1, 2, 3]) {
+    const line = JSON.stringify({ v: 1, ts: '2026-12-11T12:00:00Z', lvl: index === 2 ? 'info' : 'error', ms: index });
+    fs.writeFileSync(path.join(diagDir, 'bridge-20261211-0' + index + '.jsonl'), line + '\n', { mode: 0o600 });
+  }
+  const open = t.mock.method(fs, 'openSync');
+  assert.deepEqual(readDiagnosticEvents({ stateDir, errorsOnly: true, limit: 2 }).map(ev => ev.ms), [1, 3]);
+  assert.equal(open.mock.calls.filter(({ arguments: [file] }) => String(file).endsWith('.jsonl')).length, 3);
+});
+
 test('POSIX mode checks create 0700 dir / 0600 segments and refuse group/world-accessible diagnostics dir', {
   skip: process.platform === 'win32' && 'POSIX mode bits are not enforced on Windows NTFS.',
 }, t => {
@@ -1264,4 +1294,28 @@ test('slowCallMs: Infinity suppresses slow-call flushes for long-poll tools and 
   assert.equal(recent.some(ev => ev.op === 'claude_mod_inbox' && ev.lvl === 'warn'), true);
   assert.equal(recent.some(ev => ev.op === 'claude_mod_inbox' && ev.lvl === 'error'), true);
   assert.equal(recent.some(ev => ev.op === 'send' && ev.ms === 2500), true);
+});
+
+test('R2-C4-P2#10b: diagnostics delegates unsafe NODE_DEBUG check solely to hasUnsafeNodeDebug with last-key-wins overrides', t => {
+  const stateDir = makeTempDir(t);
+
+  // Last-key-wins clearing earlier uppercase NODE_DEBUG must allow diagnostic logging!
+  diagEvent(
+    { comp: 'mcp', lvl: 'error', op: 'send', ok: false, detail: 'last_key_cleared' },
+    { stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug', NODE_DEBUG: 'http', node_debug: '' } },
+  );
+  const events = readDiagnosticEvents({ stateDir });
+  assert.equal(events.length, 1);
+  assert.equal(events[0].detail, 'last_key_cleared');
+
+  // Lowercase unsafe key or later unsafe key must suppress logging.
+  diagEvent(
+    { comp: 'mcp', lvl: 'error', op: 'send', ok: false, detail: 'suppressed_lower' },
+    { stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug', node_debug: 'http*' } },
+  );
+  diagEvent(
+    { comp: 'mcp', lvl: 'error', op: 'send', ok: false, detail: 'suppressed_last' },
+    { stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug', node_debug: '', NODE_DEBUG: 'tls' } },
+  );
+  assert.equal(readDiagnosticEvents({ stateDir }).length, 1);
 });

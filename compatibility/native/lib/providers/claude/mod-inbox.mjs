@@ -40,17 +40,124 @@ function directory(stateDir, create) {
   return dir;
 }
 
-function registration(dir, pid) {
+const REGISTRY_RETRY_MS = 600;
+const REGISTRY_JSON_RETRY_MS = 200;
+const REGISTRY_JSON_STALE_MTIME_MS = 2_000;
+const REGISTRY_RETRY_STEP_MS = 10;
+const REGISTRY_MAX_ATTEMPTS = 80;
+const REGISTRY_JSON_MAX_ATTEMPTS = 25;
+const retrySleep = new Int32Array(new SharedArrayBuffer(4));
+
+function isTransientRegistrationError(error) {
+  const code = error?.code;
+  if (code === 'EBUSY') return true;
+  return process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES');
+}
+
+const STAT_OPTIONS = Object.freeze({ bigint: true });
+
+function statMtimeMs(stat) {
+  if (typeof stat?.mtimeNs === 'bigint') return Number(stat.mtimeNs / 1_000_000n);
+  if (typeof stat?.mtimeMs === 'bigint') return Number(stat.mtimeMs);
+  return typeof stat?.mtimeMs === 'number' && Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : null;
+}
+
+function statSnapshot(file) {
+  try {
+    const stat = fs.lstatSync(file, STAT_OPTIONS);
+    if (!stat.isFile() || stat.isSymbolicLink()) return { unsafe: true };
+    return {
+      dev: stat.dev,
+      ino: stat.ino,
+      size: stat.size,
+      mtimeNs: stat.mtimeNs ?? null,
+      ctimeNs: stat.ctimeNs ?? null,
+      mtimeMs: statMtimeMs(stat),
+    };
+  } catch (error) {
+    return { error };
+  }
+}
+
+function sameSnapshot(left, right) {
+  return Boolean(
+    left && right &&
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs &&
+    left.mtimeMs === right.mtimeMs,
+  );
+}
+
+function sleepForRetry(until) {
+  const remaining = until - performance.now();
+  if (remaining <= 0) return false;
+  Atomics.wait(retrySleep, 0, 0, Math.min(REGISTRY_RETRY_STEP_MS, Math.ceil(remaining)));
+  return true;
+}
+
+function registration(dir, pid, { retryJson = true, retryTransient = true } = {}) {
   if (!Number.isSafeInteger(pid) || pid <= 0) throw badState();
   const file = path.join(dir, `${pid}.json`);
-  try {
-    return readBoundedJson(file, 8192, { invalid: badState, validate(value) {
-      if (!value || value.pid !== pid || !Number.isSafeInteger(value.owner) || value.owner <= 0 ||
-        typeof value.window !== 'string' || typeof value.generation !== 'string' || !uuid.test(value.generation) ||
-        !Number.isInteger(value.port) || value.port < 1 || value.port > 65535) throw badState();
-      return value;
-    } });
-  } catch (error) { if (error.code === 'ENOENT') return null; throw badState(); }
+  const hardUntil = performance.now() + REGISTRY_RETRY_MS;
+  let attempts = 0;
+  let jsonStableAttempts = 0;
+  let lastJsonSnapshot = null;
+  let jsonStableSince = 0;
+  for (;;) {
+    attempts++;
+    let observed = false;
+    try {
+      return readBoundedJson(file, 8192, {
+        found: () => { observed = true; },
+        invalid(phase) {
+          const error = badState();
+          if (phase === 'open' || phase === 'read' || phase === 'json') error.retryPhase = phase;
+          return error;
+        },
+        validate(value) {
+          if (!value || value.pid !== pid || !Number.isSafeInteger(value.owner) || value.owner <= 0 ||
+            typeof value.window !== 'string' || typeof value.generation !== 'string' || !uuid.test(value.generation) ||
+            !Number.isInteger(value.port) || value.port < 1 || value.port > 65535) throw badState();
+          return value;
+        },
+      });
+    } catch (error) {
+      if (attempts < REGISTRY_MAX_ATTEMPTS) {
+        if (error?.retryPhase === 'json') {
+          if (retryJson) {
+            const snapshot = statSnapshot(file);
+            if (snapshot.error) {
+              if (((retryTransient && isTransientRegistrationError(snapshot.error)) || snapshot.error.code === 'ENOENT') && sleepForRetry(hardUntil)) {
+                continue;
+              }
+            } else if (!snapshot.unsafe && snapshot.mtimeMs !== null && (Date.now() - snapshot.mtimeMs) <= REGISTRY_JSON_STALE_MTIME_MS) {
+              const nowMs = performance.now();
+              if (!sameSnapshot(lastJsonSnapshot, snapshot)) {
+                lastJsonSnapshot = snapshot;
+                jsonStableSince = nowMs;
+                jsonStableAttempts = 0;
+              }
+              jsonStableAttempts++;
+              const jsonUntil = Math.min(hardUntil, jsonStableSince + REGISTRY_JSON_RETRY_MS);
+              if (jsonStableAttempts <= REGISTRY_JSON_MAX_ATTEMPTS && sleepForRetry(jsonUntil)) {
+                continue;
+              }
+            }
+          }
+          throw badState();
+        }
+        const changed = error?.retryPhase === 'open' || error?.retryPhase === 'read' || (error?.code === 'ENOENT' && observed);
+        if (retryTransient && (changed || isTransientRegistrationError(error)) && sleepForRetry(hardUntil)) {
+          continue;
+        }
+      }
+      if (error.code === 'ENOENT') return null;
+      throw badState();
+    }
+  }
 }
 
 function windowIdentity({ pid, sessionId, procStart, pidDomain }) {
@@ -72,7 +179,7 @@ function publish(dir, record) {
     const pid = Number.parseInt(file, 10);
     if (pid === record.pid) continue;
     try {
-      const old = registration(dir, pid);
+      const old = registration(dir, pid, { retryJson: false, retryTransient: false });
       if (!old) continue;
       if (!processAlive(old.owner) || !processAlive(pid)) {
         fs.unlinkSync(path.join(dir, file));

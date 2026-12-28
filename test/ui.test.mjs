@@ -120,7 +120,7 @@ test('panel negotiates the MCP Apps bridge and pins both parent source and origi
   h.emit({ jsonrpc: '2.0', id: init.message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
   await flush(); assert.equal(h.document.documentElement.dataset.theme, 'dark');
   assert.ok(h.outgoing.some(entry => entry.message.method === 'ui/notifications/initialized'));
-  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: panel } }, { origin: 'https://untrusted.example' }); await flush(); assert.equal(h.node('chat-count').textContent, '0');
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: panel } }, { origin: 'https://untrusted.example' }); await flush(); assert.equal(h.node('chat-count').textContent, '—');
   h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: panel } }); await flush(); await h.bootstrap; assert.equal(h.node('chat-count').textContent, '3 / 4');
   assert.equal(h.requests('panel_history').length, 0, 'No destination may be selected implicitly.');
   assert.equal(h.requests('panel_send').length, 0);
@@ -310,6 +310,47 @@ test('Codex notice retry is explicit and available only after definitive failure
   h.reply(retry, { delivery: delivery('safe', 'Already delivered to Claude.', { manual: true }), manual: true, notice_status: 'submitted', notice_retryable: false }); await flush();
   assert.ok(texts(h, 'notice-detail').includes('Copy posted in this Codex chat'));
   h.reply(h.requests('panel_history').at(-1), { session_id: 'a', messages: [record('safe', 'Already delivered to Claude.', { manual: true, notice_status: 'submitted' })], has_more: false, next_cursor: null }); await flush();
+  assert.equal(h.requests('panel_send').length, 0);
+});
+
+test('an owner change during the initial catalog scan fences the old launcher and its continuation', async () => {
+  const h = harness();
+  h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26' } });
+  await flush();
+  const launch = params => h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params });
+  launch(launcher(panel.sessions, { cursor: 'next' })); await flush();
+  const continuation = h.requests('bridge_panel').at(-1);
+  assert.equal(continuation.message.params.arguments.cursor, 'next');
+  launch(launcher(panel.sessions, { owner: 'other-owner' }));
+  h.result(continuation, launcher()); await h.bootstrap;
+  assert.match(h.node('connection-error').textContent, /context changed/);
+  assert.equal(h.node('refresh').disabled, true);
+  assert.equal(h.node('chat-list').children.some(row => row.dataset.sessionId), false);
+  assert.equal(h.requests('panel_history').length, 0);
+});
+
+test('manual receipts must match both endpoints and the exact message for sends and owner copies', async () => {
+  for (const mismatch of [{ to: { app: 'claude', id: 'b' } }, { from: { app: 'codex', id: 'other-owner' } }]) {
+    const h = await live(); await h.choose('a'); type(h, 'Keep this draft');
+    h.node('composer').dispatch('submit'); await flush();
+    const send = h.requests('panel_send').at(-1);
+    h.reply(send, { delivery: delivery(send.message.params.arguments.message_id, 'Keep this draft', mismatch),
+      manual: true, notice_status: 'submitted' }); await flush();
+    assert.equal(h.node('message').value, 'Keep this draft');
+    assert.equal(h.node('send').disabled, true);
+    assert.doesNotMatch(h.node('timeline').textContent, /Handed to/);
+    if (mismatch.from) {
+      assert.match(h.node('connection-error').textContent, /context changed/);
+      assert.equal(h.requests('panel_history').length, 1);
+    } else assert.ok(alertButton(h, 'Check again'));
+  }
+  const h = await live();
+  await h.choose('a', [record('copy', 'Original', { manual: true, notice_status: 'failed', notice_retryable: true })]);
+  timelineButton(h, 'Post the copy again').dispatch('click'); await flush();
+  h.reply(h.requests('panel_retry_notice').at(-1), { delivery: delivery('copy', 'Another message'),
+    manual: true, notice_status: 'submitted' }); await flush();
+  assert.match(h.node('timeline').textContent, /unknown result/);
+  assert.doesNotMatch(h.node('timeline').textContent, /Copy posted/);
   assert.equal(h.requests('panel_send').length, 0);
 });
 
@@ -1280,5 +1321,291 @@ test('Wave 2 pending_cursor_apps: Claude-only next_cursor immediately demotes cl
     }
     assert.equal(h.node('composer').hidden, false, 'page-2 live OpenCode session must stay live when opencode is in pending_cursor_apps');
     assert.match(findRow('opencode', 'ses_p2').textContent, /Open · Running/);
+  }
+});
+
+test('C4-P1#5: intermediate states keep #chat-count as em-dash, disable dead #refresh, and never get stuck on Loading conversations', async () => {
+  // 1. Before ui/initialize completes: #chat-count is '—', #refresh is disabled, list says Loading conversations.
+  const h1 = harness();
+  assert.equal(h1.node('chat-count').textContent, '—');
+  assert.equal(h1.node('refresh').disabled, true);
+  assert.match(h1.node('chat-list').textContent, /Loading conversations…/);
+
+  // 2. When ui/initialize fails: #chat-list leaves Loading state, #chat-count stays '—', #refresh stays disabled.
+  h1.emit({ jsonrpc: '2.0', id: h1.outgoing[0].message.id, result: { protocolVersion: 'unsupported' } });
+  await flush();
+  await h1.bootstrap;
+  assert.equal(h1.node('chat-count').textContent, '—');
+  assert.equal(h1.node('refresh').disabled, true);
+  assert.match(h1.node('chat-list').textContent, /Conversations unavailable/);
+  assert.doesNotMatch(h1.node('chat-list').textContent, /Loading conversations…/);
+
+  // 3. After ui/initialize succeeds, #refresh enables; if initial bridge_panel fails, list shows error & Refresh can recover!
+  const h2 = harness();
+  h2.emit({ jsonrpc: '2.0', id: h2.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+  await flush();
+  assert.equal(h2.node('refresh').disabled, false);
+  // Fire the 250ms initial-panel waiter timeout so bootstrap calls bridge_panel directly.
+  for (const timer of [...h2.timers.values()]) if (timer.ms === 250) timer.callback();
+  await flush();
+  const initialCall = h2.requests('bridge_panel').at(-1);
+  assert.ok(initialCall);
+  h2.emit({ jsonrpc: '2.0', id: initialCall.message.id, error: { message: 'Temporary RPC failure.' } });
+  await flush();
+  await h2.bootstrap;
+  assert.equal(h2.node('chat-count').textContent, '—');
+  assert.equal(h2.node('refresh').disabled, false);
+  assert.match(h2.node('chat-list').textContent, /Conversations unavailable/);
+  assert.doesNotMatch(h2.node('chat-list').textContent, /Loading conversations…/);
+  // Clicking Refresh recovers the list cleanly!
+  h2.node('refresh').dispatch('click');
+  await flush();
+  h2.result(h2.requests('bridge_panel').at(-1), launcher());
+  await flush();
+  assert.equal(h2.node('chat-count').textContent, '3 / 4');
+  assert.equal(h2.node('connection-error').hidden, true);
+
+  // 4. Teardown before load (empty list): shows Panel disconnected and disables #refresh.
+  const h3 = harness();
+  h3.emit({ jsonrpc: '2.0', id: h3.outgoing[0].message.id, result: { protocolVersion: '2026-01-26' } });
+  await flush();
+  h3.emit({ jsonrpc: '2.0', id: 'teardown-empty', method: 'ui/resource-teardown', params: {} });
+  await flush();
+  assert.equal(h3.node('refresh').disabled, true);
+  assert.equal(h3.node('chat-count').textContent, '—');
+  assert.match(h3.node('chat-list').textContent, /Panel disconnected/);
+  assert.doesNotMatch(h3.node('chat-list').textContent, /Loading conversations…/);
+
+  // 5. Owner change on empty list: shows Codex chat changed and disables #refresh.
+  const h4 = await live(undefined, []);
+  assert.equal(h4.node('chat-count').textContent, '0');
+  h4.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher([], { owner: 'other-owner' }) });
+  await flush();
+  assert.equal(h4.node('refresh').disabled, true);
+  assert.equal(h4.node('chat-count').textContent, '—');
+  assert.match(h4.node('chat-list').textContent, /Codex chat changed/);
+  assert.doesNotMatch(h4.node('chat-list').textContent, /Loading conversations…/);
+});
+
+test('C4-P1#6: transient pre-ledger refusal during retry preserves prior.recorded so subsequent retries still pass retry_failed: true', async () => {
+  const h = await live();
+  await h.choose('a');
+  type(h, 'Retry through busy');
+  h.node('composer').dispatch('submit');
+  await flush();
+
+  // Attempt 1: recorded failure in ledger (data.outcome && data.manual).
+  const first = h.requests('panel_send').at(-1);
+  const id = first.message.params.arguments.message_id;
+  assert.equal(first.message.params.arguments.retry_failed, undefined);
+  h.reply(first, {
+    delivery: delivery(id, 'Retry through busy', { status: 'failed' }),
+    manual: true,
+    notice_status: 'pending',
+    outcome: { delivered: false, reason: 'target_unavailable', retry: 'after_fix' },
+  });
+  await flush();
+
+  // Attempt 2: passes retry_failed: true, hits transient pre-ledger refusal (no record field!).
+  timelineButton(h, 'Retry this text').dispatch('click');
+  await flush();
+  const second = h.requests('panel_send').at(-1);
+  assert.deepEqual(second.message.params.arguments, {
+    session_id: 'a',
+    message: 'Retry through busy',
+    message_id: id,
+    retry_failed: true,
+  });
+  h.result(second, errorResult('Message not sent. Server busy.', { delivered: false, reason: 'server_busy', retry: 'same_id' }));
+  await flush();
+
+  // Attempt 3: MUST STILL pass retry_failed: true with the same message_id!
+  timelineButton(h, 'Retry this text').dispatch('click');
+  await flush();
+  const third = h.requests('panel_send').at(-1);
+  assert.deepEqual(third.message.params.arguments, {
+    session_id: 'a',
+    message: 'Retry through busy',
+    message_id: id,
+    retry_failed: true,
+  });
+});
+
+test('R2-C4-P2#11: disconnected, owner-changed, and unready states disable pagination/alert actions and stopPanel updates connection-label and clears pending timers', async () => {
+  // 1. Teardown updates connection-label to Disconnected, clears pending RPC timers, and disables catalog-more, older, and alert buttons.
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    // Feed initial page + 5 pages ending with a remaining cursor so #catalog-more is visible.
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { cursor: 'c1' }) });
+    await flush();
+    for (let i = 1; i <= 5; i++) {
+      h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { cursor: `c${i + 1}` }));
+      await flush();
+    }
+    await h.bootstrap;
+
+    await h.choose('a', [record('m1', 'Hello', { manual: true, notice_status: 'failed', notice_retryable: true })], {
+      has_more: true,
+      next_cursor: 'older-1',
+      warnings: ['Partial history warning.'],
+    });
+    assert.equal(h.node('connection-label').textContent, 'Desktop connected');
+    assert.equal(h.node('catalog-more').hidden, false);
+    assert.equal(h.node('catalog-more').disabled, false);
+    assert.equal(timelineButton(h, 'Load earlier messages').disabled, false);
+    assert.ok(alertButton(h, 'Refresh'));
+
+    // Start an in-flight RPC so rpcPending holds a live timer.
+    h.node('refresh').dispatch('click');
+    await flush();
+    assert.ok(h.timers.size >= 1, 'in-flight RPC must have a pending timeout timer');
+
+    // Teardown!
+    h.emit({ jsonrpc: '2.0', id: 'stop-1', method: 'ui/resource-teardown', params: {} });
+    await flush();
+    assert.equal(h.node('connection-label').textContent, 'Disconnected');
+    assert.equal(h.timers.size, 0, 'stopPanel must clear all pending rpcPending timers');
+    assert.equal(h.node('catalog-more').disabled, true);
+    assert.equal(timelineButton(h, 'Load earlier messages').disabled, true);
+    assert.equal(timelineButton(h, 'Post the copy again').disabled, true);
+    assert.equal(h.node('alert-actions').children.length, 0, 'alert Refresh/Retry buttons must be hidden after teardown');
+
+    const sentBefore = h.outgoing.length;
+    h.node('catalog-more').dispatch('click');
+    timelineButton(h, 'Load earlier messages').dispatch('click');
+    await flush();
+    assert.equal(h.outgoing.length, sentBefore, 'disabled pagination controls must not emit RPCs after teardown');
+  }
+
+  // 2. Teardown while waitForInitialPanel 250ms timer is pending clears the timer and resolves bootstrap cleanly.
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26' } });
+    await flush();
+    assert.ok([...h.timers.values()].some(t => t.ms === 250), 'initial panel waiter timer must be active');
+    h.emit({ jsonrpc: '2.0', id: 'stop-init', method: 'ui/resource-teardown', params: {} });
+    await flush();
+    await h.bootstrap;
+    assert.equal(h.timers.size, 0, 'stopPanel must clear initialPanelWaiters timers');
+    assert.equal(h.node('connection-label').textContent, 'Disconnected');
+  }
+
+  // 3. Owner change disables catalog-more and older, hides Retry/Refresh alert actions (while keeping local Select draft when a draft exists).
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { cursor: 'c1' }) });
+    await flush();
+    for (let i = 1; i <= 5; i++) {
+      h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { cursor: `c${i + 1}` }));
+      await flush();
+    }
+    await h.bootstrap;
+
+    await h.choose('a', [record('m1', 'Hello')], { has_more: true, next_cursor: 'older-1', warnings: [] });
+    assert.equal(h.node('catalog-more').disabled, false);
+    assert.equal(timelineButton(h, 'Load earlier messages').disabled, false);
+    // Trigger an incomplete refresh so Retry alert appears while keeping older-page cursor.
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { cursor: 'c6' }));
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), { session_id: 'a', messages: [], has_more: false, next_cursor: null, incomplete: true, warnings: ['Incomplete.'] });
+    await flush();
+    assert.ok(alertButton(h, 'Retry'));
+    assert.equal(timelineButton(h, 'Load earlier messages').disabled, false);
+
+    // Owner changes with no draft in chat a -> alert Retry disappears and pagination disables!
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { owner: 'other-owner' }) });
+    await flush();
+    assert.equal(h.node('catalog-more').disabled, true);
+    assert.equal(timelineButton(h, 'Load earlier messages').disabled, true);
+    assert.equal(h.node('alert-actions').children.length, 0, 'ownerChanged must remove Retry/Refresh alert actions');
+
+    // With a failed-send refresh alert before owner change, ownerChanged also removes Refresh list.
+    const h2 = await live();
+    await h2.choose('a');
+    type(h2, 'Will refuse');
+    h2.node('composer').dispatch('submit');
+    await flush();
+    h2.result(h2.requests('panel_send').at(-1), errorResult('Message not sent.', { delivered: false, retry: 'after_fix', reason: 'target_unavailable' }));
+    await flush();
+    assert.ok(alertButton(h2, 'Refresh list'));
+    h2.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { owner: 'other-owner' }) });
+    await flush();
+    // Since a draft exists, Select draft (local-only action) replaces RPC actions.
+    assert.deepEqual(h2.node('alert-actions').children.map(n => n.textContent), ['Select draft']);
+  }
+});
+
+test('R3-C4-P2#3: late ui/notifications/tool-result after stopPanel() does not regress Disconnected state or mutate catalog/errors', async () => {
+  // 1. After teardown on a connected panel, late valid/error/owner-changed tool-result notifications are ignored.
+  {
+    const h = await live();
+    await h.choose('a');
+    type(h, 'Keep draft');
+    assert.equal(h.node('connection-label').textContent, 'Desktop connected');
+    assert.equal(h.node('chat-count').textContent, '3 / 4');
+    assert.equal(h.node('refresh').disabled, false);
+    assert.equal(h.node('send').disabled, false);
+
+    h.emit({ jsonrpc: '2.0', id: 'stop-late-1', method: 'ui/resource-teardown', params: {} });
+    await flush();
+    assert.equal(h.node('connection-label').textContent, 'Disconnected');
+    assert.equal(h.node('refresh').disabled, true);
+    assert.equal(h.node('send').disabled, true);
+    assert.equal(h.node('connection-error').hidden, true);
+
+    const lateSessions = [
+      ...panel.sessions,
+      { session_id: 'late-z', title: 'Late Session', cwd: 'C:/projects/late', live: true, last_contact_at: 5000, last_activity_at: 5000 },
+    ];
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(lateSessions) });
+    await flush();
+    assert.equal(h.node('connection-label').textContent, 'Disconnected', 'late tool-result must not regress Disconnected label');
+    assert.equal(h.node('chat-count').textContent, '3 / 4', 'late tool-result must not mutate chat count');
+    assert.equal(h.node('chat-list').children.some(n => n.dataset.sessionId === 'late-z'), false, 'late tool-result must not add sessions');
+    assert.equal(h.node('refresh').disabled, true);
+    assert.equal(h.node('send').disabled, true);
+    assert.equal(h.node('connection-error').hidden, true);
+
+    // Late error notification after teardown must not surface a stale connection error.
+    h.emit({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: { isError: true, content: [{ type: 'text', text: 'Late host failure.' }] },
+    });
+    await flush();
+    assert.equal(h.node('connection-label').textContent, 'Disconnected');
+    assert.equal(h.node('connection-error').hidden, true);
+
+    // Late different-owner notification after teardown must not mutate disconnected UI.
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { owner: 'other-owner' }) });
+    await flush();
+    assert.equal(h.node('connection-label').textContent, 'Disconnected');
+    assert.equal(h.node('connection-error').hidden, true);
+  }
+
+  // 2. After teardown before initial load completes, a late initial ui/notifications/tool-result stays Disconnected.
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', id: 'stop-late-2', method: 'ui/resource-teardown', params: {} });
+    await flush();
+    await h.bootstrap;
+    assert.equal(h.node('connection-label').textContent, 'Disconnected');
+    assert.equal(h.node('chat-count').textContent, '—');
+    assert.match(h.node('chat-list').textContent, /Panel disconnected/);
+
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions) });
+    await flush();
+    assert.equal(h.node('connection-label').textContent, 'Disconnected');
+    assert.equal(h.node('chat-count').textContent, '—');
+    assert.match(h.node('chat-list').textContent, /Panel disconnected/);
+    assert.equal(h.node('refresh').disabled, true);
   }
 });

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { once } from 'node:events';
 import { claudeModReceiver } from '../lib/providers/claude/mod-receiver.mjs';
+import { register } from '../hooks/receive.js';
 import { runMcpServer } from '../scripts/mcp.mjs';
 
 const endpoint = { sessionId: randomUUID(), pid: 123, procStart: '100', pidDomain: 'machine', entrypoint: 'cli', socketPath: '/private/inbox', token: 'test' };
@@ -28,7 +29,7 @@ test('only an interactive main Claude plugin call can bind its own session', asy
 test('one mod owns the pending claim and settles it only after another caller proof', async () => {
   const settled = [];
   let proofs = 0, closed = 0;
-  const inbox = { take: async () => ({ id: '1', text: 'peer text' }), settle(id, accepted) { settled.push([id, accepted]); return true; }, close() { closed++; } };
+  const inbox = { take: async () => ({ id: '1', text: 'peer text' }), renew() {}, settle(id, accepted) { settled.push([id, accepted]); return true; }, close() { closed++; } };
   const receiver = claudeModReceiver({ resolve: async () => { proofs++; return endpoint; }, open: () => inbox });
   const offered = { id: '1', text: 'peer text', recoverable: true, nativeHandoff: true };
   assert.deepEqual(await receiver.call(args, context), offered);
@@ -234,7 +235,7 @@ test('a transient or cancelled final proof retains both the unexposed claim and 
       return endpoint;
     }, open() {
       opened++;
-      return { take: () => queue.shift(), close: () => { closed++; }, settle: () => true };
+      return { take: () => queue.shift(), renew() {}, close: () => { closed++; }, settle: () => true };
     } });
     await assert.rejects(receiver.call(args, { ...context, signal: controller.signal }),
       cancel ? { code: 'ABORT_ERR' } : /proof unavailable/);
@@ -263,6 +264,7 @@ test('shutdown forwards a claim whose final proof failed only if the hook never 
       },
       open: () => ({
         take() { claimed = true; return { id: 'first', text: 'A', queued: true }; },
+        renew() {},
         release(id) { if (id !== 'first' || !claimed) return false; claimed = false; return true; },
         async close(pass) {
           if (!claimed || pass.exposedId === null) await pass.forward({ text: 'A' });
@@ -349,5 +351,159 @@ test('only the Claude host sees the mod tool in MCP discovery; model calls and C
         else assert.equal(reply.error.code, -32602);
       }
     } finally { input.end(); await done; }
+  }
+});
+
+test('R3-C5#2: hooks/receive.js reconnects before hand_off on !permitsInbox when run.reconnect is true, beating the 30s receiver watchdog', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  function makeHookRuntime({ settings = {}, dispatch }) {
+    const hooks = new Map(), timers = [], mcpCalls = [];
+    const host = {
+      settings,
+      connectCount: 0,
+      connectAvailable: true,
+      liveServer: 'bridge-1',
+      deadServers: new Set(),
+      mcpCalls,
+      timers,
+    };
+    const $ = {
+      plugin: { name: 'multi-agent-bridge' },
+      session: { id: async () => endpoint.sessionId },
+      env: { get: async () => 'cli' },
+      settings: { read: async ({ source }) => host.settings[source ?? 'merged'] },
+      clock: {
+        after(ms, callback) {
+          const timer = { ms, callback, cancelled: false, cancel() { this.cancelled = true; } };
+          timers.push(timer);
+          return timer;
+        },
+      },
+      mcp: {
+        connect: async name => {
+          assert.equal(name, 'multi-agent-bridge');
+          host.connectCount++;
+          if (!host.connectAvailable) return { isConnected: false, server: null };
+          return { isConnected: true, server: host.liveServer };
+        },
+        call: async (server, tool, callArgs) => {
+          assert.equal(tool, 'claude_mod_inbox');
+          mcpCalls.push({ server, args: callArgs });
+          if (host.deadServers.has(server)) throw new Error(`stale MCP connection: ${server}`);
+          return { structuredContent: await dispatch(server, callArgs) };
+        },
+      },
+      prompt: { submit: async () => assert.fail('must not submit prompt when policy holds') },
+    };
+    register((name, fn) => { hooks.set(name, fn); });
+    host.start = () => hooks.get('session.start')($, { isInteractive: true, surface: null }, async () => ({}));
+    host.nextTimer = () => timers.find(timer => !timer.cancelled);
+    host.tick = async () => {
+      const timer = host.nextTimer();
+      assert.ok(timer, 'expected a scheduled receiver timer');
+      timer.cancel();
+      await timer.callback();
+    };
+    return host;
+  }
+
+  // 1. Lost take reply sets run.reconnect=true while run.server still holds dead 'bridge-1',
+  //    then policy tightens to 'hold'. On the 15s retry tick, receive.js must reconnect to 'bridge-2'
+  //    and send hand_off(unsubmitted: true) immediately — before mod-receiver's 30s watchdog fires
+  //    and drops the claimed head item.
+  const queue = [{ id: 'one', text: 'first', queued: true }, { id: 'two', text: 'second', queued: true }];
+  const forwarded = [];
+  let taken = false;
+  const receiver = claudeModReceiver({
+    resolve: async () => endpoint,
+    open: () => ({
+      take() { taken = true; return queue[0]; },
+      release(id) { assert.equal(id, 'one'); taken = false; return true; },
+      async close(pass) {
+        for (const item of queue.slice(taken ? 1 : 0)) await pass.forward(item);
+      },
+    }),
+    forward: async (_target, item) => { forwarded.push(item.text); },
+  });
+  try {
+    const h = makeHookRuntime({
+      dispatch: async (server, callArgs) => {
+        const result = await receiver.call(callArgs, context);
+        if (callArgs.action === 'take') {
+          // Simulate dropped transport after receiver exposed the claim and armed its 30s watchdog.
+          h.deadServers.add(server);
+          h.liveServer = 'bridge-2';
+          h.settings.local = 'hold';
+          throw new Error('simulated dropped MCP connection after take');
+        }
+        return result;
+      },
+    });
+
+    await h.start();
+    assert.equal(h.nextTimer().ms, 1);
+    await h.tick(); // Connects to bridge-1, take succeeds server-side, reply drops -> run.reconnect=true, waits 15s.
+    assert.equal(h.connectCount, 1);
+    assert.equal(h.nextTimer().ms, 15_000);
+
+    // Advance 15s (before the 30s watchdog). Tick 2 must reconnect to bridge-2 and hand_off immediately.
+    t.mock.timers.tick(15_000);
+    await h.tick();
+
+    assert.equal(h.connectCount, 2, 'must call connectInbox when !permitsInbox and run.reconnect && run.server');
+    assert.deepEqual(
+      h.mcpCalls.map(({ server, args: callArgs }) => [server, callArgs.action, callArgs.unsubmitted]),
+      [['bridge-1', 'take', undefined], ['bridge-2', 'hand_off', true]],
+    );
+
+    // Advance past 30s to confirm no stray watchdog fires after hand_off completed.
+    t.mock.timers.tick(20_000);
+    await receiver.close();
+    assert.deepEqual(forwarded, ['first', 'second'], 'both the unsubmitted claim and follower must be forwarded before the 30s watchdog');
+  } finally {
+    await receiver.close();
+  }
+
+  // 2. When disconnected (run.server === null) and policy already disallows inbox, must NOT call connectInbox.
+  {
+    const h = makeHookRuntime({
+      settings: { local: 'hold' },
+      dispatch: async () => assert.fail('must not call MCP when disconnected and policy holds'),
+    });
+    await h.start();
+    await h.tick();
+    assert.equal(h.connectCount, 0);
+    assert.equal(h.mcpCalls.length, 0);
+  }
+
+  // 3. When reconnect fails (isConnected: false) under !permitsInbox + run.reconnect + run.server,
+  //    must NOT attempt closeInbox on the dead server handle and must succeed once connect recovers.
+  {
+    const h = makeHookRuntime({
+      dispatch: async (server, callArgs) => {
+        if (callArgs.action === 'take') {
+          h.deadServers.add(server);
+          h.liveServer = 'bridge-2';
+          h.connectAvailable = false;
+          h.settings.local = 'hold';
+          throw new Error('simulated dropped MCP connection');
+        }
+        return {};
+      },
+    });
+    await h.start();
+    await h.tick(); // Connects to bridge-1, fails take -> run.reconnect=true.
+    await h.tick(); // Policy holds, reconnect returns isConnected:false -> skips dead bridge-1.
+    assert.equal(h.connectCount, 2);
+    assert.deepEqual(h.mcpCalls.map(({ server, args: callArgs }) => [server, callArgs.action]), [['bridge-1', 'take']]);
+
+    h.connectAvailable = true;
+    await h.tick(); // Reconnect succeeds with bridge-2 -> sends hand_off on bridge-2.
+    assert.equal(h.connectCount, 3);
+    assert.deepEqual(
+      h.mcpCalls.map(({ server, args: callArgs }) => [server, callArgs.action, callArgs.unsubmitted]),
+      [['bridge-1', 'take', undefined], ['bridge-2', 'hand_off', true]],
+    );
   }
 });

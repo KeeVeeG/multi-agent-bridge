@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { CallDeadlineError } from '../lib/call-time.mjs';
 import { sendToCodex, listCodexChats } from '../lib/providers/codex/desktop.mjs';
 import { runMcpServer } from '../scripts/mcp.mjs';
 import { sshFixture } from './ssh-helpers.mjs';
@@ -343,4 +344,49 @@ test('Wave 1C: listSshCodexChats skips threads that vanish mid-scan (target_unav
     listCodexChats({ sshHostAlias: 'codex-test-host', spawnImpl: deniedSpawn, timeoutMs: 2000 }),
     err => err.reason === 'access_denied',
   );
+});
+
+test('R1-11: SSH preserves BRIDGE_DEADLINE and BRIDGE_OUTPUT_BUSY on pre-aborted and mid-flight signals', async () => {
+  const makeBusy = () => Object.assign(new Error('Bridge server output is busy.'), {
+    code: 'BRIDGE_OUTPUT_BUSY',
+    reason: 'server_busy',
+  });
+
+  // 1. Pre-aborted BRIDGE_DEADLINE and BRIDGE_OUTPUT_BUSY reject without spawning ssh.
+  for (const [label, reason, code, expectedReason] of [
+    ['deadline', new CallDeadlineError({ phase: 'dispatch', elapsedMs: 500, deadlineMs: 55_000 }), 'BRIDGE_DEADLINE', 'deadline'],
+    ['busy', makeBusy(), 'BRIDGE_OUTPUT_BUSY', 'server_busy'],
+  ]) {
+    const fixture = sshFixture();
+    const ac = new AbortController();
+    ac.abort(reason);
+    await assert.rejects(
+      sendToCodex({ ...options(fixture), signal: ac.signal }),
+      err => {
+        assert.equal(err.code, code, label);
+        assert.equal(err.reason, expectedReason, label);
+        assert.notEqual(err.deliveryUnknown, true, label);
+        return true;
+      },
+    );
+    assert.equal(fixture.launches.length, 0, `${label}: pre-aborted signal must not spawn ssh`);
+  }
+
+  // 2. Mid-flight BRIDGE_DEADLINE and BRIDGE_OUTPUT_BUSY after turn transmission preserve code, reason, and deliveryUnknown.
+  for (const [label, makeReason, code, expectedReason] of [
+    ['mid-flight deadline', () => new CallDeadlineError({ phase: 'dispatch', elapsedMs: 700, deadlineMs: 55_000 }), 'BRIDGE_DEADLINE', 'deadline'],
+    ['mid-flight busy', makeBusy, 'BRIDGE_OUTPUT_BUSY', 'server_busy'],
+  ]) {
+    const ac = new AbortController();
+    const fixture = sshFixture({ dropTurn: true, onTurn: () => ac.abort(makeReason()) });
+    await assert.rejects(
+      sendToCodex({ ...options(fixture), signal: ac.signal }),
+      err => {
+        assert.equal(err.code, code, label);
+        assert.equal(err.reason, expectedReason, label);
+        return assertUnknown(err);
+      },
+    );
+    assert.equal(fixture.requests.filter(r => r.method === 'turn/start').length, 1);
+  }
 });

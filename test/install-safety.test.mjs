@@ -5,8 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { main, prepareInstallation, installApplications, PLUGIN_NAME, writeJsonAtomic } from '../scripts/install.mjs';
+import { main, prepareInstallation, installApplications, opencodeStageKind, PLUGIN_NAME, RUNTIME_FILES, writeJsonAtomic } from '../scripts/install.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const legacy = 'codex-claude-desktop-bridge';
@@ -19,6 +20,95 @@ function fixture(t) {
   return { homeDir, stage, catalog, calls, logs, options: { homeDir, env: {}, log: text => logs.push(text), execute(app, args) { calls.push([app, ...args]); return '[]'; } } };
 }
 const mutations = calls => calls.filter(([, command, action, verb]) => command === 'plugin' && (action === 'marketplace' ? verb !== 'list' : action !== 'list'));
+
+test('Installer privacy protects malformed configuration and CLI output from JSON error excerpts', async t => {
+  const f = fixture(t), sample = 'PRIVATE';
+  const rejected = async (args, options) => {
+    let message;
+    try { await main(args, options); } catch (error) { message = error.message; }
+    assert.ok(message && !message.includes(sample) && !f.logs.join('').includes(sample));
+  };
+  for (const [file, flag] of [[path.join(f.homeDir, '.config/opencode/opencode.json'), '--opencode'], [f.catalog, '--codex']]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, sample);
+    await rejected([flag], f.options);
+    assert.equal(read(file), sample);
+  }
+  await rejected(['--claude'], { ...f.options, execute: () => sample });
+  assert.equal(fs.existsSync(f.stage), false);
+});
+
+test('Installer privacy blocks child environment tracing before staging or invoking a client', async t => {
+  const f = fixture(t);
+  await assert.rejects(main(['--claude'], { ...f.options, env: { NODE_DEBUG: 'child_process' } }), /NODE_DEBUG/);
+  assert.deepEqual(f.calls, []);
+  assert.equal(fs.existsSync(f.stage), false);
+});
+
+test('OpenCode ownership excludes a marked Antigravity runtime even with a shared configuration root', t => {
+  const f = fixture(t);
+  const { antigravityDestination } = prepareInstallation({ ...f.options, antigravity: true, claude: false, codex: false });
+  assert.equal(opencodeStageKind(antigravityDestination), null);
+});
+
+test('OpenCode keeps a disabled bridge from opencode.json when opencode.jsonc only configures other settings', t => {
+  const f = fixture(t), config = path.join(f.homeDir, '.config/opencode');
+  json(path.join(config, 'opencode.json'), { mcp: { servers: { [PLUGIN_NAME]: { disabled: true } } } });
+  const higher = path.join(config, 'opencode.jsonc');
+  json(higher, { model: 'preserve' });
+  const prepared = prepareInstallation({ ...f.options, opencode: true, claude: false, codex: false });
+  assert.equal(JSON.parse(read(higher)).mcp.servers[PLUGIN_NAME].disabled, true);
+  const refs = [...read(prepared.opencodeSkillPath).matchAll(/\]\((\.\.\/\.\.\/[^)#]+)/g)];
+  assert.ok(refs.length > 0);
+  for (const [, ref] of refs) {
+    const file = path.resolve(path.dirname(prepared.opencodeSkillPath), ref);
+    assert.ok(file.startsWith(prepared.opencodeDestination + path.sep) && fs.existsSync(file));
+  }
+  prepared.undo();
+  fs.writeFileSync(higher, '// preserve\n{}');
+  const manual = prepareInstallation({ ...f.options, opencode: true, claude: false, codex: false });
+  assert.equal(JSON.parse(manual.opencodeManualConfigSnippet).mcp.servers[PLUGIN_NAME].disabled, true);
+});
+
+for (const provider of ['antigravity', 'opencode']) {
+  test(`In-place ${provider} upgrade restores the predecessor if temporary stage cleanup stays locked`, t => {
+    const f = fixture(t);
+    const options = { ...f.options, [provider]: true, codex: false, claude: false, liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 } };
+    const destination = prepareInstallation(options)[`${provider}Destination`];
+    const runtime = path.join(destination, 'lib/entry-point.mjs');
+    fs.writeFileSync(runtime, 'prior build');
+    const { renameSync, rmSync } = fs;
+    const locked = () => { throw Object.assign(new Error('held'), { code: 'EBUSY' }); };
+    t.mock.method(fs, 'renameSync', (from, to) => from === destination ? locked() : renameSync(from, to));
+    t.mock.method(fs, 'rmSync', (file, opts) => path.basename(file).startsWith(`.${PLUGIN_NAME}.stage-`) ? locked() : rmSync(file, opts));
+    assert.throws(() => prepareInstallation(options), /held|EBUSY/);
+    assert.ok(read(runtime) === 'prior build');
+    t.mock.restoreAll();
+    assert.doesNotThrow(() => prepareInstallation(options));
+  });
+}
+
+for (const provider of ['antigravity', 'opencode']) {
+  test(`Late ${provider} destination parent redirection blocks sidecar and skill publication`, t => {
+    const f = fixture(t);
+    const ag = provider === 'antigravity';
+    const config = path.join(f.homeDir, ag ? '.gemini/config' : '.config/opencode');
+    const destination = path.join(config, ag ? 'plugins' : '', PLUGIN_NAME);
+    const parent = path.join(config, ag ? 'sidecars' : 'skills');
+    const unrelated = path.join(f.homeDir, 'unrelated');
+    fs.mkdirSync(unrelated);
+    const { renameSync } = fs;
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      renameSync(from, to);
+      if (to === destination && path.basename(from).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        fs.symlinkSync(unrelated, parent, process.platform === 'win32' ? 'junction' : 'dir');
+      }
+    });
+    assert.throws(() => prepareInstallation({ ...f.options, [provider]: true, codex: false, claude: false }), /symbolic link/);
+    assert.deepEqual(fs.readdirSync(unrelated), []);
+    assert.equal(fs.existsSync(destination), false);
+  });
+}
 
 test('I01: a source copy under the current plugin name is not a stage, even with matching native manifests', async t => {
   const f = fixture(t); json(path.join(f.stage, '.codex-plugin/plugin.json'), { name: PLUGIN_NAME });
@@ -97,6 +187,86 @@ test('I04: a held, verified old stage backup defers cleanup after successful reg
   let result; try { result = await main(['--codex'], f.options); } finally { fs.rmSync = remove; }
   assert.equal(result.cleanupPending, true); assert.ok(fs.existsSync(held)); assert.ok(fs.existsSync(result.destination));
   assert.equal(f.calls.filter(call => call[0] === 'codex' && call[2] === 'add').length, 1); assert.match(f.logs.join(' '), /installed; an older installer backup/);
+});
+
+function copyOwnedStage(source, target) {
+  for (const relative of [...RUNTIME_FILES, '.bridge-installed', '.claude-plugin/marketplace.json']) {
+    const dest = path.join(target, relative);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(path.join(source, relative), dest);
+  }
+}
+
+test('I04b: pruneInstallationBackups continues pruning other owned backups past a persistently locked backup', async t => {
+  const f = fixture(t);
+  const first = prepareInstallation({ homeDir: f.homeDir, sourceRoot: root, env: {} });
+  const pluginsDir = path.dirname(first.destination);
+  const oldBackup1 = path.join(pluginsDir, `.${PLUGIN_NAME}.backup-20250101000000001-${randomUUID()}`);
+  const oldBackup2 = path.join(pluginsDir, `.${PLUGIN_NAME}.backup-20250101000000002-${randomUUID()}`);
+  const oldBackup3 = path.join(pluginsDir, `.${PLUGIN_NAME}.backup-20250101000000003-${randomUUID()}`);
+  for (const dir of [oldBackup1, oldBackup2, oldBackup3]) copyOwnedStage(first.destination, dir);
+  const remove = fs.rmSync;
+  let lockedAttempts = 0;
+  fs.rmSync = (name, opts) => {
+    if (path.resolve(String(name)) === path.resolve(oldBackup2)) {
+      lockedAttempts++;
+      assert.equal(opts?.recursive, true);
+      assert.equal(opts?.force, true);
+      throw Object.assign(new Error('persistently locked backup fixture'), { code: 'EACCES' });
+    }
+    return remove(name, opts);
+  };
+  let result;
+  try {
+    result = await main(['--codex'], f.options);
+  } finally {
+    fs.rmSync = remove;
+  }
+  assert.equal(result.cleanupPending, true);
+  assert.equal(fs.existsSync(oldBackup3), false, 'prunable backup before the locked one must be removed');
+  assert.equal(fs.existsSync(oldBackup1), false, 'prunable backup after the locked one must still be removed');
+  assert.equal(fs.existsSync(oldBackup2), true, 'persistently locked backup remains until unlocked');
+  assert.equal(fs.existsSync(result.backupDirectory), true);
+  assert.equal(fs.existsSync(result.destination), true);
+  assert.match(f.logs.join(' '), /installed; an older installer backup/);
+  if (process.platform === 'win32') {
+    assert.ok(lockedAttempts > 1, 'Windows backup pruning must retry sharing errors before deferring');
+  } else {
+    assert.equal(lockedAttempts, 1);
+  }
+});
+
+test('I04c: pruneInstallationBackups retries transient Windows sharing errors before deferring cleanup', { skip: process.platform !== 'win32' }, async t => {
+  const f = fixture(t);
+  const first = prepareInstallation({ homeDir: f.homeDir, sourceRoot: root, env: {} });
+  const pluginsDir = path.dirname(first.destination);
+  const transientBackup = path.join(pluginsDir, `.${PLUGIN_NAME}.backup-20250101000000001-${randomUUID()}`);
+  copyOwnedStage(first.destination, transientBackup);
+  const remove = fs.rmSync;
+  let transientFailures = 0;
+  const seenOpts = [];
+  fs.rmSync = (name, opts) => {
+    if (path.resolve(String(name)) === path.resolve(transientBackup)) {
+      seenOpts.push(opts);
+      if (transientFailures < 2) {
+        transientFailures++;
+        throw Object.assign(new Error('transient backup lock'), { code: transientFailures === 1 ? 'EBUSY' : 'EPERM' });
+      }
+    }
+    return remove(name, opts);
+  };
+  let result;
+  try {
+    result = await main(['--codex'], f.options);
+  } finally {
+    fs.rmSync = remove;
+  }
+  assert.equal(transientFailures, 2);
+  assert.equal(seenOpts.length, 3);
+  assert.ok(seenOpts.every(opts => opts?.recursive === true && opts?.force === true));
+  assert.equal(result.cleanupPending, undefined);
+  assert.equal(fs.existsSync(transientBackup), false);
+  assert.equal(fs.existsSync(result.backupDirectory), true);
 });
 
 test('I05: a held legacy plugin replaces one quoted boolean and refuses an unsupported multiline edit', async t => {

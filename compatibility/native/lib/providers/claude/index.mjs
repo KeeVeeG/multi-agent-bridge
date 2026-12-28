@@ -48,7 +48,7 @@ export const manualNoticeTarget = sessionId => `Claude session ${quoted(sessionI
 
 export function validateHistoryId(sessionId) {
   if (typeof sessionId !== 'string' || !SESSION_UUID.test(sessionId)) {
-    throw new Error('An exact Claude Code session UUID is required.');
+    throw failure('An exact Claude Code session UUID is required.', 'invalid_argument');
   }
   return sessionId;
 }

@@ -14,13 +14,80 @@ export const INQUIRY_ATTEMPT_MS = 15_000;
 const now = () => performance.now();
 // Deadline (monotonic ms) of each call signal and of the attempt signals derived from it.
 const deadlines = new WeakMap();
+// Lightweight per-call phase & timing metadata keyed by root call signal.
+const callStates = new WeakMap();
+const rootSignals = new WeakMap();
+
+const PHASE_LABELS = Object.freeze({
+  caller: 'caller verification',
+  lookup: 'delivery lookup',
+  route: 'route discovery',
+  precheck: 'pre-write verification',
+  reserve: 'ledger reservation',
+  dispatch: 'message dispatch',
+  settle: 'receipt settlement',
+});
+
+function rootSignalOf(signal) {
+  let current = signal;
+  while (current && rootSignals.has(current)) current = rootSignals.get(current);
+  return current;
+}
+
+function formatSeconds(ms) {
+  return (Math.max(0, ms) / 1000).toFixed(1);
+}
+
+/** Record the active bridge call phase on the root call signal for deadline diagnostics. */
+export function setCallPhase(signal, phase) {
+  if (!signal) return;
+  const root = rootSignalOf(signal);
+  const nextPhase = typeof phase === 'string' && phase ? phase : undefined;
+  const state = callStates.get(root);
+  if (state) {
+    state.phase = nextPhase;
+  } else if (nextPhase) {
+    callStates.set(root, { startedAt: now(), deadlineMs: CALL_DEADLINE_MS, phase: nextPhase });
+  }
+}
+
+export function callPhaseOf(signal) {
+  return signal ? callStates.get(rootSignalOf(signal))?.phase : undefined;
+}
 
 export class CallDeadlineError extends Error {
-  constructor() {
-    super(`The bridge call reached its ${CALL_DEADLINE_MS / 1000} s time limit.`);
+  constructor(signalOrOptions) {
+    let phase;
+    let elapsedMs;
+    let deadlineMs = CALL_DEADLINE_MS;
+    if (signalOrOptions && typeof signalOrOptions === 'object') {
+      const root = rootSignalOf(signalOrOptions);
+      const ownState = callStates.get(signalOrOptions);
+      const rootState = callStates.get(root);
+      const timingState = ownState ?? rootState;
+      if (timingState || rootState) {
+        phase = rootState?.phase ?? ownState?.phase;
+        deadlineMs = timingState?.deadlineMs ?? CALL_DEADLINE_MS;
+        elapsedMs = Math.max(0, now() - timingState.startedAt);
+      } else {
+        if (typeof signalOrOptions.phase === 'string' && signalOrOptions.phase) {
+          phase = signalOrOptions.phase;
+        }
+        if (Number.isFinite(signalOrOptions.elapsedMs)) elapsedMs = Math.max(0, signalOrOptions.elapsedMs);
+        if (Number.isFinite(signalOrOptions.deadlineMs)) deadlineMs = signalOrOptions.deadlineMs;
+      }
+    }
+    const limitSec = Number.isInteger(deadlineMs / 1000) ? String(deadlineMs / 1000) : formatSeconds(deadlineMs);
+    const message = phase
+      ? `The bridge call reached its ${limitSec} s time limit during ${PHASE_LABELS[phase] ?? phase}${elapsedMs !== undefined ? ` (elapsed ${formatSeconds(elapsedMs)} s)` : ''}.`
+      : `The bridge call reached its ${limitSec} s time limit.`;
+    super(message);
     this.name = 'TimeoutError';
     this.code = 'BRIDGE_DEADLINE';
     this.reason = 'deadline';
+    this.deadlineMs = deadlineMs;
+    if (phase) this.phase = phase;
+    if (elapsedMs !== undefined) this.elapsedMs = Math.round(elapsedMs);
   }
 }
 
@@ -49,7 +116,15 @@ export function throwIfAborted(signal, message) {
 export function stopError(signal) {
   const reason = signal?.reason;
   if (reason?.code === 'BRIDGE_OUTPUT_BUSY') return reason;
-  if (reason?.code === 'BRIDGE_DEADLINE') return new CallDeadlineError();
+  if (reason?.code === 'BRIDGE_DEADLINE') {
+    return reason instanceof CallDeadlineError
+      ? new CallDeadlineError({
+          phase: reason.phase,
+          elapsedMs: reason.elapsedMs,
+          deadlineMs: reason.deadlineMs ?? callStates.get(signal)?.deadlineMs ?? callStates.get(rootSignalOf(signal))?.deadlineMs,
+        })
+      : new CallDeadlineError(signal);
+  }
   if (reason?.code === 'ATTEMPT_TIMEOUT') return new AttemptTimeoutError();
   return cancelledError();
 }
@@ -68,7 +143,7 @@ export function remainingMs(signal) {
 export function throwIfStopped(signal) {
   if (signal?.aborted) throw stopError(signal);
   const deadline = deadlineOf(signal);
-  if (deadline !== undefined && now() >= deadline) throw new CallDeadlineError();
+  if (deadline !== undefined && now() >= deadline) throw new CallDeadlineError(signal);
 }
 
 /** Start the clock of one tool call. `cancelSignal` carries the client's cancellation. */
@@ -76,7 +151,11 @@ export function startCall({ cancelSignal, deadlineMs = CALL_DEADLINE_MS, started
   const controller = new AbortController();
   const deadline = startedAt + deadlineMs;
   deadlines.set(controller.signal, deadline);
-  const timer = setTimeout(() => controller.abort(new CallDeadlineError()), Math.max(0, deadline - now()));
+  callStates.set(controller.signal, { startedAt, deadlineMs, phase: undefined });
+  if (cancelSignal && (rootSignals.has(cancelSignal) || callStates.has(cancelSignal))) {
+    rootSignals.set(controller.signal, rootSignalOf(cancelSignal));
+  }
+  const timer = setTimeout(() => controller.abort(new CallDeadlineError(controller.signal)), Math.max(0, deadline - now()));
   timer.unref?.();
   const onCancel = () => controller.abort(cancelSignal.reason ?? cancelledError());
   cancelSignal?.addEventListener('abort', onCancel, { once: true });
@@ -99,19 +178,36 @@ export function ensureCall(signal) {
  * the write and its reply, never writes. */
 export function beforeWrite(signal) {
   throwIfStopped(signal);
-  if (remainingMs(signal) < WRITE_RESERVE_MS) {
-    throw Object.assign(new CallDeadlineError(), { message: 'The bridge call ran out of time before the message was written.' });
+  const leftMs = remainingMs(signal);
+  if (leftMs < WRITE_RESERVE_MS) {
+    const phase = callPhaseOf(signal);
+    const suffix = phase
+      ? ` (Phase: ${PHASE_LABELS[phase] ?? phase}; ${formatSeconds(leftMs)} s remaining, ${WRITE_RESERVE_MS / 1000} s write reserve required.)`
+      : ` (${formatSeconds(leftMs)} s remaining, ${WRITE_RESERVE_MS / 1000} s write reserve required.)`;
+    throw Object.assign(new CallDeadlineError(signal), {
+      message: `The bridge call ran out of time before the message was written.${suffix}`,
+    });
   }
 }
 
-function abortPromise(signal) {
+function abortPromise(signal, yieldOnAttemptTimeout = 0) {
   let onAbort;
+  let cancelled = false;
   const promise = new Promise((_, reject) => {
-    onAbort = () => reject(stopError(signal));
+    onAbort = () => {
+      const err = stopError(signal);
+      if (yieldOnAttemptTimeout > 0 && signal.reason?.code === 'ATTEMPT_TIMEOUT') {
+        let chain = Promise.resolve();
+        for (let i = 0; i < yieldOnAttemptTimeout; i++) chain = chain.then(() => {});
+        chain.then(() => { if (!cancelled) reject(err); });
+        return;
+      }
+      reject(err);
+    };
     if (signal.aborted) onAbort();
     else signal.addEventListener('abort', onAbort, { once: true });
   });
-  return { promise, dispose: () => signal.removeEventListener('abort', onAbort) };
+  return { promise, dispose: () => { cancelled = true; signal.removeEventListener('abort', onAbort); } };
 }
 
 /**
@@ -129,25 +225,37 @@ export async function inquire(step, { signal, attempts = INQUIRY_ATTEMPTS, attem
     const limit = Math.min(cap, remainingMs(signal), until === undefined ? Infinity : until - now());
     if (!(limit >= 1)) {
       // No time left for another attempt: that is the call's deadline unless a smaller budget ran out.
-      if (remainingMs(signal) < 1) throw new CallDeadlineError();
+      if (remainingMs(signal) < 1) throw new CallDeadlineError(signal);
       break;
     }
     const controller = new AbortController();
     deadlines.set(controller.signal, Math.min(now() + limit, deadlineOf(signal) ?? Infinity));
+    if (signal) rootSignals.set(controller.signal, rootSignalOf(signal));
     const onParent = () => controller.abort(signal.reason);
     signal?.addEventListener('abort', onParent, { once: true });
     if (signal?.aborted) onParent();
     const timer = setTimeout(() => controller.abort(new AttemptTimeoutError()), limit);
-    const stopped = abortPromise(controller.signal);
+    const stopped = abortPromise(controller.signal, 12);
+    stopped.promise.catch(() => {});
     try {
-      const result = await Promise.race([step({ signal: controller.signal, attempt, timeoutMs: limit }), stopped.promise]);
+      const work = Promise.resolve(step({ signal: controller.signal, attempt, timeoutMs: limit }));
+      work.catch(() => {});
+      const result = await Promise.race([work, stopped.promise]);
       throwIfStopped(signal);
       if (now() >= deadlineOf(controller.signal)) throw new AttemptTimeoutError();
       return result;
     } catch (error) {
       if (error.reason === 'access_denied') throw error;
       throwIfStopped(signal);
-      last = now() >= deadlineOf(controller.signal) || controller.signal.reason?.code === 'ATTEMPT_TIMEOUT' ? new AttemptTimeoutError() : error;
+      const timedOut = now() >= deadlineOf(controller.signal) || controller.signal.reason?.code === 'ATTEMPT_TIMEOUT';
+      const hasTransportContext = Boolean(error && (error.code === 'DESKTOP_TIMEOUT' || typeof error.wrote === 'boolean'));
+      last = timedOut && !hasTransportContext ? new AttemptTimeoutError() : error;
+      if (last?.transient === false) {
+        if (timedOut || last.code === 'DESKTOP_TIMEOUT' || last.code === 'ATTEMPT_TIMEOUT') {
+          last.inconclusive = true;
+        }
+        throw last;
+      }
       if (last?.transient !== true) throw last;
       onTransient?.(last); // Includes monotonic expiry even if the attempt timer could not run.
     } finally {

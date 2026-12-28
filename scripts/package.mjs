@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { isMainModule } from '../lib/entry-point.mjs';
-import { PLUGIN_NAME, PORTABLE_RUNTIME_FILES, checkManifests, nativeBundleEntries, runtimePackageJson } from './manifests.mjs';
+import { PLUGIN_NAME, PORTABLE_RUNTIME_FILES, assertGeneratedTarget, checkManifests, nativeBundleEntries, runtimePackageJson } from './manifests.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const catalogName = 'keeveeg';
@@ -102,6 +102,7 @@ export function buildPackages({ sourceRoot = root, outputDir = path.join(root, '
   if (bundle.native) throw new Error('Build release packages from a clean source checkout, not the native runtime.');
   const version = bundle.manifest.version;
   if (!/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(version)) throw new Error('Release version must not contain a local build suffix');
+  assertGeneratedTarget(destination, { directory: true });
   fs.mkdirSync(destination, { recursive: true });
   const temp = safeChild(destination, `.package-${randomUUID()}`);
   const marketplaceSource = path.join(temp, 'native-marketplace');
@@ -138,12 +139,15 @@ export function buildPackages({ sourceRoot = root, outputDir = path.join(root, '
       { name: marketplaceName, data: zipEntries(entriesFrom(marketplaceSource)) },
       { name: portableName, data: zipEntries(entriesFrom(portable)) },
     ];
+    // Check every destination before replacing any artifact from a previous build.
+    const marketplace = path.join(destination, 'marketplace');
+    assertGeneratedTarget(marketplace, { directory: true });
+    for (const { name } of archives) assertGeneratedTarget(path.join(destination, name));
+    assertGeneratedTarget(path.join(destination, 'SHA256SUMS'));
     for (const archive of archives) put(path.join(destination, archive.name), archive.data);
     put(path.join(destination, 'SHA256SUMS'), archives.map(a => `${createHash('sha256').update(a.data).digest('hex')}  ${a.name}`).join('\n') + '\n');
     // Keep an unpacked, immediately inspectable marketplace; preserve any previous build.
-    const marketplace = path.join(destination, 'marketplace');
     if (fs.existsSync(marketplace)) {
-      if (fs.lstatSync(marketplace).isSymbolicLink()) throw new Error('Refusing to replace a linked output directory');
       fs.renameSync(marketplace, safeChild(destination, `.previous-marketplace-${randomUUID()}`));
     }
     fs.renameSync(marketplaceSource, marketplace);
@@ -160,5 +164,5 @@ export function buildPackages({ sourceRoot = root, outputDir = path.join(root, '
 
 if (isMainModule(import.meta.url)) {
   try { console.log(JSON.stringify(buildPackages(), null, 2)); }
-  catch (error) { console.error(error.message); process.exitCode = 1; }
+  catch (error) { console.error(error.code ? 'Could not read or write release files.' : error.message); process.exitCode = 1; }
 }

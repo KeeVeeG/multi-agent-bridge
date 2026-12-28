@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
 import { manualLedgerPaths, updateManualEntry } from '../lib/manual-ledger.mjs';
-import { readManualRecords } from '../lib/manual-service.mjs';
+import { readManualPage, readManualRecords } from '../lib/manual-service.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -208,5 +208,98 @@ test('ST02: a damaged detached manual body blocks only its interval; repair resu
     const repaired = await f.conversation({ cursor: gap.next_cursor });
     assert.deepEqual(repaired.messages.map(r => r.id), ['a', 'b', 'c']); assert.notEqual(repaired.incomplete, true);
     replace(c, { ...envelope, message: 'Invalid text' });
+  }
+});
+
+test('Windows sharing retries cover the first ledger probe and cancellable overflow index reads',
+  { skip: process.platform !== 'win32' }, async t => {
+    const f = await setup(t);
+    const row = f.row('probe'), other = f.row('overflow'), file = f.overflow(keyFor(other));
+    f.records[keyFor(row)] = row;
+    fs.writeFileSync(f.paths.file, asJson(f.ledger));
+    fs.writeFileSync(file, asJson({ schemaVersion: 1, owner_thread_id: f.paths.threadId, record: other }));
+    const busy = () => Object.assign(new Error('Sharing violation'), { code: 'EBUSY' });
+    const stat = fs.lstatSync, open = fs.promises.open;
+    let probes = 0, opens = 0;
+    t.mock.method(fs, 'lstatSync', (target, ...args) => {
+      if (target === f.paths.file && ++probes === 1) throw busy();
+      return stat(target, ...args);
+    });
+    assert.equal(f.read().length, 2);
+    assert.ok(probes >= 2);
+    const cancel = new AbortController();
+    t.mock.method(fs.promises, 'open', async (target, ...args) => {
+      if (target === file && ++opens <= 2) {
+        if (opens === 1) cancel.abort();
+        throw busy();
+      }
+      return open(target, ...args);
+    });
+    const page = signal => readManualPage({ stateDir: f.paths.state, threadId: f.paths.threadId, sessionId: f.sessionId, signal });
+    await assert.rejects(page(cancel.signal), { code: 'ABORT_ERR' });
+    assert.equal(opens, 1);
+    assert.deepEqual((await page()).map(record => record.message_id).sort(), ['overflow', 'probe']);
+    assert.equal(opens, 3);
+  });
+
+test('C4-P2#7: manual-ledger readJson retries transient Windows sharing violations and concurrent swaps', async t => {
+  const f = await setup(t);
+  const record = f.row('retry-read');
+  f.records[keyFor(record)] = record;
+  fs.writeFileSync(f.paths.file, asJson(f.ledger));
+
+  // 1. Concurrent atomic swap during open/read retries and returns the updated snapshot cleanly.
+  const updated = structuredClone(f.ledger);
+  updated.records[keyFor(record)].notice_status = 'uncertain';
+  const temp = `${f.paths.file}.swap`;
+  fs.writeFileSync(temp, asJson(updated));
+  const origRead = fs.readSync;
+  let swapped = false;
+  t.mock.method(fs, 'readSync', (fd, ...args) => {
+    const n = origRead(fd, ...args);
+    if (!swapped) {
+      swapped = true;
+      // Simulate another writer completing an atomic rename before the next retry.
+      try { fs.renameSync(temp, f.paths.file); } catch {
+        // On Windows while fd is open, swap via copy+lstat on next retry or overwrite after close:
+      }
+    }
+    return n;
+  });
+  // Use lstatSync to present temp ONCE at post-read, then return normal file on the retry so this works on both Windows and POSIX.
+  const origLstat = fs.lstatSync;
+  let injectedSwap = 0;
+  t.mock.method(fs, 'lstatSync', (file, ...args) => {
+    if (swapped && file === f.paths.file && injectedSwap === 0) {
+      injectedSwap++;
+      return origLstat(temp, ...args);
+    }
+    return origLstat(file, ...args);
+  });
+  const rows = f.read();
+  assert.equal(swapped, true);
+  assert.equal(injectedSwap, 1);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].message_id, 'retry-read');
+  fs.readSync.mock.restore();
+  fs.lstatSync.mock.restore();
+  if (fs.existsSync(temp)) fs.unlinkSync(temp);
+
+  // 2. Transient Windows sharing violation on openSync retries and succeeds.
+  if (process.platform === 'win32') {
+    const nextLedger = structuredClone(f.ledger);
+    nextLedger.records[keyFor(record)].notice_status = 'failed';
+    replace(f.paths.file, nextLedger);
+    const origOpen = fs.openSync;
+    let hits = 0;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === f.paths.file && ++hits <= 2) {
+        throw Object.assign(new Error('Temporary sharing violation'), { code: 'EBUSY' });
+      }
+      return origOpen(file, ...args);
+    });
+    const retried = f.read();
+    assert.equal(hits, 3);
+    assert.equal(retried[0].notice_status, 'failed');
   }
 });

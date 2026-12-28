@@ -9,9 +9,10 @@ import test from 'node:test';
 import { canonicalLocalSocket } from '../lib/local-socket.mjs';
 import { EventEmitter } from 'node:events';
 import { performance } from 'node:perf_hooks';
+import { claudeProvider } from '../lib/providers/index.mjs';
 import { readProcessStart, stopProcessProbe, testing, verifyClaudeProcess } from '../lib/providers/claude/process.mjs';
 import { listClaudeConversations } from '../lib/providers/claude/history.mjs';
-import { canonicalClaudeSocket, resolveClaudeCaller, sendToClaude, verifiedClaudeSessions } from '../lib/providers/claude/sessions.mjs';
+import { canonicalClaudeSocket, resolveClaudeCaller, resolveClaudeSession, sendToClaude, verifiedClaudeSessions } from '../lib/providers/claude/sessions.mjs';
 import { pinnedPowerShellPath } from '../lib/child-env.mjs';
 import { inquire, startCall } from '../lib/call-time.mjs';
 import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
@@ -103,9 +104,14 @@ for (const [platform, record, differentStart] of [
     }
   });
 
-  test(`${platform} fails a verified mismatch, an exited process and an unusable check at once`, async () => {
-    for (const [answer, kind] of [[() => ({ start: differentStart }), 'changed'], [() => ({ missing: true }), 'exited'],
-      [() => { throw Object.assign(new Error('fixture refused'), { permanent: true }); }, 'unavailable']]) {
+  test(`${platform} fails a verified mismatch, an exited process, per-PID access denial and an unusable check at once`, async () => {
+    for (const [answer, kind] of [
+      [() => ({ start: differentStart }), 'changed'],
+      [() => ({ missing: true }), 'exited'],
+      [() => ({ accessDenied: true }), 'access_denied'],
+      [() => { throw Object.assign(new Error('fixture pid denied'), { code: 'PROCESS_ACCESS_DENIED' }); }, 'access_denied'],
+      [() => { throw Object.assign(new Error('fixture refused'), { permanent: true }); }, 'unavailable'],
+    ]) {
       const probe = counted(answer);
       await assert.rejects(verifyClaudeProcess(record, { platform, hostName: 'fixture', probe }), error => error.kind === kind);
       assert.equal(probe.calls, 1, kind);
@@ -113,17 +119,27 @@ for (const [platform, record, differentStart] of [
   });
 }
 
-test('a hung process check ends with the call deadline, not after its own attempts (FB01)', async () => {
+test('a hung process check ends with the call deadline, not after its own attempts (FB01)', async t => {
+  let now = 0, attempt;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const call = startCall({ deadlineMs: 300 });
-  const probe = (pid, { signal }) => new Promise((resolve, reject) => {
+  const probe = counted((_, pid, { signal }) => new Promise((resolve, reject) => {
+    attempt = signal;
     signal.addEventListener('abort', () => reject(fixtureTimeout()), { once: true });
-  });
-  const started = performance.now();
+  }));
   try {
-    await assert.rejects(verifyClaudeProcess(windowsRecord, { platform: 'win32', hostName: 'fixture', probe, signal: call.signal }),
-      error => error.kind === 'unverified');
+    const check = verifyClaudeProcess(windowsRecord, { platform: 'win32', hostName: 'fixture', probe, signal: call.signal });
+    now = 299;
+    t.mock.timers.tick(299);
+    assert.equal(attempt.aborted, false);
+    now = 300;
+    t.mock.timers.tick(1);
+    assert.equal(call.signal.reason?.code, 'BRIDGE_DEADLINE');
+    assert.equal(attempt.reason, call.signal.reason);
+    await assert.rejects(check, { kind: 'unverified' });
+    assert.equal(probe.calls, 1);
   } finally { call.dispose(); }
-  assert.ok(performance.now() - started < 2000, 'the probe is abandoned at the deadline');
 });
 
 /** A scripted PowerShell helper: `reply(pid)` returns the line it prints, or null to stay silent. */
@@ -149,20 +165,46 @@ function fakeHelper(reply) {
 }
 
 test('one Windows helper process answers every identity query, without a shell per check (FB01)', async () => {
-  const { spawned, helper } = fakeHelper(pid => pid === 1 ? 'S:133700000000000000' : pid === 2 ? 'E:N' : 'E:F');
+  const { spawned, helper } = fakeHelper(pid => pid === 1 ? 'S:133700000000000000' : pid === 2 ? 'E:N' : pid === 4 ? 'E:A' : 'E:F');
   try {
     assert.deepEqual(await helper.query(1), { start: '133700000000000000' });
     assert.deepEqual(await helper.query(2), { missing: true });
+    assert.deepEqual(await helper.query(4), { accessDenied: true });
     await assert.rejects(helper.query(3), error => error.permanent === true);
-    assert.deepEqual(await Promise.all([helper.query(1), helper.query(2)]), [{ start: '133700000000000000' }, { missing: true }]);
+    assert.deepEqual(await Promise.all([helper.query(1), helper.query(4), helper.query(2)]), [
+      { start: '133700000000000000' },
+      { accessDenied: true },
+      { missing: true },
+    ]);
     assert.equal(spawned.length, 1);
     const [{ command, args, options }] = spawned;
     assert.equal(command, pinnedPowerShellPath(process.env));
     assert.deepEqual(args.slice(0, 4), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command']);
-    assert.match(args[4], /GetProcessById\(\$n\)\.StartTime\.ToFileTimeUtc\(\)/);
+    assert.match(args[4], /\$p=\[Diagnostics\.Process\]::GetProcessById\(\$n\);try\{\[Console\]::Out\.WriteLine\('S:'\+\$p\.get_StartTime\(\)\.ToFileTimeUtc\(\)\.ToString\(\)\)\}finally\{\$p\.Dispose\(\)\}/);
+    assert.match(args[4], /catch\{\$e=\$_\.Exception;while\(\$e -is \[Management\.Automation\.MethodInvocationException\] -and \$e\.InnerException\)\{\$e=\$e\.InnerException\};/);
+    assert.match(args[4], /elseif\(\$e -is \[ComponentModel\.Win32Exception\] -and \$e\.NativeErrorCode -eq 5\)\{\[Console\]::Out\.WriteLine\('E:A'\)\}/);
+    assert.doesNotMatch(args[4], /catch\s*\[/, 'must not use PowerShell 5.1 typed catch clauses subject to DLR/JIT misrouting');
     assert.equal(options.windowsHide, true);
     assert.equal(options.shell, undefined);
   } finally { helper.stop(); }
+});
+
+test('broken Windows helper pipes fail active and queued probes promptly and allow a fresh helper', async () => {
+  for (const pipe of ['stdin', 'stdout']) {
+    const { spawned, helper } = fakeHelper(pid => pid === 3 ? 'S:1234' : null);
+    try {
+      const active = helper.query(1), waiting = helper.query(2);
+      await Promise.resolve(); // The first query has reached the ready helper.
+      const { child } = spawned[0];
+      child[pipe].emit('error', new Error('private pipe detail'));
+      assert.equal(child.killed, true);
+      for (const check of [active, waiting]) {
+        await assert.rejects(check, error => error.transient === true && !error.message.includes('private pipe detail'));
+      }
+      assert.deepEqual(await helper.query(3), { start: '1234' });
+      assert.equal(spawned.length, 2);
+    } finally { helper.stop(); }
+  }
 });
 
 test('a Windows helper that answers out of protocol or is abandoned mid-query is replaced', async () => {
@@ -186,12 +228,124 @@ test('a Windows helper that answers out of protocol or is abandoned mid-query is
   } finally { helper.stop(); }
 });
 
-test('the real Windows helper reads this process and reports a missing one', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+test('the real Windows helper reads this process, reports a missing one, and reports E:A accessDenied for protected PIDs without poisoning the helper', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
   try {
     const own = await readProcessStart(process.pid, { platform: 'win32' });
     assert.match(own.start, /^[0-9]+$/);
     assert.deepEqual(await readProcessStart(2_147_483_644, { platform: 'win32' }), { missing: true });
+    // PID 4 (System) throws Win32Exception(5) on PowerShell 5.1 .get_StartTime() -> E:A ({ accessDenied: true }), never E:F.
+    assert.deepEqual(await readProcessStart(4, { platform: 'win32' }), { accessDenied: true });
+    // Subsequent query on the same helper succeeds immediately.
+    const ownAgain = await readProcessStart(process.pid, { platform: 'win32' });
+    assert.equal(ownAgain.start, own.start);
   } finally { stopProcessProbe(); }
+});
+
+test('R2-C5#1: Windows PowerShell 5.1 helper never flips E:A to E:N after DLR/JIT compilation across >=120 alternating live and access-denied queries', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  try {
+    const baseline = await readProcessStart(process.pid, { platform: 'win32' });
+    assert.match(baseline.start, /^[0-9]+$/);
+    // Run 65 alternating pairs (130 live + denied queries) plus periodic missing-PID checks on one helper.
+    for (let i = 0; i < 65; i++) {
+      const denied = await readProcessStart(4, { platform: 'win32' });
+      assert.deepEqual(denied, { accessDenied: true }, `iteration ${i}: PID 4 must stay accessDenied (E:A), never flip to missing (E:N)`);
+      const live = await readProcessStart(process.pid, { platform: 'win32' });
+      assert.deepEqual(live, { start: baseline.start }, `iteration ${i}: live PID must keep exact FILETIME`);
+      if (i % 15 === 0) {
+        assert.deepEqual(await readProcessStart(2_147_483_644, { platform: 'win32' }), { missing: true }, `iteration ${i}: missing PID must return missing`);
+      }
+    }
+  } finally { stopProcessProbe(); }
+});
+
+test('R2-C5#4: claudeProvider.validateHistoryId tags invalid UUIDs with reason=invalid_argument', () => {
+  const valid = randomUUID();
+  assert.equal(claudeProvider.validateHistoryId(valid), valid);
+  for (const invalid of ['', 'not-a-uuid', '12345', null, undefined, 42, `${valid} `]) {
+    assert.throws(
+      () => claudeProvider.validateHistoryId(invalid),
+      err => err instanceof Error && err.reason === 'invalid_argument' && /exact Claude Code session UUID/i.test(err.message),
+      `must reject ${JSON.stringify(invalid)} with invalid_argument`,
+    );
+  }
+});
+
+test('C5-P1#1: per-PID access denial (E:A) maps to access_denied, never host-wide identity_check_unavailable, and never masks healthy sibling windows', {
+  skip: !['win32', 'darwin'].includes(process.platform) && 'Native Claude process identity supports Windows and macOS.',
+}, async t => {
+  const fixture = await nativeFixture(t);
+  const registryDir = path.join(fixture.root, 'sessions');
+  fs.mkdirSync(registryDir, { recursive: true });
+
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  t.after(() => { try { child.kill(); } catch {} });
+  assert.ok(Number.isInteger(child.pid) && child.pid > 0 && child.pid !== process.pid);
+
+  const deniedPid = child.pid;
+  const healthyPid = process.pid;
+  const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
+  const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+
+  const deniedPipe = await mockPipe(t);
+  const healthyPipe = await mockPipe(t);
+  const staleSessionId = randomUUID();
+  const healthySessionId = randomUUID();
+
+  const writeReg = (pid, sessionId, socketPath, statusUpdatedAt, name) => {
+    fs.writeFileSync(path.join(registryDir, `${pid}.json`), JSON.stringify({
+      pid,
+      sessionId,
+      entrypoint: 'cli',
+      procStart,
+      pidDomain,
+      messagingSocketPath: socketPath,
+      cwd: fixture.cwd,
+      name,
+      status: 'idle',
+      statusUpdatedAt,
+    }));
+    const keyHash = createHash('sha256').update(canonicalClaudeSocket(socketPath)).digest('hex');
+    fs.writeFileSync(path.join(registryDir, `${pid}.${keyHash}.key`), JSON.stringify({
+      peerToken: '5'.repeat(32),
+      [process.platform === 'win32' ? 'procStartFt' : 'procStart']: procStart,
+      pidDomain,
+    }));
+  };
+
+  // 1. Distinct sessions: stale elevated/SYSTEM PID (newer statusUpdatedAt) + healthy sibling window.
+  writeReg(deniedPid, staleSessionId, deniedPipe.pipePath, 9000, 'Stale Elevated Window');
+  writeReg(healthyPid, healthySessionId, healthyPipe.pipePath, 1000, 'Healthy Sibling Window');
+
+  const probe = async pid => pid === deniedPid ? { accessDenied: true } : { start: procStart };
+
+  const listed = await verifiedClaudeSessions({ registryDir, probe });
+  assert.deepEqual(listed.sessions.map(s => s.sessionId), [healthySessionId]);
+  assert.equal(listed.issues.some(i => i.reason === 'identity_check_unavailable'), false);
+  assert.equal(listed.issues.some(i => i.reason === 'access_denied'), true);
+
+  // Doctor mode (firstOnly: true) still discovers the healthy sibling even though the denied PID is scanned first.
+  const doctorScan = await verifiedClaudeSessions({ registryDir, probe, firstOnly: true });
+  assert.deepEqual(doctorScan.sessions.map(s => s.sessionId), [healthySessionId]);
+  assert.equal(doctorScan.issues.some(i => i.reason === 'identity_check_unavailable'), false);
+
+  // Direct resolve/caller on the denied PID alone reports access_denied (never identity_check_unavailable).
+  await assert.rejects(
+    resolveClaudeSession(staleSessionId, { registryDir, probe }),
+    error => error.reason === 'access_denied' && error.kind === 'access_denied',
+  );
+  await assert.rejects(
+    resolveClaudeCaller({ registryDir, parentPid: deniedPid, probe }),
+    error => error.reason === 'access_denied' && error.kind === 'access_denied',
+  );
+
+  // 2. Same sessionId open in two windows: stale recycled denied PID (higher statusUpdatedAt) + healthy sibling window.
+  writeReg(deniedPid, healthySessionId, deniedPipe.pipePath, 9999, 'Stale Recycled Same-Session');
+  const resolved = await resolveClaudeSession(healthySessionId, { registryDir, probe });
+  assert.equal(resolved.pid, healthyPid);
+  assert.equal(resolved.sessionId, healthySessionId);
 });
 
 test('a helper that never becomes ready is replaced before the next attempt', async () => {
@@ -457,4 +611,67 @@ test('Wave 2B: Claude inbox_write and process_probe spans record failures/retrie
   for (const forbidden of [secretToken, secretMsg, pipe.pipePath, sessionId]) {
     assert.equal(rawDiag.includes(forbidden), false, `Claude diagnostics must never leak ${forbidden}`);
   }
+});
+
+test('R3-C5#1: resolveClaudeCaller reports reason=access_denied and emits access_denied diagnostics on EACCES/EPERM reading <parentPid>.json', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  const registryDir = path.join(fixture.root, 'sessions');
+  fs.mkdirSync(registryDir, { recursive: true });
+  const recordPath = path.join(registryDir, `${process.pid}.json`);
+  fs.writeFileSync(recordPath, JSON.stringify({ pid: process.pid, sessionId: randomUUID() }));
+
+  const origOpenSync = fs.openSync;
+  for (const code of ['EACCES', 'EPERM']) {
+    let trace;
+    const mock = t.mock.method(fs, 'openSync', (target, ...rest) => {
+      if (target === recordPath) {
+        throw Object.assign(new Error(`simulated ${code} on caller registration`), { code });
+      }
+      return origOpenSync.call(fs, target, ...rest);
+    });
+    try {
+      await assert.rejects(
+        runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'list_deliveries', app: 'claude' }, () => {
+          trace = currentTraceId();
+          return resolveClaudeCaller({
+            registryDir,
+            parentPid: process.pid,
+            probe: () => assert.fail('must not probe process when caller registration access is denied'),
+          });
+        }),
+        error => error.reason === 'access_denied' && /Access to the caller registration was denied/.test(error.message),
+        `${code} reading <parentPid>.json must report reason=access_denied, not caller_invalid`,
+      );
+    } finally {
+      mock.mock.restore();
+    }
+    const events = readDiagnosticEvents({ stateDir: fixture.stateDir, trace, limit: 50 });
+    const failEvent = events.find(e => e.comp === 'claude' && e.phase === 'process_probe' && e.ok === false);
+    assert.ok(failEvent, `expected process_probe failure event for ${code}; got ${JSON.stringify(events)}`);
+    assert.equal(failEvent.reason, 'access_denied');
+    assert.equal(failEvent.detail, 'caller_denied');
+  }
+
+  // Non-denied registration errors (missing or unreadable) must continue reporting caller_invalid.
+  let unreadableTrace;
+  const ioMock = t.mock.method(fs, 'openSync', (target, ...rest) => {
+    if (target === recordPath) throw Object.assign(new Error('simulated EIO'), { code: 'EIO' });
+    return origOpenSync.call(fs, target, ...rest);
+  });
+  try {
+    await assert.rejects(
+      runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'list_deliveries', app: 'claude' }, () => {
+        unreadableTrace = currentTraceId();
+        return resolveClaudeCaller({ registryDir, parentPid: process.pid, probe: () => assert.fail('must not probe') });
+      }),
+      error => error.reason === 'caller_invalid',
+    );
+  } finally {
+    ioMock.mock.restore();
+  }
+  const unreadableEvent = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: unreadableTrace, limit: 50 })
+    .find(e => e.comp === 'claude' && e.phase === 'process_probe' && e.ok === false);
+  assert.equal(unreadableEvent?.reason, 'caller_invalid');
+  assert.equal(unreadableEvent?.detail, 'caller_unreadable');
 });

@@ -3,13 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getBridgeConversation, historyWarnings, listAllBridgeContacts } from './bridge-history.mjs';
 import { checkSettlementCapacity, createSession, finishMessage, listMessages, lookupMessage, recordMessage, repairSettlement, retainSettlement } from './call-store.mjs';
-import { ensureCall, isCancelledError, remainingMs, startCall, stopError, throwIfStopped, waitForSettlement } from './call-time.mjs';
+import { ensureCall, isCancelledError, remainingMs, setCallPhase, startCall, stopError, throwIfStopped, waitForSettlement } from './call-time.mjs';
 import { publicDelivery } from './delivery.mjs';
 import { annotateDiag, currentTraceId, diagSpan, hashRef, readRecentDoctorDiagnostics, runWithDiagContext } from './diagnostics.mjs';
 import { legacyEnvironmentWarnings } from './legacy-environment.mjs';
 import { manualSend, retryManualNotice } from './manual-service.mjs';
 import { REASONS, errorOutcome, failure, outcome, sendErrorText } from './outcome.mjs';
-import { hasAntigravityCallerMetadata, resolveAntigravityCaller } from './providers/antigravity/caller.mjs';
+import { antigravityConversationId, hasAntigravityCallerMetadata, hasAntigravitySubagentMetadata, resolveAntigravityCaller } from './providers/antigravity/caller.mjs';
 import { callerSessionId, resolveClaudeCaller } from './providers/claude/sessions.mjs';
 import { publishCodexHost } from './providers/codex/host.mjs';
 import { codexIdentity, codexThreadId, hasCodexCallerMetadata, shouldReportTerminalUnavailable } from './providers/codex/index.mjs';
@@ -91,27 +91,36 @@ function shouldUseOpenCodeCaller(context, config, meta) {
 
 const hasReason = reason => typeof reason === 'string' && Object.hasOwn(REASONS, reason);
 
-function assertNotClaudeSubagent(meta) {
-  if (meta && (Object.hasOwn(meta, 'claudecode/agentId') || Object.hasOwn(meta, 'claudecode/parentToolUseId'))) {
+function callerRouting(context, config) {
+  const meta = context.metadata || {};
+  if (Object.hasOwn(meta, 'claudecode/agentId') || Object.hasOwn(meta, 'claudecode/parentToolUseId')) {
     throw failure('Only main Claude Code conversations may use bridge tools; subagent calls are refused.', 'access_denied');
   }
+  const hasCodexMetadata = hasCodexCallerMetadata(meta);
+  const notClaude = !config.env.CLAUDE_CODE_MESSAGING_SOCKET && context.claudeClient !== true;
+  const explicitNonCodex = isExplicitClient(context, config.env, 'opencode') || isExplicitClient(context, config.env, 'antigravity');
+  const allowCodexMeta = notClaude && !explicitNonCodex && hasCodexMetadata;
+  const isAgCaller = notClaude && !allowCodexMeta && shouldUseAntigravityCaller(context, config, meta);
+  // Another app's metadata must not mask a subagent marker. On the Antigravity route
+  // the resolver checks root IDs against the identity it obtains from metadata or hooks.
+  if (!isAgCaller && hasAntigravitySubagentMetadata(meta)) antigravityConversationId(meta);
+  const isOcCaller = notClaude && !allowCodexMeta && !isAgCaller && shouldUseOpenCodeCaller(context, config, meta);
+  return { meta, hasCodexMetadata, notClaude, allowCodexMeta, isAgCaller, isOcCaller };
 }
 
 async function identifyCaller(context, config, toolCallInfo) {
+  setCallPhase(context.signal, 'caller');
   return diagSpan({ comp: 'service', phase: 'caller' }, async span => {
-    const meta = context.metadata || {};
-    const hasCodexMetadata = hasCodexCallerMetadata(meta);
-    const explicitNonCodex = isExplicitClient(context, config.env, 'opencode') || isExplicitClient(context, config.env, 'antigravity');
-    const notClaude = !config.env.CLAUDE_CODE_MESSAGING_SOCKET && context.claudeClient !== true && !explicitNonCodex;
+    const { meta, hasCodexMetadata, allowCodexMeta, isAgCaller, isOcCaller } = callerRouting(context, config);
     let who;
-    if (notClaude && config.env.CODEX_APP_TOOLS_PIPE_PATH && hasCodexMetadata) {
+    if (allowCodexMeta && config.env.CODEX_APP_TOOLS_PIPE_PATH) {
       who = { kind: 'codex', transport: 'desktop', ...codexIdentity(meta, config.env) };
-    } else if (notClaude && hasCodexMetadata) {
+    } else if (allowCodexMeta) {
       const threadId = codexThreadId(meta);
       // The host supplies identity per call. Historical originator/source fields and
       // daemon availability cannot verify which client currently owns this caller.
       who = { kind: 'codex', transport: 'terminal', threadId };
-    } else if (shouldUseAntigravityCaller(context, config, meta)) {
+    } else if (isAgCaller) {
       who = await resolveAntigravityCaller({
         metadata: meta,
         env: config.env,
@@ -125,7 +134,7 @@ async function identifyCaller(context, config, toolCallInfo) {
         verify: Boolean(toolCallInfo?.verify),
         allowSessionFallback: !['send', 'list_deliveries'].includes(toolCallInfo?.name),
       });
-    } else if (shouldUseOpenCodeCaller(context, config, meta)) {
+    } else if (isOcCaller) {
       who = await resolveOpenCodeCaller({
         metadata: meta,
         env: config.env,
@@ -137,7 +146,6 @@ async function identifyCaller(context, config, toolCallInfo) {
         fallbackToOsHome: config.env === process.env,
       });
     } else {
-      assertNotClaudeSubagent(meta);
       const endpoint = await resolveClaudeCaller({
         registryDir: config.registryDir,
         parentPid: context.parentPid ?? process.ppid,
@@ -169,7 +177,7 @@ async function caller(context, config, { publish = false, toolCallInfo } = {}) {
   // Catalog and history are read-only. Ordinary sends publish only after their replay lookup;
   // an explicit notice retry can publish here. Terminal callers have no endpoint to publish.
   if (publish && who.kind === 'codex' && who.transport === 'desktop') {
-    await publishCodexHost({ signal: context.signal, stateDir: config.stateDir, pipePath: who.pipePath, threadId: who.threadId });
+    await publishCodexHost({ signal: context.signal, stateDir: config.stateDir, pipePath: who.pipePath, threadId: who.threadId, skipIfFreshMs: 60_000 });
   }
   return who;
 }
@@ -274,6 +282,7 @@ async function bridgeDoctor(context, config) {
   let who;
   let callerProbeError;
   let callerDiagnosis;
+  setCallPhase(signal, 'caller');
   const callerBudget = startCall({ cancelSignal: signal, deadlineMs: Math.min(DOCTOR_BUDGETS.callerMs, remainingMs(signal)) });
   try {
     who = await identifyCaller({ ...context, signal: callerBudget.signal }, config, { name: 'bridge_doctor', args: {}, verify: false });
@@ -296,7 +305,7 @@ async function bridgeDoctor(context, config) {
       callerDiagnosis = { reason: 'caller_unverified', next_action: 'Run bridge_doctor again from the same conversation when it responds.' };
     } else {
       if (error.application) application = error.application;
-      const specific = error.missingTaskContext || ['access_denied', 'caller_invalid', 'caller_changed', 'identity_check_unavailable', 'protocol_incompatible'].includes(error.reason);
+      const specific = error.missingTaskContext || ['access_denied', 'caller_invalid', 'caller_changed', 'identity_check_unavailable', 'protocol_incompatible', 'invalid_argument'].includes(error.reason);
       add('caller', 'fail', specific ? error.message : application === 'unknown'
         ? 'No caller identity is available. Run this tool from the intended Claude Code, Codex, Antigravity, or OpenCode conversation.'
         : application === 'codex'
@@ -311,6 +320,9 @@ async function bridgeDoctor(context, config) {
         caller_invalid: 'Run bridge_doctor from the intended open conversation with the bridge enabled.',
         caller_changed: 'Run bridge_doctor from the conversation you intended to use.',
         identity_check_unavailable: 'Check that the bridge can read the Claude Code process identity on this system.',
+        invalid_argument: application === 'opencode'
+          ? 'Set MULTI_AGENT_BRIDGE_OPENCODE_URL to a loopback http:// URL with an explicit port (for example http://127.0.0.1:4096).'
+          : undefined,
         protocol_incompatible: application === 'opencode'
           ? 'Upgrade to OpenCode v2 (@opencode/cli >= 2.0) and restart OpenCode so the local service exposes /api/info and /api/session.'
           : undefined,
@@ -326,6 +338,7 @@ async function bridgeDoctor(context, config) {
     callerBudget.dispose();
   }
   throwIfStopped(signal);
+  setCallPhase(signal, 'precheck');
   let stateDiagnosis = state.status === 'fail'
     ? { reason: 'state_unavailable', next_action: 'Check the configured state directory’s location, write access and hard-link support.' }
     : undefined;
@@ -364,6 +377,7 @@ async function bridgeDoctor(context, config) {
       add('codex_registration', busy ? 'warning' : 'fail', 'The verified Codex Desktop task could not be registered.', busy ? 'state_busy' : 'state_unavailable');
     }
   }
+  setCallPhase(signal, 'route');
   const [agRelevant, ocRelevant] = await Promise.all([
     antigravityProvider.isRelevant(config, { who, application, signal }),
     opencodeProvider.isRelevant(config, { who, application, signal, platform: config.platform }),
@@ -492,14 +506,8 @@ async function listConversations(args, context, config) {
   if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > provider.maxListLimit)) {
     throw failure(`limit must be an integer from 1 to ${provider.maxListLimit}${args.app === 'codex' ? ' for codex' : ''}.`, 'invalid_argument');
   }
-  const meta = context.metadata || {};
-  assertNotClaudeSubagent(meta);
-  const explicitNonCodex = isExplicitClient(context, config.env, 'opencode') || isExplicitClient(context, config.env, 'antigravity');
-  const notClaude = !config.env.CLAUDE_CODE_MESSAGING_SOCKET && context.claudeClient !== true;
-  const hasCodexMeta = hasCodexCallerMetadata(meta);
-  const allowCodexMeta = notClaude && !explicitNonCodex && hasCodexMeta;
-  const isAgCaller = notClaude && !allowCodexMeta && shouldUseAntigravityCaller(context, config, meta);
-  const isOcCaller = notClaude && !allowCodexMeta && !isAgCaller && shouldUseOpenCodeCaller(context, config, meta);
+  const { meta, notClaude, allowCodexMeta, isAgCaller, isOcCaller } = callerRouting(context, config);
+  setCallPhase(context.signal, 'caller');
   // Best-effort consume a matching Antigravity PreToolUse entry so it doesn't linger,
   // without failing read-only listings of another app when caller identity isn't needed.
   if (isAgCaller) {
@@ -517,8 +525,9 @@ async function listConversations(args, context, config) {
         verify: false,
         allowSessionFallback: false,
       });
-    } catch {
-      // Listing another app does not require verified Antigravity caller identity.
+    } catch (error) {
+      throwIfStopped(context.signal);
+      if (error?.reason === 'access_denied') throw error;
     }
   }
   if (isOcCaller) {
@@ -542,6 +551,7 @@ async function listConversations(args, context, config) {
   const who = needsCodexCaller
     ? await caller(context, config, { publish: false, toolCallInfo: { name: 'list_conversations', args, verify: false } })
     : undefined;
+  setCallPhase(context.signal, 'route');
   const result = await provider.list(args, who ? { ...context, who } : context, config);
   const diagCounts = result?.[Symbol.for('multi-agent-bridge.diagListCounts')];
   annotateDiag({
@@ -583,6 +593,7 @@ async function sendMessage(args, context, config, who) {
   // One read answers an exact earlier attempt before any recipient check: its result does not depend on
   // whether the recipient is still open (C01, A06), reading it writes nothing (D04), and the same read
   // finds the sender's ledger for the reservation below (O04).
+  setCallPhase(signal, 'lookup');
   const lookupState = await diagSpan({ comp: 'service', phase: 'lookup' }, async span => {
     const lookup = await lookupMessage({ stateDir: config.stateDir, threadId: senderLedgerId(who) }, { id: args.message_id, ...draft }, { signal });
     const prior = await repairSettlement(lookup.session, lookup.prior, signal);
@@ -610,11 +621,13 @@ async function sendMessage(args, context, config, who) {
   if (lookupState.replayed) return lookupState.result;
   const { lookup, prior, retryFailed } = lookupState;
   if (who.kind === 'codex' && who.transport === 'desktop') {
-    await publishCodexHost({ signal: context.signal, stateDir: config.stateDir, pipePath: who.pipePath, threadId: who.threadId });
+    setCallPhase(signal, 'precheck');
+    await publishCodexHost({ signal: context.signal, stateDir: config.stateDir, pipePath: who.pipePath, threadId: who.threadId, skipIfFreshMs: 60_000 });
   }
   const messageId = args.message_id ?? crypto.randomUUID();
   const msgRef = hashRef('msg', messageId);
   if (msgRef) annotateDiag({ msg_ref: msgRef });
+  setCallPhase(signal, 'route');
   return provider.deliver({
     target,
     route,
@@ -627,6 +640,7 @@ async function sendMessage(args, context, config, who) {
     senderLabel: senderProvider.senderLabel(who),
     senderProvider,
     async commit(dispatch) {
+      setCallPhase(signal, 'reserve');
       const reserveResult = await diagSpan({
         comp: 'service',
         phase: 'reserve',
@@ -650,6 +664,7 @@ async function sendMessage(args, context, config, who) {
       const record = status => ({ id: messageId, status });
       let receipt;
       try {
+        setCallPhase(signal, 'dispatch');
         receipt = await diagSpan({ comp: 'service', phase: 'dispatch' }, async () => {
           throwIfStopped(signal);
           return dispatch();
@@ -660,6 +675,7 @@ async function sendMessage(args, context, config, who) {
         const status = hasReason(reason) && REASONS[reason].delivered === false ? 'failed' : 'uncertain';
         let saved = true;
         const terminal = { status, route, attemptId: reserved.message.attemptId, error: error.message, ...(status === 'failed' ? { reason, ...(error.retry === 'new_id' ? { retry: 'new_id' } : {}) } : {}) };
+        setCallPhase(signal, 'settle');
         await diagSpan({ comp: 'service', phase: 'settle' }, async span => {
           try { await waitForSettlement(finishMessage(session, messageId, terminal), signal); }
           catch {
@@ -674,6 +690,7 @@ async function sendMessage(args, context, config, who) {
         if (!saved) error.message = (terminal.retry === 'new_id' ? 'No message was sent. Inspect the original ID with list_deliveries before considering a route change.' : error.message) + ' The outcome could not be saved in the delivery record.';
         throw error;
       }
+      setCallPhase(signal, 'settle');
       return diagSpan({ comp: 'service', phase: 'settle' }, async span => {
         try {
           const settled = await waitForSettlement(finishMessage(session, messageId, { status: 'submitted', route, attemptId: reserved.message.attemptId, ...(receipt ? { receipt } : {}) }), signal);
@@ -697,11 +714,17 @@ async function sendMessage(args, context, config, who) {
 
 const SEND_TOOLS = new Set(['send', 'panel_send']);
 const inFlightPanelScans = new Map();
+// The key exists only while a scan is in flight. It includes the authentication
+// context and must never be logged or sent with the results.
 const PANEL_SCAN_ENV_KEYS = Object.freeze([
   'CLAUDE_CONFIG_DIR',
   'ANTIGRAVITY_LS_ADDRESS',
+  'ANTIGRAVITY_CSRF_TOKEN',
   'ANTIGRAVITY_APP_DATA_DIR',
   'MULTI_AGENT_BRIDGE_OPENCODE_URL',
+  'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME',
+  'MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD',
+  'OPENCODE_SERVER_PASSWORD',
   'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE',
   'XDG_STATE_HOME',
   'CODEX_HOME',
@@ -725,14 +748,12 @@ function panelAdapterKey(value) {
 
 function readPanelEnvValue(env, key, platform) {
   if (!env || typeof env !== 'object') return '';
-  if (Object.hasOwn(env, key) && env[key] != null) return String(env[key]);
   if (platform === 'win32') {
     const upper = key.toUpperCase();
-    for (const k of Object.keys(env)) {
-      if (k.toUpperCase() === upper && env[k] != null) return String(env[k]);
-    }
+    const matched = Object.keys(env).findLast(k => k.toUpperCase() === upper);
+    return matched !== undefined && env[matched] != null ? String(env[matched]) : '';
   }
-  return '';
+  return Object.hasOwn(env, key) && env[key] != null ? String(env[key]) : '';
 }
 
 function safeDiagStateDir(context) {
@@ -964,6 +985,7 @@ async function runBridgeTool(name, args, context) {
       if (args.session_id !== undefined && args.target_id !== undefined && args.session_id !== args.target_id) {
         throw failure('session_id and target_id must match when both are provided.', 'invalid_argument');
       }
+      setCallPhase(context.signal, 'lookup');
       return getBridgeConversation({
         stateDir: config.stateDir,
         ownerThreadId: who.threadId,
@@ -975,6 +997,7 @@ async function runBridgeTool(name, args, context) {
         signal: context.signal,
       });
     }
+    setCallPhase(context.signal, 'route');
     const providers = PEER_PROVIDER_IDS.map(id => PROVIDERS[id]);
     let allSessions = [];
     let fullWarnings = [];
@@ -1111,6 +1134,7 @@ async function runBridgeTool(name, args, context) {
     };
   }
   if (name === 'list_deliveries') {
+    setCallPhase(context.signal, 'lookup');
     let deliveries = [], issues = [];
     try {
       ({ rows: deliveries, issues } = await listMessages(ledgerAt({ stateDir: config.stateDir, threadId: senderLedgerId(who) }),

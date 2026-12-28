@@ -13,6 +13,7 @@ import {
   discoverOpenCodeRegistrationsAsync,
   hasLiveOrDamagedRegistration,
   MAX_SERVICE_FILE_BYTES,
+  parseLoopbackRequestUrl,
   probeOpenCodeService,
   requestBounded,
   resolveLiveOpenCodeService,
@@ -228,6 +229,39 @@ test('discovery honors priority order (seam > env URL > serviceFile > service.js
       resolveLiveOpenCodeService({ env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: symFile } }),
       err => err.reason === 'state_unavailable',
     );
+  }
+});
+
+test('OpenCode out-of-range PIDs are damaged registrations, never evidence of standalone mode', async t => {
+  const stateDir = makeTempDir(t);
+  const url = 'http://127.0.0.1:4096';
+  for (const pid of [2 ** 31, 2 ** 53]) {
+    fs.writeFileSync(path.join(stateDir, 'service.json'), JSON.stringify({ url, pid }));
+    const result = await discoverOpenCodeRegistrationsAsync({ env: {}, opencode: { stateDir } });
+    assert.equal(result.issues[0]?.reason, 'state_unavailable');
+    assert.equal(hasLiveOrDamagedRegistration(result), true);
+    const probe = await probeOpenCodeService({
+      env: {}, opencode: { url, fetch: async () => Response.json({ version: '2.6.0', pid }) },
+    });
+    assert.equal(probe.reason, 'protocol_incompatible');
+  }
+});
+
+test('OpenCode info rejects explicit legacy servers and keeps arbitrary version text out of diagnostics', async () => {
+  const options = version => ({
+    env: {},
+    opencode: { url: 'http://127.0.0.1:4096', fetch: async () => Response.json({ version, pid: 123 }) },
+  });
+  for (const legacy of ['1.8.1', 'v1.9.0-beta']) {
+    const probe = await probeOpenCodeService(options(legacy));
+    assert.equal(probe.reason, 'protocol_incompatible');
+    await assert.rejects(resolveLiveOpenCodeService(options(legacy)), error => error.reason === probe.reason);
+  }
+  for (const version of ['unknown', 'custom_build_marker', '2.6.0-beta+custom_build_marker']) {
+    const probe = await probeOpenCodeService(options(version));
+    assert.equal(probe.reachable, true);
+    assert.equal(probe.version, version.startsWith('2.') ? '2.6.0' : 'unknown');
+    assert.doesNotMatch(JSON.stringify(probe), /custom_build_marker/);
   }
 });
 
@@ -892,4 +926,285 @@ test('Wave 1C: atomic-rewrite retry recovers transient empty/truncated JSON with
   assert.equal(syncReadCount, 3);
   assert.equal(syncRecovered.issues.length, 0);
   assert.equal(syncRecovered.registrations.length, 1);
+});
+
+test('C5-P2#5: parseLoopbackRequestUrl and requestBounded accept explicit loopback port :80 and reject implicit-port URLs', async t => {
+  // 1. Explicit :80 parses cleanly with port === 80 across all allowed loopback hosts and paths/queries.
+  assert.deepEqual(parseLoopbackRequestUrl('http://127.0.0.1:80/api/info'), {
+    host: '127.0.0.1',
+    port: 80,
+    reqPath: '/api/info',
+  });
+  assert.deepEqual(parseLoopbackRequestUrl('http://localhost:80/api/info?foo=bar'), {
+    host: 'localhost',
+    port: 80,
+    reqPath: '/api/info?foo=bar',
+  });
+  assert.deepEqual(parseLoopbackRequestUrl('http://[::1]:80/api/info'), {
+    host: '::1',
+    port: 80,
+    reqPath: '/api/info',
+  });
+  assert.deepEqual(parseLoopbackRequestUrl('HTTP://LOCALHOST:80'), {
+    host: 'localhost',
+    port: 80,
+    reqPath: '/',
+  });
+  assert.deepEqual(parseLoopbackRequestUrl('http://127.0.0.1:80?x=1'), {
+    host: '127.0.0.1',
+    port: 80,
+    reqPath: '/?x=1',
+  });
+  assert.deepEqual(parseLoopbackRequestUrl('http://127.0.0.1:4096/api/session?limit=5'), {
+    host: '127.0.0.1',
+    port: 4096,
+    reqPath: '/api/session?limit=5',
+  });
+
+  // 2. Implicit-port URLs and spoofed/invalid variants continue to fail closed with invalid_argument.
+  const rejected = [
+    'http://127.0.0.1/api/info',
+    'http://localhost/api/info',
+    'http://[::1]/api/info',
+    'http://127.0.0.1',
+    'http://127.0.0.1:/api/info',
+    'http://127.0.0.1/api:80',
+    'http://127.0.0.1?x=:80',
+    'http://127.0.0.1:080/api/info',
+    'http://127.0.0.1:0/api/info',
+    'http://127.0.0.1:65536/api/info',
+    'http://127.1:80/api/info',
+    'http://user:pass@127.0.0.1:80/api/info',
+    'http://127.0.0.1:80@evil.example/api/info',
+    'https://127.0.0.1:80/api/info',
+    'http://evil.example:80/api/info',
+    ' http://127.0.0.1:80/api/info',
+    '',
+    null,
+  ];
+  for (const candidate of rejected) {
+    assert.throws(
+      () => parseLoopbackRequestUrl(candidate),
+      err => err.reason === 'invalid_argument' && err.deliveryUnknown === false,
+      `must reject ${String(candidate)}`,
+    );
+  }
+
+  // 3. End-to-end validateLoopbackUrl -> probeOpenCodeService -> requestBounded succeeds on explicit :80.
+  for (const origin of ['http://127.0.0.1:80', 'http://localhost:80', 'http://[::1]:80']) {
+    let seenUrl = null;
+    const probed = await probeOpenCodeService({
+      opencode: {
+        url: origin,
+        fetch: async url => {
+          seenUrl = url;
+          return {
+            status: 200,
+            async arrayBuffer() {
+              return Buffer.from(JSON.stringify({ version: '2.5.0', pid: process.pid }), 'utf8');
+            },
+          };
+        },
+      },
+    });
+    assert.equal(probed.reachable, true, origin);
+    assert.equal(probed.version, '2.5.0', origin);
+    assert.equal(seenUrl, `${origin}/api/info`);
+  }
+
+  // 4. Default node:http path in requestBounded receives port: 80 for explicit :80 URLs.
+  let seenHttpOptions = null;
+  const { EventEmitter } = await import('node:events');
+  const httpMock = t.mock.method(http, 'request', (options, callback) => {
+    seenHttpOptions = options;
+    const req = new EventEmitter();
+    req.end = () => {
+      const res = new EventEmitter();
+      res.statusCode = 200;
+      res.complete = true;
+      res.destroy = () => {};
+      queueMicrotask(() => {
+        callback(res);
+        res.emit('data', Buffer.from('{"ok":true}', 'utf8'));
+        res.emit('end');
+      });
+    };
+    req.destroy = () => {};
+    return req;
+  });
+  try {
+    const res = await requestBounded('http://127.0.0.1:80/api/info');
+    assert.equal(res.status, 200);
+    assert.equal(res.text, '{"ok":true}');
+    assert.equal(seenHttpOptions.host, '127.0.0.1');
+    assert.equal(seenHttpOptions.port, 80);
+    assert.equal(seenHttpOptions.path, '/api/info');
+  } finally {
+    httpMock.mock.restore();
+  }
+
+  // 5. Implicit-port URL in requestBounded fails before invoking fetchImpl.
+  let fetchCalled = false;
+  await assert.rejects(
+    requestBounded('http://127.0.0.1/api/info', {
+      fetchImpl: async () => { fetchCalled = true; return { status: 200 }; },
+    }),
+    err => err.reason === 'invalid_argument' && err.deliveryUnknown === false,
+  );
+  assert.equal(fetchCalled, false);
+});
+
+test('R2-C5#2: readServiceRegistrationOnce uses bigint stats, checks 64-bit NTFS ino/size/mtimeNs/ctimeNs and bytesRead===opened.size, and preserves BigInt POSIX checks', async t => {
+  const root = makeTempDir(t);
+  const serviceFile = path.join(root, 'service.json');
+  const payload = JSON.stringify({ url: 'http://127.0.0.1:4096', pid: process.pid, version: '2.5.0' });
+  fs.writeFileSync(serviceFile, payload);
+  const payloadBytes = BigInt(Buffer.byteLength(payload));
+  const baseIno = 9007199254740992n; // 2^53: baseIno and baseIno + 1n are indistinguishable as IEEE-754 Number!
+
+  const makeBigintStat = (base, overrides = {}) => ({
+    dev: typeof base.dev === 'bigint' ? base.dev : BigInt(base.dev),
+    ino: typeof base.ino === 'bigint' ? base.ino : BigInt(base.ino),
+    size: typeof base.size === 'bigint' ? base.size : BigInt(base.size),
+    mtimeNs: typeof base.mtimeNs === 'bigint' ? base.mtimeNs : BigInt(Math.trunc(base.mtimeMs ?? Date.now())) * 1_000_000n,
+    ctimeNs: typeof base.ctimeNs === 'bigint' ? base.ctimeNs : BigInt(Math.trunc(base.ctimeMs ?? Date.now())) * 1_000_000n,
+    mtimeMs: typeof base.mtimeMs === 'bigint' ? base.mtimeMs : BigInt(Math.trunc(base.mtimeMs ?? Date.now())),
+    uid: typeof base.uid === 'bigint' ? base.uid : (typeof base.uid === 'number' ? BigInt(base.uid) : 0n),
+    mode: typeof base.mode === 'bigint' ? base.mode : (typeof base.mode === 'number' ? BigInt(base.mode) : 0o100600n),
+    isFile: () => base.isFile(),
+    isDirectory: () => base.isDirectory(),
+    isSymbolicLink: () => base.isSymbolicLink(),
+    ...overrides,
+  });
+
+  // 1. 64-bit NTFS ino mismatch beyond 2^53 between before (lstat) and opened (fstat) triggers SERVICE_FILE_CHANGED and retries.
+  {
+    const seenBigint = [];
+    let attempt = 0;
+    const inoRaceFs = {
+      lstatSync: (target, options) => {
+        seenBigint.push(Boolean(options?.bigint));
+        const real = fs.lstatSync(target, options);
+        if (path.resolve(target) === path.resolve(serviceFile)) {
+          return makeBigintStat(real, { ino: baseIno, size: payloadBytes });
+        }
+        return real;
+      },
+      realpathSync: (...a) => fs.realpathSync(...a),
+      openSync: (...a) => { attempt++; return fs.openSync(...a); },
+      fstatSync: (fd, options) => {
+        seenBigint.push(Boolean(options?.bigint));
+        const real = fs.fstatSync(fd, options);
+        // Attempt 1 flips bit 0 above 2^53 (9007199254740993n vs 9007199254740992n); attempt 2 matches.
+        return makeBigintStat(real, { ino: attempt === 1 ? baseIno + 1n : baseIno, size: payloadBytes });
+      },
+      readSync: (...a) => fs.readSync(...a),
+      closeSync: (...a) => fs.closeSync(...a),
+      readdirSync: (...a) => fs.readdirSync(...a),
+    };
+    const res = discoverOpenCodeRegistrations({
+      env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: serviceFile },
+      fsImpl: inoRaceFs,
+    });
+    assert.equal(attempt, 2, '64-bit ino difference above 2^53 must be detected and retried');
+    assert.ok(seenBigint.length > 0 && seenBigint.every(Boolean), 'all lstatSync/fstatSync calls must pass { bigint: true }');
+    assert.equal(res.issues.length, 0);
+    assert.equal(res.registrations.length, 1);
+  }
+
+  // 2. Same dev/ino but changed mtimeNs or ctimeNs between opened and after triggers SERVICE_FILE_CHANGED and retries.
+  for (const field of ['mtimeNs', 'ctimeNs', 'size']) {
+    let opens = 0;
+    let fileLstats = 0;
+    const mutationFs = {
+      lstatSync: (target, options) => {
+        const real = fs.lstatSync(target, options);
+        if (path.resolve(target) === path.resolve(serviceFile)) {
+          fileLstats++;
+          const base = makeBigintStat(real, { ino: baseIno, size: payloadBytes, mtimeNs: 1000n, ctimeNs: 2000n });
+          // First attempt's trailing lstat (fileLstats === 2) mutates the target field.
+          if (fileLstats === 2) {
+            return { ...base, [field]: base[field] + 1n };
+          }
+          return base;
+        }
+        return real;
+      },
+      realpathSync: (...a) => fs.realpathSync(...a),
+      openSync: (...a) => { opens++; return fs.openSync(...a); },
+      fstatSync: (fd, options) => makeBigintStat(fs.fstatSync(fd, options), { ino: baseIno, size: payloadBytes, mtimeNs: 1000n, ctimeNs: 2000n }),
+      readSync: (...a) => fs.readSync(...a),
+      closeSync: (...a) => fs.closeSync(...a),
+      readdirSync: (...a) => fs.readdirSync(...a),
+    };
+    const res = discoverOpenCodeRegistrations({
+      env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: serviceFile },
+      fsImpl: mutationFs,
+    });
+    assert.equal(opens, 2, `${field} change between fstat and trailing lstat must trigger SERVICE_FILE_CHANGED retry`);
+    assert.equal(res.issues.length, 0);
+    assert.equal(res.registrations.length, 1);
+  }
+
+  // 3. bytesRead !== opened.size (short read) triggers SERVICE_FILE_CHANGED and retries.
+  {
+    let opens = 0;
+    const shortReadFs = {
+      lstatSync: (...a) => fs.lstatSync(...a),
+      realpathSync: (...a) => fs.realpathSync(...a),
+      openSync: (...a) => { opens++; return fs.openSync(...a); },
+      fstatSync: (...a) => fs.fstatSync(...a),
+      readSync: (fd, buf, offset, length, position) => {
+        if (opens === 1) {
+          if (offset === 0) {
+            const half = Math.max(1, Number(payloadBytes) - 4);
+            return fs.readSync(fd, buf, offset, half, position);
+          }
+          return 0; // simulate file truncated mid-read so bytesRead < opened.size
+        }
+        return fs.readSync(fd, buf, offset, length, position);
+      },
+      closeSync: (...a) => fs.closeSync(...a),
+      readdirSync: (...a) => fs.readdirSync(...a),
+    };
+    const res = discoverOpenCodeRegistrations({
+      env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: serviceFile },
+      fsImpl: shortReadFs,
+    });
+    assert.equal(opens, 2, 'bytesRead !== opened.size must trigger SERVICE_FILE_CHANGED retry');
+    assert.equal(res.issues.length, 0);
+    assert.equal(res.registrations.length, 1);
+  }
+
+  // 4. BigInt POSIX safety checks still reject world-writable mode (0o40777n) and wrong uid when stats are BigInt.
+  {
+    const currentUid = typeof process.getuid === 'function' ? BigInt(process.getuid()) : 1000n;
+    const wwBigintFs = {
+      lstatSync: target => ({
+        dev: 1n,
+        ino: target.endsWith('.json') ? 2n : 1n,
+        size: payloadBytes,
+        mtimeNs: 1000n,
+        ctimeNs: 1000n,
+        uid: currentUid,
+        mode: target.endsWith('.json') ? 0o100644n : 0o40777n,
+        isDirectory: () => !target.endsWith('.json'),
+        isFile: () => target.endsWith('.json'),
+        isSymbolicLink: () => false,
+      }),
+      realpathSync: p => p,
+      openSync: (...a) => fs.openSync(...a),
+      fstatSync: (...a) => fs.fstatSync(...a),
+      readSync: (...a) => fs.readSync(...a),
+      closeSync: (...a) => fs.closeSync(...a),
+      readdirSync: (...a) => fs.readdirSync(...a),
+    };
+    const res = discoverOpenCodeRegistrations({
+      env: { MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE: '/var/state/opencode/service.json' },
+      platform: 'linux',
+      fsImpl: wwBigintFs,
+    });
+    assert.equal(res.registrations.length, 0);
+    assert.equal(res.issues[0]?.reason, 'state_unavailable');
+  }
 });

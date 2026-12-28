@@ -15,6 +15,7 @@ import { OPENCODE_META_KEY } from '../../lib/providers/opencode/caller.mjs';
 import { deterministicPromptId } from '../../lib/providers/opencode/client.mjs';
 import { basicAuthHeader } from '../../lib/providers/opencode/service.mjs';
 import { encodeFrame, messageTool, mockPipe } from '../native-helpers.mjs';
+import { runFixtureChild } from '../fixture-child.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const testRoot = path.join(repoRoot, 'work', 'opencode-integration');
@@ -131,7 +132,7 @@ function createCrossPlatformFakeBinary(dir, scriptPath) {
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'commonjs' }));
     fs.writeFileSync(
       path.join(dir, 'agentapi.js'),
-      `const { pathToFileURL } = require('node:url');\nimport(pathToFileURL(${JSON.stringify(scriptPath)}).href).catch(err => { console.error(err); process.exit(1); });\n`,
+      `const { pathToFileURL } = require('node:url');\nimport(pathToFileURL(${JSON.stringify(scriptPath)}).href).catch(() => { process.exit(1); });\n`,
     );
     const batPath = path.join(dir, 'agentapi.bat');
     fs.writeFileSync(batPath, `@echo off\r\n"${process.execPath}" agentapi %*\r\n`);
@@ -552,9 +553,7 @@ async function spawnSidecar(h, { lsAddress, csrfToken, fakeBin, cliLogFile }) {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
-  let stderr = '';
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-16_000); });
+  child.stderr.resume();
   const closed = new Promise(resolve => child.once('close', resolve));
   const stop = async () => {
     if (child.exitCode !== null || child.signalCode !== null) return child.exitCode;
@@ -567,7 +566,7 @@ async function spawnSidecar(h, { lsAddress, csrfToken, fakeBin, cliLogFile }) {
   h.registerCleanup(stop);
 
   await waitFor(() => {
-    if (child.exitCode !== null) throw new Error(`Sidecar exited early (${child.exitCode}): ${stderr}`);
+    if (child.exitCode !== null) throw new Error(`Sidecar exited early (${child.exitCode})`);
     if (!fs.existsSync(hostFile)) return false;
     try {
       const parsed = JSON.parse(fs.readFileSync(hostFile, 'utf8'));
@@ -578,7 +577,7 @@ async function spawnSidecar(h, { lsAddress, csrfToken, fakeBin, cliLogFile }) {
     }
   }, { label: `sidecar pid=${child.pid} registration` });
 
-  return { child, pid: child.pid, stop, getStderr: () => stderr };
+  return { child, pid: child.pid, stop };
 }
 
 async function spawnMcpClient(h, {
@@ -603,7 +602,6 @@ async function spawnMcpClient(h, {
     windowsHide: true,
   });
   let buffer = '';
-  let stderr = '';
   let exited = false;
   let exitCode = null;
   const pending = new Map();
@@ -615,7 +613,7 @@ async function spawnMcpClient(h, {
       exitCode = code;
       for (const { reject, timer } of pending.values()) {
         clearTimeout(timer);
-        reject(new Error(`MCP process exited early (code ${code}): ${stderr}`));
+        reject(new Error(`MCP process exited early (code ${code})`));
       }
       pending.clear();
       resolve(code);
@@ -623,8 +621,7 @@ async function spawnMcpClient(h, {
   });
 
   child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-16_000); });
+  child.stderr.resume();
   child.stdout.on('data', chunk => {
     buffer += chunk;
     for (;;) {
@@ -661,14 +658,14 @@ async function spawnMcpClient(h, {
       rejectFn = reject;
       if (exited) {
         settled = true;
-        reject(new Error(`MCP process already exited (code ${exitCode}): ${stderr}`));
+        reject(new Error(`MCP process already exited (code ${exitCode})`));
         return;
       }
       timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         pending.delete(id);
-        reject(new Error(`MCP request ${method} timed out: ${stderr}`));
+        reject(new Error(`MCP request ${method} timed out`));
       }, timeoutMs);
       pending.set(id, {
         resolve(msg) {
@@ -711,7 +708,7 @@ async function spawnMcpClient(h, {
   let initReply = null;
   if (autoInit) {
     initReply = await request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo });
-    assert.equal(initReply.error, undefined, `initialize failed: ${JSON.stringify(initReply.error)}`);
+    assert.ok(initReply.error === undefined, 'MCP initialization failed');
     notify('notifications/initialized', {});
   }
 
@@ -722,36 +719,14 @@ async function spawnMcpClient(h, {
     notify,
     initReply,
     close,
-    getStderr: () => stderr,
     getUnexpectedReplies: () => [...unexpectedReplies],
   };
 }
 
 function runSubprocess(scriptPath, args, { env, cwd = repoRoot, stdinText } = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [scriptPath, ...args], {
-      cwd,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    let stdout = '';
-    let stderr = '';
-    const timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch {}
-      reject(new Error(`Subprocess ${path.basename(scriptPath)} timed out: ${stderr}`));
-    }, 20_000);
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.on('error', err => { clearTimeout(timer); reject(err); });
-    child.once('close', code => {
-      clearTimeout(timer);
-      resolve({ code, stdout, stderr });
-    });
-    if (stdinText !== undefined) child.stdin.end(stdinText);
-    else child.stdin.end();
+  return runFixtureChild([scriptPath, ...args], {
+    cwd, env, stdinText, idleMs: 20_000,
+    outputDir: scriptPath === installScript ? env.OPENCODE_CONFIG_DIR : undefined,
   });
 }
 
@@ -778,7 +753,7 @@ async function fireCallMcpToolHook(h, {
       },
     }),
   });
-  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.code, 0, 'PreToolUse hook failed');
   assert.equal(res.stdout, '');
   return res;
 }
@@ -838,7 +813,7 @@ test('Scenario 1: Real --opencode staged install, standalone staged boot from op
       OPENCODE_SERVER_PASSWORD: unpinnedSecret,
     }),
   });
-  assert.equal(installRes.code, 0, `install.mjs --opencode failed:\nstdout: ${installRes.stdout}\nstderr: ${installRes.stderr}`);
+  assert.equal(installRes.code, 0, 'OpenCode fixture install failed');
   assert.match(installRes.stdout, /Updated OpenCode MCP configuration/);
   assert.match(installRes.stdout, /opencode service restart/);
 
@@ -913,7 +888,7 @@ test('Scenario 1: Real --opencode staged install, standalone staged boot from op
   assert.equal(doc.checks.find(c => c.name === 'claude_inbox')?.status, 'pass');
   assert.equal(JSON.stringify(doctorReply).includes(ocServer.password), false, 'bridge_doctor must never leak OpenCode password');
 
-  assert.equal(await stagedMcp.close(), 0, stagedMcp.getStderr());
+  assert.equal(await stagedMcp.close(), 0);
 });
 
 test('Scenario 2: Real bidirectional 4-app cross-messaging (OpenCode <-> Antigravity, Claude, Codex), same-route replay, multi-sender shared message_id, and native 409 conflict', async t => {
@@ -1558,7 +1533,7 @@ test('Scenario 4: Protocol incompatibility (v1 404), HTTP_PROXY bypass, and stal
 
   assert.deepEqual(stallMcp.getUnexpectedReplies(), [], 'cancelled requests must not emit late JSON-RPC responses');
   const closeStart = Date.now();
-  assert.equal(await stallMcp.close(), 0, stallMcp.getStderr());
+  assert.equal(await stallMcp.close(), 0);
   assert.ok(Date.now() - closeStart < 3_000, 'MCP child must exit promptly after cancelling stalled HTTP bodies');
 });
 
@@ -1766,5 +1741,5 @@ test('Scenario 5: Unified Codex Desktop bridge_panel end-to-end over real script
     assert.ok(histSummary.some(([id, dir]) => id === 's5-oc-to-codex' && dir === 'to_codex'));
   }
 
-  assert.equal(await codexMcp.close(), 0, codexMcp.getStderr());
+  assert.equal(await codexMcp.close(), 0);
 });

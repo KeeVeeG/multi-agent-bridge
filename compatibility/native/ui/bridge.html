@@ -207,7 +207,7 @@
   });
   const state = { chats: new Map(), providers: new Map([['claude', LEGACY_CLAUDE_PROVIDER]]), defaultApp: 'claude', providerFilter: 'all',
     catalogCursor: null, pendingCursorApps: null, catalogWarnings: [], catalogSignature: '', catalogLoading: false,
-    selected: null, tab: 'contacted', query: '', owner: null, ready: false, ownerChanged: false, stopped: false,
+    selected: null, tab: 'contacted', query: '', owner: null, ready: false, ownerChanged: false, stopped: false, connectionError: '',
     drafts: new Map(), revisions: new Map(), histories: new Map(), sends: new Map(), refusals: new Map(), outbox: new Map(),
     contacted: new Set(), noticeRetries: new Set(), refreshing: false };
   const rpcPending = new Map();
@@ -326,15 +326,17 @@
     if (!hostOrigin && method !== 'ui/initialize') return Promise.reject(new Error('Desktop connection is not established yet.'));
     const id = ++rpcId;
     if (method === 'ui/initialize') initializeId = id;
+    const keepOnStop = method === 'tools/call' && ['panel_send', 'panel_retry_notice'].includes(params?.name);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { rpcPending.delete(id); reject(new Error('Desktop did not respond in time.')); }, method === 'ui/initialize' ? 25000 : (Number('__BRIDGE_CALL_WAIT_MS__') || 120000));
-      rpcPending.set(id, { resolve, reject, timer });
+      rpcPending.set(id, { resolve, reject, timer, keepOnStop });
       window.parent.postMessage({ jsonrpc: '2.0', id, method, params }, targetOrigin());
     });
   }
   function notify(method, params) { window.parent.postMessage({ jsonrpc: '2.0', method, params }, targetOrigin()); }
   function waitForInitialPanel() {
     if (initialPanelResult) return Promise.resolve(initialPanelResult);
+    if (state.stopped) return Promise.resolve(null);
     return new Promise(resolve => {
       const timer = setTimeout(() => {
         const index = initialPanelWaiters.findIndex(waiter => waiter.resolve === resolve);
@@ -416,19 +418,44 @@
   function hostNotification(message) {
     if (message.method === 'ui/notifications/host-context-changed') { theme(message.params); hostComposer(message.params); renderComposer(); return; }
     if (message.method !== 'ui/notifications/tool-result') return;
+    if (state.stopped) return;
     try {
       const result = toolResult(message.params);
       if (!Array.isArray(result.data.sessions) || result.data.application !== 'codex') return;
+      // Another launcher can arrive while the first one is still loading catalog pages.
+      acceptLauncher(result.data);
       if (!initialLoad && !initialPanelResult) receiveInitialPanel(result);
-      else if (initialLoad) { acceptLauncher(result.data); applyCatalog([catalogOf(result)], null, 'poll'); }
+      else if (initialLoad) applyCatalog([catalogOf(result)], null, 'poll');
     } catch (error) { showConnectionError(error.message); }
   }
   function stopPanel() {
     state.stopped = true;
     if (poll !== null && typeof clearInterval === 'function') clearInterval(poll);
-    poll = null; state.ready = false; renderSelected(state.selected);
+    poll = null; state.ready = false;
+    $('connection-label').textContent = 'Disconnected';
+    const stoppedError = new Error('This panel connection has ended.');
+    for (const [id, pending] of [...rpcPending]) {
+      clearTimeout(pending.timer);
+      pending.timer = null;
+      if (pending.keepOnStop) continue;
+      rpcPending.delete(id);
+      pending.reject(stoppedError);
+    }
+    while (initialPanelWaiters.length) {
+      const waiter = initialPanelWaiters.shift();
+      clearTimeout(waiter.timer);
+      waiter.resolve(null);
+    }
+    renderChats(); renderSelected(state.selected);
   }
-  function showConnectionError(text) { $('connection-error').textContent = text; $('connection-error').hidden = !text; }
+  function showConnectionError(text) {
+    const next = string(text);
+    const changed = state.connectionError !== next;
+    state.connectionError = next;
+    $('connection-error').textContent = next;
+    $('connection-error').hidden = !next;
+    if (changed || next) renderChats();
+  }
 
   // Catalog. Page one of the full catalog always holds every live session and contact; later
   // pages continue the archived-conversation scan. The model sees only live sessions (PR02).
@@ -477,14 +504,18 @@
       last_contact_at: chat.last_contact_at ?? null,
     };
   }
+  const ownerChangedMessage = 'The Codex context changed. Copy any drafts you need, then reopen in the original chat.';
+  function freezeOwner() {
+    if (!state.ownerChanged) saveFrozenDrafts();
+    state.ownerChanged = true; state.ready = false; renderChats(); renderComposer(); renderAlert(); if (state.selected) renderTimeline({ preserve: true });
+  }
   function acceptLauncher(data) {
-    if (data.application !== 'codex' || typeof data.owner_thread_id !== 'string' || !Array.isArray(data.sessions)) {
+    if (data.application !== 'codex' || !string(data.owner_thread_id).trim() || !Array.isArray(data.sessions)) {
       throw new Error('This panel is available in a local Codex chat with a verified sender.');
     }
     if (state.ownerChanged || (state.owner && state.owner !== data.owner_thread_id)) {
-      if (!state.ownerChanged) saveFrozenDrafts();
-      state.ownerChanged = true; state.ready = false; renderComposer(); renderAlert(); if (state.selected) renderTimeline({ preserve: true });
-      throw new Error('The Codex context changed. Copy any drafts you need, then reopen in the original chat.');
+      freezeOwner();
+      throw new Error(ownerChangedMessage);
     }
     if (!state.owner) {
       state.owner = data.owner_thread_id;
@@ -511,6 +542,7 @@
   }
   const keepChat = key => key === state.selected || Boolean(state.drafts.get(key)) || state.sends.has(key);
   function applyCatalog(pages, cursor, mode) {
+    if (state.stopped || state.ownerChanged) return;
     const seen = new Map(); const warnings = new Set();
     for (const page of pages) {
       for (const chat of page.sessions.map(normalizeChat)) if (chat) seen.set(chat.key, chat);
@@ -573,7 +605,7 @@
     if (initial && !page.full && !demo && page.sessions.every(chat => chat?.live === true)) loadCatalog().catch(() => {});
   }
   async function searchMore() {
-    if (!state.catalogCursor || state.catalogLoading || !state.ready) return;
+    if (!state.catalogCursor || state.catalogLoading || !state.ready || state.stopped || state.ownerChanged) return;
     state.catalogLoading = true; renderChats();
     try { const more = await catalogPages(state.catalogCursor); applyCatalog(more.pages, more.cursor, 'append'); }
     catch (error) { state.catalogWarnings = [error.message]; }
@@ -629,7 +661,10 @@
       const p = providerFor(chat.app);
       return `${chat.title}\n${chat.cwd}\n${chat.project_id}\n${chat.session_id}\n${p.display_name}\n${p.short_name}`.toLocaleLowerCase('en-US').includes(query);
     });
-    $('chat-count').textContent = chats.length === all.length ? String(chats.length) : `${chats.length} / ${all.length}`;
+    $('refresh').disabled = state.stopped || state.ownerChanged || (!demo && !hostOrigin);
+    $('chat-count').textContent = !state.ready && !all.length
+      ? '—'
+      : chats.length === all.length ? String(chats.length) : `${chats.length} / ${all.length}`;
     chats.sort((a, b) => timestamp(b.last_activity_at || b.last_contact_at) - timestamp(a.last_activity_at || a.last_contact_at));
     // A10: rows that would look identical show the start of their exact ID.
     const twins = new Map(); for (const chat of all) twins.set(twinKey(chat), (twins.get(twinKey(chat)) || 0) + 1);
@@ -666,12 +701,34 @@
       const filteredProvider = state.providerFilter !== 'all' ? providerFor(state.providerFilter) : null;
       const scopedProvider = filteredProvider ?? onlyProvider;
       const empty = element('div', 'list-empty');
-      empty.append(element('strong', '', state.ready ? (query ? 'No results' : state.tab === 'contacted' ? 'No messaged conversations yet' : 'No conversations found') : 'Loading conversations…'),
-        element('span', '', !state.ready ? 'Checking connected apps and bridge history.'
-          : query ? (state.catalogCursor ? (hasPaginatedLivePending ? 'Try another search, or load more conversations.' : 'Try another search, or search more archived conversations.') : 'Try another title, project or ID.')
-          : state.tab === 'contacted' ? (scopedProvider ? `Open All to message a conversation in ${scopedProvider.display_name}.` : 'Open All to message a peer conversation.')
-          : scopedProvider ? `Open a conversation in ${scopedProvider.display_name}, then refresh the list.`
-          : 'Open a peer conversation, then refresh the list.'));
+      let emptyTitle, emptyDetail;
+      if (state.stopped) {
+        emptyTitle = 'Panel disconnected';
+        emptyDetail = 'Reopen Multi-Agent Bridge from Codex Desktop to view conversations.';
+      } else if (state.ownerChanged) {
+        emptyTitle = 'Codex chat changed';
+        emptyDetail = 'Reopen Multi-Agent Bridge in the original Codex chat.';
+      } else if (state.connectionError && (!state.ready || !all.length)) {
+        emptyTitle = 'Conversations unavailable';
+        emptyDetail = (!demo && !hostOrigin)
+          ? 'Could not connect to Desktop. Reopen the panel to try again.'
+          : 'Could not load conversations. Refresh the list or reopen the panel.';
+      } else if (!state.ready) {
+        emptyTitle = 'Loading conversations…';
+        emptyDetail = 'Checking connected apps and bridge history.';
+      } else if (query) {
+        emptyTitle = 'No results';
+        emptyDetail = state.catalogCursor
+          ? (hasPaginatedLivePending ? 'Try another search, or load more conversations.' : 'Try another search, or search more archived conversations.')
+          : 'Try another title, project or ID.';
+      } else if (state.tab === 'contacted') {
+        emptyTitle = 'No messaged conversations yet';
+        emptyDetail = scopedProvider ? `Open All to message a conversation in ${scopedProvider.display_name}.` : 'Open All to message a peer conversation.';
+      } else {
+        emptyTitle = 'No conversations found';
+        emptyDetail = scopedProvider ? `Open a conversation in ${scopedProvider.display_name}, then refresh the list.` : 'Open a peer conversation, then refresh the list.';
+      }
+      empty.append(element('strong', '', emptyTitle), element('span', '', emptyDetail));
       nodes.push(empty);
     }
     $('chat-list').replaceChildren(...nodes);
@@ -679,7 +736,7 @@
     $('list-foot').hidden = !more && !state.catalogWarnings.length;
     const moreNote = hasPaginatedLivePending ? 'More conversations are not listed yet.' : 'Older archived conversations are not listed yet.';
     $('list-note').textContent = [...state.catalogWarnings, ...(more ? [moreNote] : [])].join(' ');
-    $('catalog-more').hidden = !more; $('catalog-more').disabled = state.catalogLoading;
+    $('catalog-more').hidden = !more; $('catalog-more').disabled = state.catalogLoading || !state.ready || state.stopped || state.ownerChanged;
     $('catalog-more').textContent = hasPaginatedLivePending
       ? (state.catalogLoading ? 'Loading…' : 'Load more conversations')
       : (state.catalogLoading ? 'Searching…' : 'Search more archived conversations');
@@ -783,6 +840,7 @@
     return { rows: changed, alert: changed || was.join('|') !== [cache.incomplete, cache.warnings.join('\n'), cache.error].join('|') };
   }
   async function loadHistory(key, { quiet = false } = {}) {
+    if (state.stopped || state.ownerChanged) return;
     const chat = state.chats.get(key); if (!chat) return;
     const cache = history(key);
     if (cache.loading) { cache.again = true; return; }
@@ -790,7 +848,7 @@
     const inspecting = unknownSend(key), readVersion = receiptVersion, order = state.historyOrder;
     try {
       const { data } = await callTool('panel_history', panelArgs(chat, { limit: 100, ...(state.historyOrder ? { history_order: state.historyOrder } : {}) }));
-      if (state.histories.get(key) !== cache) return;
+      if (state.ownerChanged || state.histories.get(key) !== cache) return;
       if (order !== state.historyOrder) { cache.again = true; return; }
       const changed = applyNewest(chat, cache, data, inspecting, readVersion);
       if (state.selected === key) {
@@ -808,7 +866,7 @@
   }
   async function loadOlder() {
     const key = state.selected, chat = state.chats.get(key), cache = state.histories.get(key);
-    if (!chat || !cache?.cursor || cache.olderLoading) return;
+    if (!chat || !cache?.cursor || cache.olderLoading || !state.ready || state.stopped || state.ownerChanged) return;
     const p = providerFor(chat.app);
     const cursor = cache.cursor; const generation = cache.generation; const height = $('timeline').scrollHeight;
     cache.olderLoading = true; cache.olderError = ''; renderTimeline({ preserve: true });
@@ -816,7 +874,7 @@
     let added = false;
     try {
       const { data } = await callTool('panel_history', panelArgs(chat, { limit: 100, cursor }));
-      if (state.histories.get(key) !== cache || cache.generation !== generation || cache.cursor !== cursor) return;
+      if (state.ownerChanged || state.histories.get(key) !== cache || cache.generation !== generation || cache.cursor !== cursor) return;
       checkPage(chat, data);
       cache.olderWarnings = [...new Set(cache.olderWarnings.concat(strings(data.warnings), strings([data.warning])))];
       if (data.incomplete === true || (data.incomplete === undefined && !data.messages.length && data.next_cursor === cursor)) {
@@ -843,6 +901,14 @@
 
   // Sends. Each conversation has at most one unresolved send; only its own request may resolve
   // it, and a success clears only the draft revision it sent (U01).
+  function matchesDelivery(delivery, chat, id, message) {
+    if (delivery?.from?.app === 'codex' && string(delivery.from.id) && delivery.from.id !== state.owner && !state.stopped) {
+      freezeOwner(); showConnectionError(ownerChangedMessage);
+    }
+    return object(delivery) && delivery.message_id === id && delivery.message === message &&
+      delivery.from?.app === 'codex' && delivery.from.id === state.owner &&
+      delivery.to?.app === chat.app && delivery.to.id === chat.session_id;
+  }
   function sendVerdict(data, error) {
     if (error) {
       const outcome = knownOutcome(error.outcome);
@@ -877,8 +943,7 @@
     try { ({ data } = await callTool('panel_send', panelArgs(chat, { message, message_id: id, ...(reuse && prior.recorded ? { retry_failed: true } : {}) }))); }
     catch (caught) { error = caught; }
     if (state.sends.get(key) !== pending) return;
-    if (data && (!object(data.delivery) || data.delivery.message_id !== id || data.delivery.message !== message ||
-        (data.delivery.to?.app !== undefined && data.delivery.to.app !== chat.app))) {
+    if (data && !matchesDelivery(data.delivery, chat, id, message)) {
       data = undefined; error = failed('The response did not match the sent message.');
     }
     const verdict = sendVerdict(data, error);
@@ -892,7 +957,7 @@
         primary_note: verdict.reason === 'settlement_failed' ? 'settlement_failed' : undefined });
     } else if (verdict.delivered === false && verdict.retry !== 'inspect') {
       Object.assign(pending, { phase: 'failed', reason: verdict.reason, retry: verdict.retry, detail: verdict.detail });
-      pending.recorded = Boolean(data?.outcome && data?.manual || error?.outcome?.record?.status === 'failed');
+      pending.recorded = Boolean((reuse && prior.recorded) || (data?.outcome && data?.manual) || error?.outcome?.record?.status === 'failed');
       if (!state.refusals.has(key)) state.refusals.set(key, new Map());
       state.refusals.get(key).set(id, pending);
       announce('Not sent. The refused text is kept in the timeline.');
@@ -901,7 +966,7 @@
       announce('Handoff not confirmed. Check again only reads bridge history.');
     }
     renderSelected(key);
-    if (verdict.delivered !== false) loadHistory(key, { quiet: true });
+    if (!state.stopped && verdict.delivered !== false) loadHistory(key, { quiet: true });
   }
   function handOff(chat, pending, row) {
     const key = chat.key, p = providerFor(chat.app);
@@ -941,7 +1006,7 @@
     state.outbox.get(key).set(keyOf(row), row); state.noticeRetries.add(retryKey); renderSelected(key);
     try {
       const { data } = await callTool('panel_retry_notice', panelArgs(chat, { message_id: messageId }));
-      if (!object(data.delivery) || data.delivery.message_id !== messageId) throw failed('The response did not match this message.');
+      if (!matchesDelivery(data.delivery, chat, messageId, row.message)) throw failed('The response did not match this message.');
       const notice = knownOutcome(data.notice_outcome);
       Object.assign(row, { notice_status: string(data.notice_status) || row.notice_status, notice_retryable: data.notice_retryable === true,
         notice_omitted: data.notice_omitted === true, notice_reason: notice?.reason, notice_retry: notice?.retry, notice_delivered: notice?.delivered, notice_note: notice?.reason === 'settlement_failed' ? 'settlement_failed' : undefined });
@@ -949,7 +1014,7 @@
       if (knownOutcome(error.outcome)?.delivered === false) Object.assign(row, { notice_retryable: false, notice_delivered: false, notice_note: 'retry_refused' });
       else Object.assign(row, { notice_status: 'uncertain', notice_delivered: 'unknown', notice_retryable: false, notice_note: 'retry_unknown' });
     } finally { row.version = ++receiptVersion; state.noticeRetries.delete(retryKey); renderSelected(key); }
-    loadHistory(key, { quiet: true });
+    if (!state.stopped) loadHistory(key, { quiet: true });
   }
 
   // Words. "Handed to <Provider>" is what the bridge proves: a write, not a read (V03).
@@ -1155,7 +1220,7 @@
     if (noticeRetryable(row)) {
       const action = button('small-button', retrying ? 'Posting the copy…' : row.notice_status === 'pending' ? 'Post the copy now' : 'Post the copy again',
         `notice:${row.id}`, () => retryNotice(chatKeyValue, row.id));
-      action.disabled = retrying || !state.ready || state.ownerChanged; action.style.marginTop = '7px'; node.append(action);
+      action.disabled = retrying || !state.ready || state.stopped || state.ownerChanged; action.style.marginTop = '7px'; node.append(action);
     }
     cache.nodes.set(key, { signature, message: row.message, node });
     return node;
@@ -1169,7 +1234,7 @@
     if (cache.hasMore && cache.cursor) {
       const holder = element('div', 'history-control');
       const older = button('small-button', cache.olderLoading ? 'Loading…' : cache.olderError ? 'Retry earlier messages' : 'Load earlier messages', 'older', () => loadOlder());
-      older.disabled = cache.olderLoading; holder.append(older); nodes.push(holder);
+      older.disabled = cache.olderLoading || !state.ready || state.stopped || state.ownerChanged; holder.append(older); nodes.push(holder);
     }
     const rows = timelineRows(key, cache); const now = Date.now(); const used = new Set(); let lastDay = '';
     for (const row of rows) {
@@ -1217,6 +1282,7 @@
   function alertFor(key) {
     const chat = state.chats.get(key), p = providerFor(chat?.app ?? state.defaultApp);
     const cache = state.histories.get(key); const pending = state.sends.get(key);
+    const canAct = state.ready && !state.stopped && !state.ownerChanged;
     if (state.ownerChanged && state.drafts.get(key)) return { text: 'Sending is locked to the original chat. Select and copy this draft before reopening there.', tone: 'warning',
       actions: [['Select draft', () => { $('message').focus(); $('message').select(); }]] };
     if (pending?.phase === 'unknown') {
@@ -1227,18 +1293,18 @@
       const check = cache?.incomplete || cache?.error ? 'History is incomplete; check the receiving chat.' : pending.inspected ? 'No matching handoff in the history checked; inspect the receiving chat.'
         : legacy ? 'Check the receiving chat and its history.' : 'Check the receiving chat before sending again.';
       return { text: `${text} ${check}${legacy ? ' Before sending again, fully quit and reopen Codex so it starts the installed server.' : ''}`, tone: 'warning',
-        actions: state.ready && !state.stopped ? [['Check again', () => loadHistory(key)]] : [] };
+        actions: canAct ? [['Check again', () => loadHistory(key)]] : [] };
     }
     if (pending?.phase === 'failed' && pending.message === state.drafts.get(key)) {
       const [what, step, extra] = failureText(pending, key);
-      return { text: `Not sent. ${what} ${step} The draft is kept.`, tone: 'error', actions: extra === 'refresh' ? [['Refresh list', () => refresh()]] : [] };
+      return { text: `Not sent. ${what} ${step} The draft is kept.`, tone: 'error', actions: canAct && extra === 'refresh' ? [['Refresh list', () => refresh()]] : [] };
     }
     if (!cache) return null;
-    if (cache.error) return { text: `History could not be loaded. ${cache.error}`, tone: 'error', actions: [['Retry', () => loadHistory(key)]] };
-    if (cache.incomplete) return { text: `Part of this history could not be read; showing what was loaded. ${cache.warnings.join(' ')}`.trim(), tone: 'warning', actions: [['Retry', () => loadHistory(key)]] };
-    if (cache.restart && cache.olderError) return { text: 'The earlier-page position is no longer valid. Refresh to start from the newest messages.', tone: 'warning', actions: [['Refresh', () => refresh()]] };
+    if (cache.error) return { text: `History could not be loaded. ${cache.error}`, tone: 'error', actions: canAct ? [['Retry', () => loadHistory(key)]] : [] };
+    if (cache.incomplete) return { text: `Part of this history could not be read; showing what was loaded. ${cache.warnings.join(' ')}`.trim(), tone: 'warning', actions: canAct ? [['Retry', () => loadHistory(key)]] : [] };
+    if (cache.restart && cache.olderError) return { text: 'The earlier-page position is no longer valid. Refresh to start from the newest messages.', tone: 'warning', actions: canAct ? [['Refresh', () => refresh()]] : [] };
     if (cache.olderError) return { text: `${cache.olderError} Earlier messages are still available.`, tone: 'warning', actions: [] };
-    if (cache.warnings.length || cache.olderWarnings.length) return { text: [...cache.warnings, ...cache.olderWarnings].join(' '), tone: 'warning', actions: [['Refresh', () => refresh()]] };
+    if (cache.warnings.length || cache.olderWarnings.length) return { text: [...cache.warnings, ...cache.olderWarnings].join(' '), tone: 'warning', actions: canAct ? [['Refresh', () => refresh()]] : [] };
     return null;
   }
   function renderAlert() {
@@ -1331,6 +1397,7 @@
     try {
       const result = await rpc('ui/initialize', { appInfo: { name: 'multi-agent-bridge-panel', version: '2.1.1' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
       theme(result.hostContext); hostComposer(result.hostContext); notify('ui/notifications/initialized', {});
+      renderChats();
       await refresh(false, await waitForInitialPanel());
       initialLoad = true;
     } catch (error) { $('connection-label').textContent = 'Not connected'; showConnectionError(error.message); }

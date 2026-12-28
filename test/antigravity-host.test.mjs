@@ -19,7 +19,7 @@ import {
   sendToAntigravity,
   startAntigravityHostServer,
 } from '../lib/providers/antigravity/host.mjs';
-import { createAntigravityListState, probeAntigravityLsHealth } from '../lib/providers/antigravity/client.mjs';
+import { createAntigravityListState, probeAntigravityLsHealth, sendAntigravityMessageDirect } from '../lib/providers/antigravity/client.mjs';
 import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
 import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
 import { currentTraceId, hashRef, readDiagnosticEvents, resetDiagnosticsCache, runWithDiagContext } from '../lib/diagnostics.mjs';
@@ -114,7 +114,10 @@ function rawPskRequest({ port, identity, tokenHex, method = 'POST', url = '/list
         resolve({ statusCode: res.statusCode, text, json, bodyWritten });
       });
     });
-    req.setTimeout(5000, () => req.destroy(new Error('PSK request timed out')));
+    // A hung LS deliberately consumes the full server health budget before
+    // the TLS reply. Allow a separate transport watchdog for that endpoint.
+    const transportMs = 5_000;
+    req.setTimeout(transportMs + (url === '/health' ? 4_500 : 0), () => req.destroy(new Error('PSK request timed out')));
     req.on('error', err => {
       if (responseStarted && (err.code === 'EPIPE' || err.code === 'ECONNRESET')) return;
       reject(err);
@@ -890,8 +893,8 @@ test('runAntigravityHostSidecar exits 0 and removes antigravity-host.json cleanl
   });
 
   // Wait until the child host has published antigravity-host.json.
-  const deadline = Date.now() + 5000;
-  while (!fs.existsSync(hostFile) && Date.now() < deadline) await delay(20);
+  const deadline = Date.now() + 15_000;
+  while (!fs.existsSync(hostFile) && child.exitCode === null && Date.now() < deadline) await delay(20);
   assert.equal(fs.existsSync(hostFile), true, 'child host should publish antigravity-host.json');
 
   // Close the read end of the child's stderr pipe so subsequent stderr.write triggers async EPIPE!
@@ -1030,6 +1033,7 @@ test('Antigravity host coalesces concurrent /list requests into one LS RPC and k
       if (req.url === '/product.v1.ConversationService/ListConversations') {
         listCalls++;
         await listGate;
+        if (res.destroyed || res.writableEnded) return;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           conversations: [
@@ -1044,7 +1048,10 @@ test('Antigravity host coalesces concurrent /list requests into one LS RPC and k
     });
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
+  t.after(() => {
+    releaseList();
+    return new Promise(resolve => server.close(resolve));
+  });
   const lsAddress = `127.0.0.1:${server.address().port}`;
 
   const host = await startAntigravityHostServer({
@@ -1052,6 +1059,7 @@ test('Antigravity host coalesces concurrent /list requests into one LS RPC and k
     lsAddress,
     csrfToken,
     binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+    env: {},
   });
   t.after(() => host.close());
 
@@ -1162,8 +1170,7 @@ test('Wave 1B: resolveAntigravityTarget + sendToAntigravity(preferredHost) skips
           res.end(JSON.stringify({ conversation: found }));
           return;
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ conversations: [...convs.values()] }));
+        res.writeHead(404).end('{"code":"unimplemented"}');
       });
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -1400,8 +1407,7 @@ test('Wave 2B: hung agy send and opaque CLI failure correlate caller (host_reque
         }));
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ conversations: [] }));
+      res.writeHead(404).end('{"code":"unimplemented"}');
     });
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -1422,7 +1428,8 @@ test('Wave 2B: hung agy send and opaque CLI failure correlate caller (host_reque
   const targetId = 'conv-hung-trace-1';
   const expectedTargetRef = hashRef('target', targetId);
 
-  // 1. Hung agy send timed out via CallDeadlineError -> both caller and ag_host flush correlated spans under default warn level!
+  // 1. Hung agy send timed out via CallDeadlineError -> resolves to delivery_unconfirmed (BRIDGE_DEADLINE)
+  //    and both caller and ag_host flush correlated spans under default warn level!
   let hungTrace;
   const ac = new AbortController();
   await assert.rejects(
@@ -1448,7 +1455,7 @@ test('Wave 2B: hung agy send and opaque CLI failure correlate caller (host_reque
       ac.abort(new CallDeadlineError());
       return await pending;
     }),
-    err => err.deliveryUnknown === true && err.reason === 'deadline',
+    err => err.reason === 'delivery_unconfirmed' && err.code === 'BRIDGE_DEADLINE' && err.deliveryUnknown === true,
   );
 
   // Give ag_host socket-close abort handler a moment to kill the hung child and flush diagnostics.
@@ -2194,4 +2201,1188 @@ test('v2.1.1: /health version mismatch detection, backgroundIndex backfill on ho
     livenessWarns.every(e => e.counts?.consecutive_timeouts >= 2),
     `first isolated transient timeout must stay debug (never warn); saw ${JSON.stringify(livenessWarns)}`,
   );
+});
+
+test('Direct Connect HTTP+JSON SendAgentMessage fast path, fallback matrix, strict errors, and post-write uncertainty', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `csrf-send-rpc-${crypto.randomUUID()}`;
+  const logFile = path.join(fixture.root, 'fastpath-cli.jsonl');
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+
+  let sendMode = 'ok';
+  let onSendBody = null;
+  const rpcLog = [];
+  const heldSockets = new Set();
+  const conversations = new Map([
+    ['conv-fast', { conversationId: 'conv-fast', annotations: { title: 'Fast Target', archived: false }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ['conv-archived', { conversationId: 'conv-archived', annotations: { title: 'Archived Target', archived: true }, state: { runState: 'RUN_STATE_IDLE' } }],
+  ]);
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? JSON.parse(raw) : {};
+      rpcLog.push({ url: req.url, headers: { ...req.headers }, body });
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        if (req.headers['x-antigravity-csrf-token'] !== csrfToken) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'unauthenticated' }));
+          return;
+        }
+        const found = conversations.get(body.conversationId);
+        if (!found) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'not_found' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversation: found }));
+        return;
+      }
+      if (req.url === '/exa.language_server_pb.LanguageServerService/SendAgentMessage') {
+        if (sendMode === 'ok') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{}');
+          return;
+        }
+        if (sendMode === '404') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end('{}');
+          return;
+        }
+        if (sendMode === '501') {
+          res.writeHead(501, { 'Content-Type': 'application/json' });
+          res.end('{}');
+          return;
+        }
+        if (sendMode === 'unimplemented') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'unimplemented' }));
+          return;
+        }
+        if (sendMode === '401') {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'unauthenticated' }));
+          return;
+        }
+        if (sendMode === '400') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'invalid_argument' }));
+          return;
+        }
+        if (sendMode === 'hang') {
+          heldSockets.add(req.socket);
+          req.socket.once('close', () => heldSockets.delete(req.socket));
+          onSendBody?.();
+          return;
+        }
+        if (sendMode === 'drop') {
+          req.socket.destroy();
+          return;
+        }
+      }
+      res.writeHead(404).end('{}');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const sock of heldSockets) sock.destroy();
+    return new Promise(resolve => server.close(resolve));
+  });
+  const lsAddress = `127.0.0.1:${server.address().port}`;
+
+  let cliSpawns = 0;
+  const spyExecFile = (cmd, args, opts, cb) => {
+    cliSpawns++;
+    const logLine = { cmd, args };
+    fs.appendFileSync(logFile, `${JSON.stringify(logLine)}\n`);
+    const recipientId = args.at(-2);
+    queueMicrotask(() => cb(null, JSON.stringify({ response: { sendMessage: { recipientId } } }), ''));
+    return { kill() {} };
+  };
+
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress,
+    csrfToken,
+    binary,
+    execFileImpl: spyExecFile,
+    env: { ...process.env, FAKE_ANTIGRAVITY_LOG_FILE: logFile, FAKE_ANTIGRAVITY_MODE: 'ok' },
+  });
+  t.after(() => host.close());
+
+  // 1. HTTP 200 {} succeeds via Connect RPC with 0 agy CLI spawns, after GetConversation precheck.
+  rpcLog.length = 0;
+  const fastResult = await sendToAntigravity({
+    stateDir: fixture.stateDir,
+    env: {},
+    conversationId: 'conv-fast',
+    title: 'Fast Title',
+    text: 'Hello over Connect RPC',
+  });
+  assert.equal(fastResult.status, 'submitted');
+  assert.equal(fastResult.method, 'connect_rpc');
+  assert.equal(fastResult.recipientId, 'conv-fast');
+  assert.equal(fastResult.targetStatus, 'idle');
+  assert.equal(cliSpawns, 0, 'SendAgentMessage 200 {} must spawn 0 CLI processes');
+  assert.deepEqual(rpcLog.map(entry => entry.url), [
+    '/product.v1.ConversationService/GetConversation',
+    '/exa.language_server_pb.LanguageServerService/SendAgentMessage',
+  ], 'GetConversation precheck must run immediately before SendAgentMessage');
+  assert.equal(rpcLog[1].headers['x-codeium-csrf-token'], csrfToken);
+  assert.equal(rpcLog[1].headers['connect-protocol-version'], '1');
+  assert.deepEqual(rpcLog[1].body, {
+    recipient: 'conv-fast',
+    content: 'Hello over Connect RPC',
+    displayTitle: 'Fast Title',
+  });
+
+  // Precheck still blocks missing/archived conversations BEFORE SendAgentMessage is called.
+  rpcLog.length = 0;
+  await assert.rejects(
+    sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-archived', text: 'nope' }),
+    err => err.reason === 'target_unavailable' && err.deliveryUnknown === false,
+  );
+  assert.deepEqual(rpcLog.map(entry => entry.url), ['/product.v1.ConversationService/GetConversation']);
+  assert.equal(cliSpawns, 0);
+
+  // 2. HTTP 404, 501, and Connect unimplemented transparently fall back to agy CLI.
+  for (const [idx, mode] of ['404', '501', 'unimplemented'].entries()) {
+    sendMode = mode;
+    const res = await sendToAntigravity({
+      stateDir: fixture.stateDir,
+      env: {},
+      conversationId: 'conv-fast',
+      title: `Fallback ${mode}`,
+      text: `Fallback body ${mode}`,
+    });
+    assert.equal(res.status, 'submitted', mode);
+    assert.equal(res.method, 'agentapi', mode);
+    assert.equal(cliSpawns, idx + 1, `mode ${mode} must fall back to CLI once`);
+  }
+
+  // 3. HTTP 401 fails access_denied WITHOUT CLI fallback.
+  const spawnsBefore401 = cliSpawns;
+  sendMode = '401';
+  await assert.rejects(
+    sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-fast', text: 'auth fail' }),
+    err => err.reason === 'access_denied' && err.deliveryUnknown === false,
+  );
+  assert.equal(cliSpawns, spawnsBefore401, 'HTTP 401 must never fall back to CLI');
+
+  // 4. HTTP 400 fails request_rejected WITHOUT CLI fallback.
+  sendMode = '400';
+  await assert.rejects(
+    sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-fast', text: 'bad req' }),
+    err => err.reason === 'request_rejected' && err.deliveryUnknown === false,
+  );
+  assert.equal(cliSpawns, spawnsBefore401, 'HTTP 400 must never fall back to CLI');
+
+  // 5. Post-write hang/timeout throws deliveryUnknown: true, delivery_unconfirmed and NEVER falls back to CLI.
+  sendMode = 'hang';
+  const ac = new AbortController();
+  const bodyArrived = new Promise(resolve => { onSendBody = resolve; });
+  const directPending = sendAntigravityMessageDirect({
+    lsAddress,
+    csrfToken,
+    conversationId: 'conv-fast',
+    title: 'Hung RPC',
+    text: 'may have arrived',
+    binary,
+    execFileImpl: spyExecFile,
+    signal: ac.signal,
+  });
+  await bodyArrived;
+  ac.abort(new CallDeadlineError());
+  await assert.rejects(
+    directPending,
+    err => err.deliveryUnknown === true && err.reason === 'delivery_unconfirmed' && err.code === 'BRIDGE_DEADLINE',
+  );
+  assert.equal(cliSpawns, spawnsBefore401, 'post-write hang/timeout must NEVER fall back to CLI');
+
+  // Post-write socket drop also throws deliveryUnknown: true, delivery_unconfirmed with 0 CLI fallback.
+  sendMode = 'drop';
+  await assert.rejects(
+    sendAntigravityMessageDirect({
+      lsAddress,
+      csrfToken,
+      conversationId: 'conv-fast',
+      title: 'Dropped RPC',
+      text: 'dropped after write',
+      binary,
+      execFileImpl: spyExecFile,
+    }),
+    err => err.deliveryUnknown === true && err.reason === 'delivery_unconfirmed',
+  );
+  assert.equal(cliSpawns, spawnsBefore401, 'post-write socket drop must NEVER fall back to CLI');
+});
+
+test('host_liveness: probeViaGetConversation probes NIL_UUID despite knownRootIds, sidecar skips busy ticks, and retries startup state_busy', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  const NIL_UUID = '00000000-0000-0000-0000-000000000000';
+  const activeRootId = '11111111-1111-4111-8111-111111111111';
+  const csrfToken = `csrf-liveness-${crypto.randomUUID()}`;
+
+  // 1. probeViaGetConversation always probes NIL_UUID even when knownRootIds has active conversations.
+  const probedIds = [];
+  let hangList = false;
+  let holdSend = false;
+  let releaseSend = null;
+  let notifySendStarted = null;
+  let countHealth = false;
+  let healthProbesWhileCounting = 0;
+  const timers = new Set();
+
+  const ls = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        probedIds.push(body.conversationId);
+        if (countHealth && body.conversationId === NIL_UUID) healthProbesWhileCounting++;
+        if (body.conversationId === activeRootId) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            conversation: {
+              id: activeRootId,
+              annotations: { title: 'Active Root' },
+              state: { runState: 'RUN_STATE_IDLE' },
+            },
+          }));
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'not_found' }));
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        if (countHealth) healthProbesWhileCounting++;
+        if (hangList) {
+          const timer = setTimeout(() => { if (!res.destroyed && !res.writableEnded) res.end('{}'); }, 30_000);
+          timer.unref?.();
+          timers.add(timer);
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversations: [] }));
+        return;
+      }
+      if (req.url === '/exa.language_server_pb.LanguageServerService/SendAgentMessage') {
+        if (holdSend) {
+          notifySendStarted?.();
+          notifySendStarted = null;
+          releaseSend = () => {
+            if (!res.destroyed && !res.writableEnded) {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end('{}');
+            }
+          };
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+      res.writeHead(404).end('{}');
+    });
+  });
+  await new Promise(resolve => ls.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    releaseSend?.();
+    for (const timer of timers) clearTimeout(timer);
+    return new Promise(resolve => ls.close(resolve));
+  });
+  const lsAddress = `127.0.0.1:${ls.address().port}`;
+
+  const listState = createAntigravityListState();
+  listState.recordKnownRoot(activeRootId);
+  listState.preferDiskIndexUntil = performance.now() + 60_000;
+  const directHealth = await probeAntigravityLsHealth({ lsAddress, csrfToken, listState });
+  assert.equal(directHealth, true);
+  assert.deepEqual(probedIds, [NIL_UUID], 'probeViaGetConversation must probe NIL_UUID even when knownRootIds is populated');
+
+  // Fallback path (ListConversations times out -> probeViaGetConversation) also probes NIL_UUID.
+  probedIds.length = 0;
+  hangList = true;
+  const fallbackState = createAntigravityListState();
+  fallbackState.recordKnownRoot(activeRootId);
+  const fallbackHealth = await probeAntigravityLsHealth({ lsAddress, csrfToken, listState: fallbackState, timeoutMs: 1_500 });
+  assert.equal(fallbackHealth, true);
+  assert.deepEqual(probedIds, [NIL_UUID]);
+  hangList = false;
+
+  // 2. host.isBusy() tracks active sends and antigravity-host.mjs skips liveness ticks while host.isBusy() is true.
+  const busyStateDir = path.join(fixture.root, 'busy-sidecar-state');
+  const stdin = new PassThrough();
+  const stderr = new PassThrough();
+  const sidecarDone = runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: busyStateDir,
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    },
+    argv: ['--exit-on-stdin-close'],
+    stdin,
+    stderr,
+    livenessIntervalMs: 40,
+    livenessTimeoutMs: 200,
+    livenessFailureLimit: 2,
+  });
+
+  const busyHostFile = path.join(busyStateDir, 'antigravity-host.json');
+  const waitReady = Date.now() + 5_000;
+  while (!fs.existsSync(busyHostFile) && Date.now() < waitReady) await delay(15);
+  assert.equal(fs.existsSync(busyHostFile), true);
+
+  // Confirm liveness ticks fire while idle.
+  countHealth = true;
+  healthProbesWhileCounting = 0;
+  const waitTick = Date.now() + 2_000;
+  while (healthProbesWhileCounting < 1 && Date.now() < waitTick) await delay(20);
+  assert.ok(healthProbesWhileCounting >= 1, 'liveness ticks should fire while host is idle');
+
+  // Start a held /send so host.isBusy() becomes true.
+  holdSend = true;
+  const sendStarted = new Promise(resolve => { notifySendStarted = resolve; });
+  const pendingSend = sendToAntigravity({
+    stateDir: busyStateDir,
+    env: {},
+    conversationId: activeRootId,
+    text: 'hold send busy',
+  });
+  await sendStarted;
+  // Allow any tick already mid-flight before activeSends++ to settle, then verify 0 new ticks for ~6 intervals.
+  await delay(50);
+  healthProbesWhileCounting = 0;
+  await delay(240);
+  assert.equal(healthProbesWhileCounting, 0, 'sidecar must skip liveness ticks while host.isBusy() is true');
+
+  // Complete the send -> host becomes idle -> liveness ticks resume.
+  releaseSend();
+  releaseSend = null;
+  holdSend = false;
+  const sent = await pendingSend;
+  assert.equal(sent.status, 'submitted');
+
+  const waitResumed = Date.now() + 2_000;
+  while (healthProbesWhileCounting < 1 && Date.now() < waitResumed) await delay(20);
+  assert.ok(healthProbesWhileCounting >= 1, 'liveness ticks must resume once host.isBusy() returns false');
+
+  stdin.end();
+  assert.equal(await sidecarDone, 0);
+
+  // 3. antigravity-host.mjs retries transient startup state_busy lock contention and starts cleanly once lock clears.
+  const retryStateDir = path.join(fixture.root, 'startup-retry-state');
+  fs.mkdirSync(retryStateDir, { recursive: true, mode: 0o700 });
+  const lockPath = path.join(retryStateDir, 'state.lock');
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'startup-contention-holder', createdAt: Date.now() }));
+  t.after(() => { try { fs.unlinkSync(lockPath); } catch {} });
+
+  const retryStdin = new PassThrough();
+  const retryStderr = new PassThrough();
+  const retryDone = runWithDiagContext({
+    stateDir: retryStateDir,
+    env: { MULTI_AGENT_BRIDGE_LOG: 'info' },
+    comp: 'ag_host',
+    op: 'host_start',
+    app: 'antigravity',
+  }, () => runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: retryStateDir,
+      MULTI_AGENT_BRIDGE_LOG: 'info',
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    },
+    argv: ['--exit-on-stdin-close'],
+    stdin: retryStdin,
+    stderr: retryStderr,
+    livenessIntervalMs: 5_000,
+  }));
+
+  // Wait until attempt 0 genuinely logs lock_busy (state_busy), then release state.lock so attempt 1 succeeds!
+  const retryHostFile = path.join(retryStateDir, 'antigravity-host.json');
+  const busyDeadline = Date.now() + 12_000;
+  let sawLockBusy = false;
+  while (Date.now() < busyDeadline) {
+    const events = readDiagnosticEvents({ stateDir: retryStateDir, limit: 50 });
+    if (events.some(ev => ev.comp === 'store' && ev.detail === 'lock_busy' && ev.reason === 'state_busy')) {
+      sawLockBusy = true;
+      break;
+    }
+    await delay(40);
+  }
+  assert.equal(sawLockBusy, true, 'attempt 0 must hit state_busy while state.lock is held');
+  assert.equal(fs.existsSync(retryHostFile), false, 'host file must not exist while state.lock blocked attempt 0');
+  fs.unlinkSync(lockPath);
+
+  const startDeadline = Date.now() + 8_000;
+  while (!fs.existsSync(retryHostFile) && Date.now() < startDeadline) await delay(25);
+  assert.equal(fs.existsSync(retryHostFile), true, 'sidecar must recover from transient state_busy and publish host');
+
+  const probedAfterRetry = await probeAntigravityHost({ stateDir: retryStateDir, env: {} });
+  assert.equal(probedAfterRetry.reachable, true);
+  assert.equal(probedAfterRetry.mode, 'host');
+
+  retryStdin.end();
+  assert.equal(await retryDone, 0);
+  const retryEvents = readDiagnosticEvents({ stateDir: retryStateDir, limit: 50 });
+  assert.ok(retryEvents.some(ev => ev.comp === 'ag_host' && ev.op === 'host_start' && ev.ok === true && ev.detail === 'started'));
+});
+
+test('R1-5/R1-7/R1-9/R1-10: busy-LS /health lsReason=route_unverified, startup retry cancellation, withStateLockAsync stateDir diagnostics, and doctor() access_denied/direct_unreachable', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  const csrfToken = `csrf-r1-host-${crypto.randomUUID()}`;
+
+  // 1. R1-5: Live host /health returns lsReason: 'route_unverified' on hung LS, probeAntigravityHost returns timeout + hostAlive: true,
+  //    and doctor() returns warning + wait/retry guidance (NOT stale-host restart!).
+  const heldResponses = [];
+  const hungLs = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => { heldResponses.push(res); });
+  });
+  await new Promise(resolve => hungLs.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const res of heldResponses) {
+      if (!res.destroyed && !res.writableEnded) res.destroy();
+    }
+    return new Promise(resolve => hungLs.close(resolve));
+  });
+  const hungAddr = `127.0.0.1:${hungLs.address().port}`;
+  const busyHost = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: hungAddr,
+    csrfToken,
+    binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+    env: {},
+  });
+  t.after(() => busyHost.close());
+
+  const published = JSON.parse(fs.readFileSync(path.join(fixture.stateDir, 'antigravity-host.json'), 'utf8'));
+  const rawHealth = await rawPskRequest({
+    port: busyHost.port,
+    identity: published.generation,
+    tokenHex: published.token,
+    generationHeader: published.generation,
+    url: '/health',
+  });
+  assert.equal(rawHealth.statusCode, 200);
+  assert.equal(rawHealth.json?.ok, true);
+  assert.equal(rawHealth.json?.lsReachable, false);
+  assert.equal(rawHealth.json?.lsReason, 'route_unverified');
+  assert.ok(heldResponses.length > 0, 'health must actually probe the unresponsive LS');
+
+  const busyProbe = await probeAntigravityHost({ stateDir: fixture.stateDir, env: {} });
+  assert.equal(busyProbe.reachable, false);
+  assert.equal(busyProbe.hostState, 'timeout');
+  assert.equal(busyProbe.hostAlive, true);
+  assert.equal(busyProbe.reason, 'route_unverified');
+  assert.equal(
+    busyProbe.detail,
+    'A registered Antigravity host is alive, but its Language Server did not answer the health probe in time.',
+  );
+
+  const busyDoctor = await antigravityProvider.doctor(
+    { signal: undefined },
+    { stateDir: fixture.stateDir, env: {} },
+    { who: { kind: 'antigravity', conversationId: 'ag-busy-1' } },
+  );
+  assert.equal(busyDoctor.checks.find(c => c.name === 'antigravity_host')?.status, 'warning');
+  assert.equal(busyDoctor.diagnosis?.reason, 'route_unverified');
+  assert.match(busyDoctor.diagnosis?.next_action ?? '', /busy under load/i);
+  assert.match(busyDoctor.diagnosis?.next_action ?? '', /no host restart is needed/i);
+  assert.doesNotMatch(busyDoctor.diagnosis?.next_action ?? '', /Stop the stale host process/i);
+  await busyHost.close();
+
+  // 2. R1-10: doctor() returns specific next_action for access_denied and direct + direct_unreachable.
+  const accessDeniedDoctor = await antigravityProvider.doctor(
+    { signal: undefined },
+    {
+      stateDir: fixture.stateDir,
+      env: {},
+      antigravity: {
+        probe: async () => ({
+          configured: true,
+          reachable: false,
+          mode: 'direct',
+          hostState: 'direct_unreachable',
+          binaryAvailable: true,
+          detail: 'Antigravity Language Server denied access (HTTP 401).',
+          reason: 'access_denied',
+        }),
+      },
+    },
+    { who: { kind: 'antigravity', conversationId: 'ag-auth-1' } },
+  );
+  assert.equal(accessDeniedDoctor.diagnosis?.reason, 'access_denied');
+  assert.match(accessDeniedDoctor.diagnosis?.next_action ?? '', /NODE_DEBUG/);
+  assert.match(accessDeniedDoctor.diagnosis?.next_action ?? '', /CSRF/i);
+
+  const directUnreachableDoctor = await antigravityProvider.doctor(
+    { signal: undefined },
+    {
+      stateDir: fixture.stateDir,
+      env: {},
+      antigravity: {
+        probe: async () => ({
+          configured: true,
+          reachable: false,
+          mode: 'direct',
+          hostState: 'direct_unreachable',
+          binaryAvailable: true,
+          detail: 'Antigravity Language Server is not reachable (ECONNREFUSED).',
+          reason: 'route_unavailable',
+        }),
+      },
+    },
+    { who: { kind: 'antigravity', conversationId: 'ag-direct-1' } },
+  );
+  assert.equal(directUnreachableDoctor.diagnosis?.reason, 'route_unavailable');
+  assert.match(directUnreachableDoctor.diagnosis?.next_action ?? '', /ANTIGRAVITY_LS_ADDRESS/);
+  assert.doesNotMatch(directUnreachableDoctor.diagnosis?.next_action ?? '', /^Start the Antigravity bridge host/);
+
+  // 3. R1-9: withStateLockAsync emits lock_busy diagnostics to stateDir even WITHOUT an outer ALS diag context!
+  const lockDiagDir = path.join(fixture.root, 'lock-diag-no-als');
+  fs.mkdirSync(lockDiagDir, { recursive: true, mode: 0o700 });
+  const lockFile = path.join(lockDiagDir, 'state.lock');
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, token: 'hold-no-als', createdAt: Date.now() }));
+  t.after(() => { try { fs.unlinkSync(lockFile); } catch {} });
+
+  const healthyLs = await mockLsServer(t, { csrfToken, conversations: new Map() });
+  const prevStateEnv = process.env.MULTI_AGENT_BRIDGE_STATE_DIR;
+  delete process.env.MULTI_AGENT_BRIDGE_STATE_DIR;
+  try {
+    await assert.rejects(
+      startAntigravityHostServer({
+        stateDir: lockDiagDir,
+        lsAddress: healthyLs.lsAddress,
+        csrfToken,
+        env: {},
+      }),
+      err => err.reason === 'state_busy',
+    );
+  } finally {
+    if (prevStateEnv !== undefined) process.env.MULTI_AGENT_BRIDGE_STATE_DIR = prevStateEnv;
+  }
+  const lockDiagEvents = readDiagnosticEvents({ stateDir: lockDiagDir, limit: 50 });
+  assert.ok(
+    lockDiagEvents.some(ev => ev.comp === 'store' && ev.phase === 'lock' && ev.detail === 'lock_busy' && ev.reason === 'state_busy'),
+    `expected lock_busy diagnostic written to stateDir without ALS context; saw ${JSON.stringify(lockDiagEvents)}`,
+  );
+
+  // 4. R1-7: Startup state_busy retry loop aborts immediately on --exit-on-stdin-close (and SIGINT) and returns 0 with 0 host file!
+  const abortStdin = new PassThrough();
+  const abortStderr = new PassThrough();
+  let abortErrText = '';
+  abortStderr.setEncoding('utf8').on('data', chunk => { abortErrText += chunk; });
+  const startedAt = Date.now();
+  const abortPromise = runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: lockDiagDir,
+      ANTIGRAVITY_LS_ADDRESS: healthyLs.lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    },
+    argv: ['--exit-on-stdin-close'],
+    stdin: abortStdin,
+    stderr: abortStderr,
+    livenessIntervalMs: 5_000,
+  });
+  await delay(120);
+  abortStdin.end();
+  const abortCode = await abortPromise;
+  const abortElapsed = Date.now() - startedAt;
+  assert.equal(abortCode, 0, `aborted startup must return 0 cleanly; stderr=${abortErrText}`);
+  assert.equal(abortErrText, '', 'aborted startup must not log start_failed error text');
+  assert.ok(abortElapsed < 3_000, `startup abort must cancel promptly instead of waiting 5s lock timeout (took ${abortElapsed}ms)`);
+  assert.equal(fs.existsSync(path.join(lockDiagDir, 'antigravity-host.json')), false);
+
+  // Also test SIGINT and SIGTERM aborts during startup lock contention.
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    const sigStartedAt = Date.now();
+    const sigStderr = new PassThrough();
+    const sigPromise = runAntigravityHostSidecar({
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: lockDiagDir,
+        ANTIGRAVITY_LS_ADDRESS: healthyLs.lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+      },
+      argv: [],
+      stdin: new PassThrough(),
+      stderr: sigStderr,
+      livenessIntervalMs: 5_000,
+    });
+    await delay(120);
+    process.emit(sig);
+    const sigCode = await sigPromise;
+    const sigElapsed = Date.now() - sigStartedAt;
+    assert.equal(sigCode, 0, `${sig} during startup retry must exit 0`);
+    assert.ok(sigElapsed < 3_000, `${sig} during startup retry must cancel promptly (took ${sigElapsed}ms)`);
+    assert.equal(fs.existsSync(path.join(lockDiagDir, 'antigravity-host.json')), false);
+  }
+});
+
+test('R2-1/R2-2/R2-3/R2-8/R2-9: sidecar --exit-on-stdin-close open-pipe exit, host /get isSubagent, preferredHost error priority, NODE_DEBUG facts-only & protocol_incompatible, and rounded host budget_ms', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  const sidecarScriptPath = fileURLToPath(new URL('../scripts/antigravity-host.mjs', import.meta.url));
+  const repairVerbRe = /\b(?:disable|unset|retry|restart|relaunch|open|run|install|start|stop|enable|check)\b/i;
+
+  // 1. R2-1: Real child process with --exit-on-stdin-close exits cleanly while parent keeps piped stdin OPEN!
+  const csrfR2 = `csrf-r2-1-${crypto.randomUUID()}`;
+  const lsR2 = await mockLsServer(t, {
+    csrfToken: csrfR2,
+    conversations: new Map([
+      ['conv-r2-root', { id: 'conv-r2-root', annotations: { title: 'Root' }, state: { runState: 'RUN_STATE_IDLE' } }],
+      ['conv-r2-sub', { id: 'conv-r2-sub', metadata: { parentConversationId: 'conv-r2-root' }, annotations: { title: 'Sub' }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ]),
+  });
+  const liveHost = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: lsR2.lsAddress,
+    csrfToken: csrfR2,
+    env: {},
+  });
+  t.after(() => liveHost.close());
+
+  const spawnWithOpenStdin = env => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [sidecarScriptPath, '--exit-on-stdin-close'], {
+      env: {
+        ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+        ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
+        ...env,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    // Keep cold process startup and the host deduplication probe separate
+    // from the exit deadline. The terminal diagnostic precedes stdin cleanup.
+    let alreadyRunning = false;
+    let reported = false;
+    let diagnostic = '';
+    child.stdout.resume();
+    const timedOut = () => {
+      try { child.kill(); } catch {}
+      reject(new Error(reported ? 'sidecar hung with open stdin' : 'sidecar did not finish startup'));
+    };
+    let timer = setTimeout(timedOut, 30_000);
+    child.stderr.setEncoding('utf8').on('data', chunk => {
+      diagnostic = (diagnostic + chunk).slice(-1024);
+      alreadyRunning ||= /already running/i.test(diagnostic);
+      if (!reported && (alreadyRunning || /failed to start/i.test(diagnostic))) {
+        reported = true;
+        clearTimeout(timer);
+        timer = setTimeout(timedOut, 6_000);
+      }
+    });
+    child.once('error', err => { clearTimeout(timer); reject(err); });
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      child.stdin.destroy();
+      resolve({ code, signal, alreadyRunning });
+    });
+    // Intentionally DO NOT call child.stdin.end()!
+  });
+
+  // 1a. dedup_existing with open piped stdin exits 0 promptly.
+  const dedupChild = await spawnWithOpenStdin({
+    MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+    ANTIGRAVITY_LS_ADDRESS: lsR2.lsAddress,
+    ANTIGRAVITY_CSRF_TOKEN: csrfR2,
+  });
+  assert.equal(dedupChild.code, 0, 'dedup_existing child must exit 0 with open stdin');
+  assert.equal(dedupChild.alreadyRunning, true);
+
+  // 1b. Startup error (non-loopback address) with open piped stdin exits 1 promptly.
+  const badStartChild = await spawnWithOpenStdin({
+    MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+    ANTIGRAVITY_LS_ADDRESS: 'evil.example.com:8080',
+    ANTIGRAVITY_CSRF_TOKEN: csrfR2,
+  });
+  assert.equal(badStartChild.code, 1, 'startup error child must exit 1 with open stdin');
+
+  // 1c. Unit spy confirms stdin.pause() and stdin.unref() are called in finally on dedup_existing, SIGTERM, and ls_unreachable.
+  const makeSpyStdin = () => {
+    const stream = new PassThrough();
+    let paused = 0;
+    let unrefed = 0;
+    const origPause = stream.pause.bind(stream);
+    stream.pause = () => { paused++; return origPause(); };
+    stream.unref = () => { unrefed++; return stream; };
+    return { stream, get paused() { return paused; }, get unrefed() { return unrefed; } };
+  };
+  const dedupSpy = makeSpyStdin();
+  assert.equal(
+    await runAntigravityHostSidecar({
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        ANTIGRAVITY_LS_ADDRESS: lsR2.lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: csrfR2,
+      },
+      argv: ['--exit-on-stdin-close'],
+      stdin: dedupSpy.stream,
+      stderr: new PassThrough(),
+      livenessIntervalMs: 0,
+    }),
+    0,
+  );
+  assert.ok(dedupSpy.paused >= 1 && dedupSpy.unrefed >= 1, 'dedup_existing must pause and unref stdin');
+
+  // Also confirm ls_unreachable and SIGTERM pause and unref stdin when --exit-on-stdin-close is set!
+  const unreachDir = path.join(fixture.root, 'r2-1-unreach');
+  fs.mkdirSync(unreachDir, { recursive: true, mode: 0o700 });
+  const deadLsServer = http.createServer((_req, res) => {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ code: 'unauthenticated' }));
+  });
+  await new Promise(resolve => deadLsServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => deadLsServer.close(resolve)));
+  const deadLsAddr = `127.0.0.1:${deadLsServer.address().port}`;
+  const unreachSpy = makeSpyStdin();
+  assert.equal(
+    await runAntigravityHostSidecar({
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: unreachDir,
+        ANTIGRAVITY_LS_ADDRESS: deadLsAddr,
+        ANTIGRAVITY_CSRF_TOKEN: 'tok-unreach-r2',
+      },
+      argv: ['--exit-on-stdin-close'],
+      stdin: unreachSpy.stream,
+      stderr: new PassThrough(),
+      livenessIntervalMs: 30,
+      livenessTimeoutMs: 500,
+      livenessFailureLimit: 2,
+    }),
+    0,
+  );
+  assert.ok(unreachSpy.paused >= 1 && unreachSpy.unrefed >= 1, 'ls_unreachable must pause and unref stdin');
+
+  const sigtermDir = path.join(fixture.root, 'r2-1-sigterm');
+  fs.mkdirSync(sigtermDir, { recursive: true, mode: 0o700 });
+  const sigtermSpy = makeSpyStdin();
+  const sigtermDone = runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: sigtermDir,
+      ANTIGRAVITY_LS_ADDRESS: lsR2.lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfR2,
+    },
+    argv: ['--exit-on-stdin-close'],
+    stdin: sigtermSpy.stream,
+    stderr: new PassThrough(),
+    livenessIntervalMs: 0,
+  });
+  const sigtermHostFile = path.join(sigtermDir, 'antigravity-host.json');
+  const waitSig = Date.now() + 5_000;
+  while (!fs.existsSync(sigtermHostFile) && Date.now() < waitSig) await delay(20);
+  assert.equal(fs.existsSync(sigtermHostFile), true);
+  process.emit('SIGTERM');
+  assert.equal(await sigtermDone, 0);
+  assert.ok(sigtermSpy.paused >= 1 && sigtermSpy.unrefed >= 1, 'SIGTERM must pause and unref stdin');
+
+  // 2. R2-2: host.mjs:/get preserves isSubagent: true for subagents and omits it for roots!
+  const subRecord = await getAntigravityConversation({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-r2-sub' });
+  assert.equal(subRecord.isSubagent, true);
+  const rootRecord = await getAntigravityConversation({ stateDir: fixture.stateDir, env: {}, conversationId: 'conv-r2-root' });
+  assert.equal('isSubagent' in rootRecord, false);
+
+  // 3. R2-9: requestAntigravityHost rounds fractional remainingMs(signal) to integer budget_ms in host_request span!
+  const hostCall = startCall({ deadlineMs: 4_321.4 });
+  t.after(() => hostCall.dispose());
+  await delay(15);
+  await runWithDiagContext({
+    stateDir: fixture.stateDir,
+    env: { MULTI_AGENT_BRIDGE_LOG: 'debug' },
+    comp: 'antigravity',
+    op: 'list_conversations',
+    app: 'antigravity',
+  }, () => listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 5, signal: hostCall.signal }));
+  const hostReqSpans = readDiagnosticEvents({ stateDir: fixture.stateDir, limit: 100 })
+    .filter(ev => ev.phase === 'host_request' && ev.transport === 'host');
+  assert.ok(hostReqSpans.length >= 1, 'expected host_request diagnostic span');
+  assert.ok(
+    hostReqSpans.every(ev => Number.isSafeInteger(ev.budget_ms) && ev.budget_ms > 0),
+    `host_request budget_ms must survive sanitizeEvent as positive int: ${JSON.stringify(hostReqSpans)}`,
+  );
+
+  // 4. R2-3: Multi-surface sendToAntigravity preserves preferredHost route_unavailable over other surface 404 (host-proxy AND direct-env)!
+  const multiDir = path.join(fixture.root, 'multi-surface-r2-3');
+  fs.mkdirSync(multiDir, { recursive: true, mode: 0o700 });
+  const lsA = await mockLsServer(t, {
+    csrfToken: 'tok-r2-a',
+    conversations: new Map([
+      ['conv-only-a', { id: 'conv-only-a', annotations: { title: 'Only A' }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ]),
+  });
+  const lsB = await mockLsServer(t, {
+    csrfToken: 'tok-r2-b',
+    conversations: new Map([
+      ['conv-only-b', { id: 'conv-only-b', annotations: { title: 'Only B' }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ]),
+  });
+  const lsC = await mockLsServer(t, {
+    csrfToken: 'tok-r2-c',
+    conversations: new Map([
+      ['conv-only-c', { id: 'conv-only-c', annotations: { title: 'Only C' }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ]),
+  });
+  const hostA = await startAntigravityHostServer({ stateDir: multiDir, lsAddress: lsA.lsAddress, csrfToken: 'tok-r2-a', env: {} });
+  t.after(() => hostA.close());
+  const hostB = await startAntigravityHostServer({ stateDir: multiDir, lsAddress: lsB.lsAddress, csrfToken: 'tok-r2-b', env: {} });
+  t.after(() => hostB.close());
+
+  const resolvedA = await resolveAntigravityTarget({ stateDir: multiDir, env: {}, conversationId: 'conv-only-a' });
+  assert.equal(resolvedA.host?.generation, hostA.generation);
+  // Kill hostA pre-write while hostB (other surface returning 404) stays live.
+  await hostA.close();
+
+  // 4a. Host-proxy mode (no direct env): hostB returns 404 -> must throw failedPreferredError (route_unavailable), NOT target_unavailable!
+  await assert.rejects(
+    sendToAntigravity({
+      stateDir: multiDir,
+      env: {},
+      conversationId: 'conv-only-a',
+      text: 'msg after hostA died',
+      preferredHost: resolvedA.host,
+    }),
+    err => err.reason === 'route_unavailable' && err.unreachableHost === true && err.deliveryUnknown !== true,
+    'host-proxy failover must surface preferredHost route_unavailable over unrelated hostB 404',
+  );
+
+  // 4b. Direct-env mode (direct LS is Surface B returning 404, hostB matches direct lsKey so otherGroups is empty):
+  //     must throw failedPreferredError (route_unavailable), NOT directError (target_unavailable)!
+  const directEnvB = { ANTIGRAVITY_LS_ADDRESS: lsB.lsAddress, ANTIGRAVITY_CSRF_TOKEN: 'tok-r2-b' };
+  await assert.rejects(
+    sendToAntigravity({
+      stateDir: multiDir,
+      env: directEnvB,
+      conversationId: 'conv-only-a',
+      text: 'msg after hostA died (direct env, empty otherGroups)',
+      preferredHost: resolvedA.host,
+    }),
+    err => err.reason === 'route_unavailable' && err.unreachableHost === true && err.deliveryUnknown !== true,
+    'direct-env failover with empty otherGroups must surface preferredHost route_unavailable over direct 404',
+  );
+
+  // 4c. Direct-env mode with another live surface hostC returning 404:
+  //     must STILL throw failedPreferredError (route_unavailable), NOT target_unavailable!
+  const hostC = await startAntigravityHostServer({ stateDir: multiDir, lsAddress: lsC.lsAddress, csrfToken: 'tok-r2-c', env: {} });
+  t.after(() => hostC.close());
+  await assert.rejects(
+    sendToAntigravity({
+      stateDir: multiDir,
+      env: directEnvB,
+      conversationId: 'conv-only-a',
+      text: 'msg after hostA died (direct env + hostC 404)',
+      preferredHost: resolvedA.host,
+    }),
+    err => err.reason === 'route_unavailable' && err.unreachableHost === true && err.deliveryUnknown !== true,
+    'direct-env failover with unrelated hostC 404 must surface preferredHost route_unavailable',
+  );
+
+  // 5. R2-8a: Unsafe NODE_DEBUG emits facts-only check.detail (zero repair verbs) in BOTH direct and host modes!
+  const prevNodeDebug = process.env.NODE_DEBUG;
+  try {
+    process.env.NODE_DEBUG = 'http';
+    const directDebugProbe = await probeAntigravityHost({
+      stateDir: fixture.stateDir,
+      env: { ANTIGRAVITY_LS_ADDRESS: lsR2.lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfR2 },
+    });
+    assert.equal(directDebugProbe.reachable, false);
+    assert.equal(directDebugProbe.reason, 'access_denied');
+    assert.doesNotMatch(directDebugProbe.detail, repairVerbRe, `direct NODE_DEBUG probe.detail must be facts-only: ${directDebugProbe.detail}`);
+
+    const directDebugDoc = await antigravityProvider.doctor(
+      { signal: undefined },
+      { stateDir: fixture.stateDir, env: { ANTIGRAVITY_LS_ADDRESS: lsR2.lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfR2 } },
+      { who: { kind: 'antigravity', conversationId: 'conv-r2-root' } },
+    );
+    const directDebugCheck = directDebugDoc.checks.find(c => c.name === 'antigravity_host');
+    assert.equal(directDebugCheck?.reason, 'access_denied');
+    assert.doesNotMatch(directDebugCheck?.detail ?? '', repairVerbRe, `direct NODE_DEBUG check.detail must be facts-only: ${directDebugCheck?.detail}`);
+    assert.match(directDebugDoc.diagnosis?.next_action ?? '', /Unset NODE_DEBUG/i);
+
+    const hostDebugProbe = await probeAntigravityHost({ stateDir: fixture.stateDir, env: {} });
+    assert.equal(hostDebugProbe.reachable, false);
+    assert.equal(hostDebugProbe.reason, 'access_denied');
+    assert.doesNotMatch(hostDebugProbe.detail, repairVerbRe, `host NODE_DEBUG probe.detail must be facts-only: ${hostDebugProbe.detail}`);
+
+    const hostDebugDoc = await antigravityProvider.doctor(
+      { signal: undefined },
+      { stateDir: fixture.stateDir, env: {} },
+      { who: { kind: 'antigravity', conversationId: 'conv-r2-root' } },
+    );
+    const hostDebugCheck = hostDebugDoc.checks.find(c => c.name === 'antigravity_host');
+    assert.equal(hostDebugCheck?.reason, 'access_denied');
+    assert.doesNotMatch(hostDebugCheck?.detail ?? '', repairVerbRe, `host NODE_DEBUG check.detail must be facts-only: ${hostDebugCheck?.detail}`);
+    assert.match(hostDebugDoc.diagnosis?.next_action ?? '', /Unset NODE_DEBUG/i);
+  } finally {
+    if (prevNodeDebug === undefined) delete process.env.NODE_DEBUG;
+    else process.env.NODE_DEBUG = prevNodeDebug;
+  }
+
+  // 6. R2-8b: fallbackHealth.lsReason === 'protocol_incompatible' propagates to probeAntigravityHost and doctor()!
+  const protoDir = path.join(fixture.root, 'proto-incompat-r2-8');
+  fs.mkdirSync(protoDir, { recursive: true, mode: 0o700 });
+  const badProtoSockets = new Set();
+  const badProtoServer = http.createServer((_req, res) => {
+    res.writeHead(404, { 'Content-Type': 'text/html' });
+    res.end('<html>Not Found</html>');
+  });
+  badProtoServer.on('connection', socket => {
+    badProtoSockets.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => badProtoSockets.delete(socket));
+  });
+  await new Promise(resolve => badProtoServer.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    for (const socket of badProtoSockets) socket.destroy();
+    if (badProtoServer.listening) await new Promise(resolve => badProtoServer.close(resolve));
+  });
+  const badProtoAddr = `127.0.0.1:${badProtoServer.address().port}`;
+  const protoHost = await startAntigravityHostServer({
+    stateDir: protoDir,
+    lsAddress: badProtoAddr,
+    csrfToken: 'tok-proto-r2',
+    binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+    env: {},
+  });
+  t.after(() => protoHost.close());
+
+  const protoProbe = await probeAntigravityHost({ stateDir: protoDir, env: {} });
+  assert.equal(protoProbe.reachable, false);
+  assert.equal(protoProbe.hostState, 'protocol_incompatible');
+  assert.equal(protoProbe.hostAlive, true);
+  assert.equal(protoProbe.reason, 'protocol_incompatible');
+  assert.doesNotMatch(protoProbe.detail, repairVerbRe, `protocol_incompatible detail must be facts-only: ${protoProbe.detail}`);
+
+  const protoDoc = await antigravityProvider.doctor(
+    { signal: undefined },
+    { stateDir: protoDir, env: {} },
+    { who: { kind: 'antigravity', conversationId: 'conv-r2-root' } },
+  );
+  const protoCheck = protoDoc.checks.find(c => c.name === 'antigravity_host');
+  assert.equal(protoCheck?.status, 'fail');
+  assert.equal(protoCheck?.reason, 'protocol_incompatible');
+  assert.doesNotMatch(protoCheck?.detail ?? '', repairVerbRe);
+  assert.equal(protoDoc.diagnosis?.reason, 'protocol_incompatible');
+  assert.match(protoDoc.diagnosis?.next_action ?? '', /incompatible protocol response/i);
+  assert.doesNotMatch(protoDoc.diagnosis?.next_action ?? '', /CSRF token is stale/i);
+
+  // Direct mode protocol_incompatible also gets the matching doctor branch!
+  const directProtoProbe = await probeAntigravityHost({
+    stateDir: protoDir,
+    env: { ANTIGRAVITY_LS_ADDRESS: badProtoAddr, ANTIGRAVITY_CSRF_TOKEN: 'tok-proto-r2' },
+  });
+  assert.equal(directProtoProbe.hostState, 'protocol_incompatible');
+  assert.equal(directProtoProbe.reason, 'protocol_incompatible');
+  const directProtoDoc = await antigravityProvider.doctor(
+    { signal: undefined },
+    { stateDir: protoDir, env: { ANTIGRAVITY_LS_ADDRESS: badProtoAddr, ANTIGRAVITY_CSRF_TOKEN: 'tok-proto-r2' } },
+    { who: { kind: 'antigravity', conversationId: 'conv-r2-root' } },
+  );
+  assert.equal(directProtoDoc.diagnosis?.reason, 'protocol_incompatible');
+  assert.match(directProtoDoc.diagnosis?.next_action ?? '', /ANTIGRAVITY_LS_ADDRESS/i);
+});
+
+test('Antigravity sidecar startup keeps raw filesystem errors out of stderr', async t => {
+  const { stateDir } = await nativeFixture(t);
+  fs.mkdirSync(stateDir, { mode: 0o700 });
+  const original = fs.lstatSync;
+  const marker = 'private-registry-detail';
+  t.mock.method(fs, 'lstatSync', (file, options) => {
+    if (path.basename(String(file)) === 'antigravity-host.json') {
+      throw Object.assign(new Error(marker), { code: 'EIO' });
+    }
+    return original(file, options);
+  });
+  const stderr = new PassThrough();
+  const code = await runAntigravityHostSidecar({
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: stateDir,
+      MULTI_AGENT_BRIDGE_LOG: 'off',
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:23456',
+      ANTIGRAVITY_CSRF_TOKEN: 'test',
+    },
+    stderr, argv: [],
+  });
+  assert.equal(code, 1);
+  const text = stderr.read().toString();
+  assert.match(text, /failed to start/i);
+  assert.equal(text.includes(marker), false);
+});
+
+test('Antigravity host rejects ambiguous or mismatched confirmations after a write', async t => {
+  let payload;
+  t.mock.method(https, 'request', (_options, onResponse) => {
+    const request = new PassThrough();
+    request.once('finish', () => {
+      const response = new PassThrough();
+      response.statusCode = 200;
+      onResponse(response);
+      response.end(JSON.stringify(payload));
+    });
+    queueMicrotask(() => {
+      const socket = new PassThrough();
+      request.emit('socket', socket);
+      socket.emit('secureConnect');
+    });
+    return request;
+  });
+  const preferredHost = { pid: process.pid, generation: crypto.randomUUID(), token: '0'.repeat(32), port: 1 };
+  for (payload of [{}, { ok: true }, { ok: true, result: { status: 'submitted', recipientId: 'other' } }]) {
+    await assert.rejects(sendToAntigravity({ preferredHost, conversationId: 'target', text: 'once', env: {} }),
+      error => error.reason === 'delivery_unconfirmed' && error.deliveryUnknown === true);
+  }
+});
+
+test('R3-2/R3-4: probeAntigravityHost propagates /health lsReason access_denied with host-mode doctor guidance, and sidecar handles Windows case-insensitive env keys', async t => {
+  const fixture = await nativeFixture(t);
+  const repairVerbRe = /\b(?:unset|disable|restart|relaunch|stop|start|install|update|check|retry|run|enable)\b/i;
+
+  // 1. R3-2: Live host whose LS denies access (HTTP 401) -> probeAntigravityHost returns access_denied (not route_unavailable!)
+  //    and antigravityProvider.doctor() branches host vs direct next_action.
+  const lsAuth = await mockLsServer(t, { csrfToken: 'expected-csrf-r3-2', conversations: new Map() });
+  const authDir = path.join(fixture.root, 'auth-denied-r3-2');
+  fs.mkdirSync(authDir, { recursive: true, mode: 0o700 });
+  const authHost = await startAntigravityHostServer({
+    stateDir: authDir,
+    lsAddress: lsAuth.lsAddress,
+    csrfToken: 'stale-wrong-csrf-r3-2',
+    binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+    env: {},
+  });
+  t.after(() => authHost.close());
+
+  const hostDeniedProbe = await probeAntigravityHost({ stateDir: authDir, env: {} });
+  assert.equal(hostDeniedProbe.configured, true);
+  assert.equal(hostDeniedProbe.reachable, false);
+  assert.equal(hostDeniedProbe.mode, 'host');
+  assert.equal(hostDeniedProbe.hostState, 'access_denied');
+  assert.equal(hostDeniedProbe.hostAlive, true);
+  assert.equal(hostDeniedProbe.binaryAvailable, true);
+  assert.equal(hostDeniedProbe.reason, 'access_denied');
+  assert.equal(hostDeniedProbe.detail, 'A registered Antigravity host is alive, but its Language Server denied access.');
+  assert.doesNotMatch(hostDeniedProbe.detail, repairVerbRe, 'host access_denied detail must be facts-only');
+
+  const hostDeniedDoc = await antigravityProvider.doctor(
+    { signal: undefined },
+    { stateDir: authDir, env: {} },
+    { who: { kind: 'antigravity', conversationId: 'conv-r3-2' } },
+  );
+  const hostDeniedCheck = hostDeniedDoc.checks.find(c => c.name === 'antigravity_host');
+  assert.equal(hostDeniedCheck?.status, 'fail');
+  assert.equal(hostDeniedCheck?.reason, 'access_denied');
+  assert.doesNotMatch(hostDeniedCheck?.detail ?? '', repairVerbRe);
+  assert.equal(hostDeniedDoc.diagnosis?.reason, 'access_denied');
+  assert.match(hostDeniedDoc.diagnosis?.next_action ?? '', /Unset NODE_DEBUG and NODE_DEBUG_NATIVE/i);
+  assert.match(hostDeniedDoc.diagnosis?.next_action ?? '', /antigravity-host\.mjs/i);
+  assert.match(hostDeniedDoc.diagnosis?.next_action ?? '', /restart Antigravity App/i);
+
+  // Direct mode access_denied keeps direct-env next_action (without instructing to stop a host process).
+  const directDeniedProbe = await probeAntigravityHost({
+    stateDir: authDir,
+    env: { ANTIGRAVITY_LS_ADDRESS: lsAuth.lsAddress, ANTIGRAVITY_CSRF_TOKEN: 'wrong-direct-csrf' },
+  });
+  assert.equal(directDeniedProbe.mode, 'direct');
+  assert.equal(directDeniedProbe.hostState, 'access_denied');
+  assert.equal(directDeniedProbe.reason, 'access_denied');
+  const directDeniedDoc = await antigravityProvider.doctor(
+    { signal: undefined },
+    { stateDir: authDir, env: { ANTIGRAVITY_LS_ADDRESS: lsAuth.lsAddress, ANTIGRAVITY_CSRF_TOKEN: 'wrong-direct-csrf' } },
+    { who: { kind: 'antigravity', conversationId: 'conv-r3-2' } },
+  );
+  assert.equal(directDeniedDoc.diagnosis?.reason, 'access_denied');
+  assert.match(directDeniedDoc.diagnosis?.next_action ?? '', /Unset NODE_DEBUG and NODE_DEBUG_NATIVE/i);
+  assert.match(directDeniedDoc.diagnosis?.next_action ?? '', /ANTIGRAVITY_CSRF_TOKEN/i);
+  assert.doesNotMatch(directDeniedDoc.diagnosis?.next_action ?? '', /stop the stale host process/i);
+
+  // 2. R3-4: runAntigravityHostSidecar honors Windows last-key case-insensitive env lookup for LS vars and PINNED_SIDECAR_KEYS!
+  const winLsToken = 'csrf-win-case-r3-4';
+  const winLs = await mockLsServer(t, { csrfToken: winLsToken, conversations: new Map() });
+  const userStateDir = path.join(fixture.root, 'win-user-state');
+  const pinnedStateDir = path.join(fixture.root, 'win-pinned-state');
+  fs.mkdirSync(userStateDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(pinnedStateDir, { recursive: true, mode: 0o700 });
+  const stagedConfigPath = path.join(fixture.root, 'mcp-source-r3-4.json');
+  fs.writeFileSync(stagedConfigPath, JSON.stringify({
+    mcpServers: {
+      'multi-agent-bridge': {
+        env: {
+          MULTI_AGENT_BRIDGE_STATE_DIR: pinnedStateDir,
+          MULTI_AGENT_BRIDGE_LOG: 'error',
+        },
+      },
+    },
+  }));
+
+  const winStdin = new PassThrough();
+  const winStderr = new PassThrough();
+  const winSidecarDone = runAntigravityHostSidecar({
+    platform: 'win32',
+    configUrl: stagedConfigPath,
+    argv: ['--exit-on-stdin-close'],
+    stdin: winStdin,
+    stderr: winStderr,
+    livenessIntervalMs: 0,
+    env: {
+      // Earlier stale values shadowed by later different-case overrides (last-key wins on Windows).
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
+      antigravity_ls_address: winLs.lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: 'wrong-earlier-token',
+      AntiGravity_Csrf_Token: winLsToken,
+      // Lowercase user override MUST beat pinned MULTI_AGENT_BRIDGE_STATE_DIR and MULTI_AGENT_BRIDGE_LOG!
+      multi_agent_bridge_state_dir: userStateDir,
+      multi_agent_bridge_log: 'info',
+    },
+  });
+
+  const waitUntil = Date.now() + 5_000;
+  let registered = [];
+  while (Date.now() < waitUntil) {
+    registered = await getAntigravityHosts({ stateDir: userStateDir });
+    if (registered.length > 0) break;
+    await delay(25);
+  }
+  assert.equal(registered.length, 1, 'sidecar must register in lowercase multi_agent_bridge_state_dir override');
+  assert.equal((await getAntigravityHosts({ stateDir: pinnedStateDir })).length, 0, 'pinned stateDir must not override lowercase env');
+  const userProbe = await probeAntigravityHost({ stateDir: userStateDir, env: {} });
+  assert.equal(userProbe.reachable, true, 'sidecar must authenticate using last-key case-variant LS address & CSRF token');
+
+  winStdin.end();
+  assert.equal(await winSidecarDone, 0);
+  const sidecarEvents = readDiagnosticEvents({ stateDir: userStateDir, limit: 20 });
+  assert.ok(
+    sidecarEvents.some(ev => ev.comp === 'ag_host' && ev.op === 'host_start' && ev.detail === 'started'),
+    'lowercase multi_agent_bridge_log=info override must beat pinned error level and write host_start event',
+  );
+
+  // When a case-variant key is explicitly empty (''), pinned fallback still applies under the canonical key.
+  const emptyVarStdin = new PassThrough();
+  const emptyVarStderr = new PassThrough();
+  const emptyVarDone = runAntigravityHostSidecar({
+    platform: 'win32',
+    configUrl: stagedConfigPath,
+    argv: ['--exit-on-stdin-close'],
+    stdin: emptyVarStdin,
+    stderr: emptyVarStderr,
+    livenessIntervalMs: 0,
+    env: {
+      antigravity_ls_address: winLs.lsAddress,
+      antigravity_csrf_token: winLsToken,
+      multi_agent_bridge_state_dir: '',
+    },
+  });
+  const waitPinnedUntil = Date.now() + 5_000;
+  let pinnedHosts = [];
+  while (Date.now() < waitPinnedUntil) {
+    pinnedHosts = await getAntigravityHosts({ stateDir: pinnedStateDir });
+    if (pinnedHosts.length > 0) break;
+    await delay(25);
+  }
+  assert.equal(pinnedHosts.length, 1, 'empty lowercase stateDir falls back to pinned MULTI_AGENT_BRIDGE_STATE_DIR');
+  emptyVarStdin.end();
+  assert.equal(await emptyVarDone, 0);
 });

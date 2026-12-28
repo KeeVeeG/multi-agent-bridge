@@ -17,6 +17,8 @@ import { executeBridgeTool, shouldReportTerminalUnavailable } from '../lib/bridg
 import { codexPeerContent, collaboratorNotice, quoted } from '../lib/peer-framing.mjs';
 import { FrameDecoder, encodeText, upgradeRequest } from '../lib/providers/codex/ws-jsonrpc.mjs';
 import { legacyEnvironmentWarnings } from '../lib/legacy-environment.mjs';
+import { canonicalLocalSocket } from '../lib/local-socket.mjs';
+import { scrubChildEnv } from '../lib/child-env.mjs';
 import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
 import { fakeDaemon } from './codex-daemon-helpers.mjs';
 import { sshFixture } from './ssh-helpers.mjs';
@@ -63,6 +65,58 @@ test('damaged daemon rows cannot look like a valid empty catalog; a system error
   assert.deepEqual([rows.map(row => [row.thread_id, row.status]), rows.damaged], [[['kept', 'idle']], 3]);
   await assert.rejects(sendToTerminalThread({ request: async () => ({ thread: { id: 'selected', status: { type: 'systemError' } } }) },
     { threadId: 'selected', text: 'hello' }), error => /system error/i.test(error.message) && !/not loaded/.test(error.message));
+});
+
+test('local IPC addresses must survive UTF-8 conversion without changing the endpoint', () => {
+  for (const [platform, root] of [['darwin', '/tmp/'], ['linux', '/tmp/'], ['win32', '\\\\.\\pipe\\']]) {
+    const invalid = root + 'test-\ud800';
+    const rewritten = Buffer.from(invalid).toString('utf8');
+    assert.notEqual(rewritten, invalid);
+    assert.equal(canonicalLocalSocket(rewritten, platform), rewritten);
+    assert.equal(canonicalLocalSocket(invalid, platform), null);
+  }
+});
+
+test('a child process cannot inherit the Claude messaging token under any key casing', () => {
+  assert.deepEqual(scrubChildEnv({
+    CLAUDE_CODE_MESSAGING_TOKEN: 'synthetic', Claude_Code_Messaging_Token: 'synthetic', OTHER: 'kept',
+  }), { OTHER: 'kept' });
+});
+
+test('Codex thread metadata cannot mask explicit Claude or Antigravity subagent markers', async t => {
+  const { stateDir } = await nativeFixture(t);
+  const env = { MULTI_AGENT_BRIDGE_LOG: 'off' };
+  for (const marker of [{ 'claudecode/agentId': 'child' }, { 'claudecode/parentToolUseId': 'parent' },
+    { 'antigravity.google/parent_conversation_id': 'parent' },
+    { 'x-antigravity-turn-metadata': { conversation_id: 'child', root_conversation_id: 'parent' } }]) {
+    const context = { stateDir, env, metadata: { thread_id: 'synthetic', ...marker } };
+    await assert.rejects(executeBridgeTool('list_deliveries', {}, context), { reason: 'access_denied' });
+    await assert.rejects(executeBridgeTool('send', { app: 'codex' }, context), { reason: 'access_denied' });
+  }
+});
+
+test('panel scans with different credentials never share the first caller’s catalog', async t => {
+  const { root, stateDir } = await nativeFixture(t);
+  const registryDir = path.join(root, 'registry');
+  fs.mkdirSync(registryDir);
+  let scans = 0;
+  const antigravity = {
+    async list() {
+      const id = 'synthetic-' + ++scans;
+      return { conversations: [{ conversation_id: id, title: id }] };
+    },
+  };
+  const scan = overrides => executeBridgeTool('bridge_panel', {}, {
+    stateDir, registryDir, antigravity, metadata: { thread_id: 'synthetic' },
+    env: { MULTI_AGENT_BRIDGE_LOG: 'off', CODEX_APP_TOOLS_PIPE_PATH: '\\\\.\\pipe\\synthetic', HOME: root, ...overrides },
+  });
+  const catalogs = await Promise.all([
+    scan({}), scan({ ANTIGRAVITY_CSRF_TOKEN: 'synthetic' }),
+    scan({ MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: 'synthetic' }),
+    scan({ OPENCODE_SERVER_PASSWORD: 'synthetic' }),
+    scan({ MULTI_AGENT_BRIDGE_OPENCODE_USERNAME: 'synthetic' }),
+  ]);
+  assert.equal(new Set(catalogs.map(result => result.sessions[0].session_id)).size, catalogs.length);
 });
 
 test('an unknown legacy setting has no invented successor (E13)', () => {

@@ -11,6 +11,7 @@ import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
 import { publishCodexHost } from '../lib/providers/codex/host.mjs';
 import { OPENCODE_META_KEY, STANDALONE_REPLY_HINT } from '../lib/providers/opencode/caller.mjs';
 import { deterministicPromptId } from '../lib/providers/opencode/client.mjs';
+import { opencodeProvider } from '../lib/providers/opencode/index.mjs';
 import { basicAuthHeader } from '../lib/providers/opencode/service.mjs';
 import { runMcpServer } from '../scripts/mcp.mjs';
 import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
@@ -563,6 +564,32 @@ test('security L9: OpenCode inheriting CODEX_APP_TOOLS_PIPE_PATH neither publish
   assert.equal(fs.existsSync(path.join(fixture.stateDir, 'codex-host.json')), false);
 });
 
+test('OpenCode delivery refuses to send when the verified service changes during reservation', async () => {
+  const route = { from: { kind: 'claude', id: 'sender' }, to: { kind: 'opencode', id: 'ses_main' } };
+  for (const change of [{ url: 'http://127.0.0.1:4097' }, { pid: 124 }, { version: '2.6.1' }]) {
+    let posts = 0;
+    const opencode = {
+      url: 'http://127.0.0.1:4096', pid: 123, version: '2.6.0', isAlive: () => true,
+      fetch: async (url, { method, body }) => {
+        if (url.endsWith('/api/info')) return Response.json({ pid: opencode.pid, version: opencode.version });
+        if (method === 'POST') {
+          posts++;
+          return Response.json({ data: { id: JSON.parse(body).id } });
+        }
+        return Response.json({ data: { id: route.to.id } });
+      },
+    };
+    await assert.rejects(opencodeProvider.deliver({
+      route, messageId: 'message', message: 'test', who: route.from, config: { env: {}, opencode },
+      commit(dispatch) {
+        Object.assign(opencode, change);
+        return dispatch();
+      },
+    }), error => error.reason === 'route_unverified' && error.deliveryUnknown === false);
+    assert.equal(posts, 0);
+  }
+});
+
 test('Wave 1C: OpenCode 429/409 busy returns retry=same_id without burning message_id, and restart ECONNREFUSED allows safe retry_failed', async t => {
   const fixture = await nativeFixture(t);
   const claude = await setupClaudeFixture(t, fixture.root, fixture.cwd);
@@ -667,4 +694,117 @@ test('Wave 1C: OpenCode 429/409 busy returns retry=same_id without burning messa
   assert.equal(retried.delivery.status, 'submitted');
   assert.equal(retried.delivery.accepted_into_queue, true);
   assert.equal(receivedPrompts.length, 1);
+});
+
+test('R2-C5#5: OpenCode doctor keeps opencode_service.detail strictly factual while diagnosis.next_action preserves repair guidance', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await setupClaudeFixture(t, fixture.root, fixture.cwd);
+
+  // 1. Missing registration (standalone): strips "Start OpenCode..." from detail, keeps in diagnosis.next_action.
+  const standaloneDoc = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    opencodeClient: true,
+    metadata: { [OPENCODE_META_KEY]: 'ses_fact_1' },
+    env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  });
+  const standaloneCheck = standaloneDoc.checks.find(c => c.name === 'opencode_service');
+  assert.equal(standaloneCheck.detail, 'No OpenCode v2 local service registration was found.');
+  assert.doesNotMatch(standaloneCheck.detail, /\bStart OpenCode\b/i);
+  assert.match(standaloneDoc.diagnosis?.next_action ?? '', /Start OpenCode v2/);
+
+  // 2. v1 404 server: strips "Upgrade to..." from detail, keeps in diagnosis.next_action.
+  const v1Server = await startOpenCodeServer(t, { v1Mode: true });
+  const v1Doc = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    opencodeClient: true,
+    metadata: { [OPENCODE_META_KEY]: 'ses_fact_1' },
+    env: { MULTI_AGENT_BRIDGE_OPENCODE_URL: v1Server.url, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  });
+  const v1Check = v1Doc.checks.find(c => c.name === 'opencode_service');
+  assert.equal(v1Check.detail, 'OpenCode v1 or an incompatible server responded on this address.');
+  assert.doesNotMatch(v1Check.detail, /\bUpgrade to\b/i);
+  assert.match(v1Doc.diagnosis?.next_action ?? '', /Upgrade to OpenCode v2/);
+
+  // 3. NODE_DEBUG=http: strips "disable NODE_DEBUG..." from detail, keeps in diagnosis.next_action.
+  const debugRes = await opencodeProvider.doctor(
+    {},
+    { env: { NODE_DEBUG: 'http' }, platform: process.platform, opencode: { binaryAvailable: true } },
+    { who: { kind: 'opencode', sessionId: 'ses_fact_1' } },
+  );
+  const debugCheck = debugRes.checks.find(c => c.name === 'opencode_service');
+  assert.equal(debugCheck.detail, 'Node debug tracing can expose OpenCode credentials and message text.');
+  assert.doesNotMatch(debugCheck.detail, /\b(?:disable|unset)\s+NODE_DEBUG\b/i);
+  assert.match(debugRes.diagnosis?.next_action ?? '', /NODE_DEBUG/);
+
+  // 4. Custom probe with "Unset NODE_DEBUG..." and 503 "; retry shortly." are both stripped to strictly factual details.
+  const unsetRes = await opencodeProvider.doctor(
+    {},
+    {
+      env: {},
+      platform: process.platform,
+      opencode: {
+        binaryAvailable: true,
+        probe: async () => ({
+          reachable: false,
+          reason: 'access_denied',
+          detail: 'Node debug tracing is enabled. Unset NODE_DEBUG and NODE_DEBUG_NATIVE before retrying.',
+        }),
+      },
+    },
+    { who: { kind: 'opencode', sessionId: 'ses_fact_1' } },
+  );
+  assert.equal(unsetRes.checks.find(c => c.name === 'opencode_service').detail, 'Node debug tracing is enabled.');
+  assert.match(unsetRes.diagnosis?.next_action ?? '', /NODE_DEBUG/);
+
+  const startingServer = await new Promise((resolve, reject) => {
+    const s = http.createServer((_req, res) => { res.writeHead(503); res.end('Starting'); });
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => { s.off('error', reject); resolve(s); });
+  });
+  t.after(() => new Promise(resolve => startingServer.close(resolve)));
+  const startingRes = await opencodeProvider.doctor(
+    {},
+    {
+      env: { MULTI_AGENT_BRIDGE_OPENCODE_URL: `http://127.0.0.1:${startingServer.address().port}` },
+      platform: process.platform,
+      opencode: { binaryAvailable: true, url: `http://127.0.0.1:${startingServer.address().port}` },
+    },
+    { who: { kind: 'opencode', sessionId: 'ses_fact_1' } },
+  );
+  const startingCheck = startingRes.checks.find(c => c.name === 'opencode_service');
+  assert.equal(startingCheck.detail, 'OpenCode service is still starting.');
+  assert.doesNotMatch(startingCheck.detail, /retry shortly/i);
+  assert.ok(startingRes.diagnosis?.next_action);
+});
+
+test('R2-C5#6: opencodeProvider.listPanelCatalog preserves consecutive spaces in cwd', async () => {
+  const spacedCwd = 'C:/work/my  spaced   repo';
+  const res = await opencodeProvider.listPanelCatalog({
+    config: {
+      env: {},
+      platform: process.platform,
+      opencode: {
+        async list() {
+          return {
+            conversations: [{
+              id: 'ses_panel_space',
+              title: 'Panel   Spaced\tTitle',
+              location: { directory: spacedCwd },
+              projectID: 'proj-panel',
+              time: { updated: 1765274400000 },
+            }],
+            nextCursor: null,
+          };
+        },
+      },
+    },
+    exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+  });
+  assert.equal(res.sessions.length, 1);
+  assert.equal(res.sessions[0].cwd, spacedCwd);
+  assert.equal(res.sessions[0].title, 'Panel Spaced Title');
 });

@@ -6,6 +6,7 @@
 // and cleans up its registration on SIGINT, SIGTERM, LS exit, or stdin EOF (--exit-on-stdin-close).
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { isLocalAbsolutePath } from '../lib/child-env.mjs';
 import { diagEvent, parseLogConfig } from '../lib/diagnostics.mjs';
@@ -28,8 +29,9 @@ const PINNED_SIDECAR_KEYS = [
 ];
 const LOG_CONFIG_RE = /^(off|error|warn|info|debug)(,stderr)?$/i;
 const DEFAULT_LIVENESS_INTERVAL_MS = 30_000;
-const DEFAULT_LIVENESS_TIMEOUT_MS = 6_000;
+const DEFAULT_LIVENESS_TIMEOUT_MS = 12_000;
 const DEFAULT_LIVENESS_FAILURE_LIMIT = 3;
+const STARTUP_STATE_BUSY_RETRIES = 5;
 
 function readPinnedSidecarEnv(configUrl = STAGED_MCP_CONFIG_URL) {
   const pinned = {};
@@ -103,24 +105,34 @@ function createStderrWriter(stderr) {
   };
 }
 
+function readEnvLast(env, name, platform = process.platform) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (platform !== 'win32') return Object.hasOwn(env, name) ? env[name] : undefined;
+  const upper = name.toUpperCase();
+  const match = Object.keys(env).findLast(key => key.toUpperCase() === upper);
+  return match !== undefined ? env[match] : undefined;
+}
+
 export async function runAntigravityHostSidecar({
   env = process.env,
   argv = process.argv.slice(2),
   stdin = process.stdin,
   stderr = process.stderr,
   configUrl = STAGED_MCP_CONFIG_URL,
+  platform = process.platform,
   livenessIntervalMs = DEFAULT_LIVENESS_INTERVAL_MS,
   livenessTimeoutMs = DEFAULT_LIVENESS_TIMEOUT_MS,
   livenessFailureLimit = DEFAULT_LIVENESS_FAILURE_LIMIT,
 } = {}) {
   const logError = createStderrWriter(stderr);
+  const exitOnStdinClose = argv.includes('--exit-on-stdin-close');
   try {
     if (hasUnsafeNodeDebug(env)) {
       logError.write(`Antigravity bridge host did not start: ${UNSAFE_NODE_DEBUG_ADVICE}\n`);
       return 1;
     }
-    const lsAddress = env.ANTIGRAVITY_LS_ADDRESS;
-    const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN;
+    const lsAddress = readEnvLast(env, 'ANTIGRAVITY_LS_ADDRESS', platform);
+    const csrfToken = readEnvLast(env, 'ANTIGRAVITY_CSRF_TOKEN', platform);
     if (!lsAddress || !csrfToken) {
       logError.write('Antigravity bridge host requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN in the environment.\n');
       return 1;
@@ -129,40 +141,145 @@ export async function runAntigravityHostSidecar({
     const effectiveEnv = { ...env };
     const pinned = readPinnedSidecarEnv(configUrl);
     for (const key of PINNED_SIDECAR_KEYS) {
-      if (!effectiveEnv[key] && pinned[key]) effectiveEnv[key] = pinned[key];
+      const existingValue = readEnvLast(effectiveEnv, key, platform);
+      if (platform === 'win32') {
+        const upper = key.toUpperCase();
+        for (const envKey of Object.keys(effectiveEnv)) {
+          if (envKey.toUpperCase() === upper) delete effectiveEnv[envKey];
+        }
+      }
+      const resolved = existingValue || pinned[key];
+      if (resolved) effectiveEnv[key] = resolved;
     }
 
     let stateDir;
     let host;
+    const startupController = new AbortController();
+    let startupStopDetail = null;
+    const abortStartup = detail => {
+      if (startupController.signal.aborted) return;
+      startupStopDetail = detail;
+      startupController.abort(new Error(`Antigravity bridge host startup cancelled (${detail}).`));
+    };
+    const onStartupSigint = () => abortStartup('sigint');
+    const onStartupSigterm = () => abortStartup('sigterm');
+    const onStartupStdinClose = () => abortStartup('stdin_eof');
+    let startupListenersAttached = false;
+    const detachStartupListeners = () => {
+      if (!startupListenersAttached) return;
+      startupListenersAttached = false;
+      process.off('SIGINT', onStartupSigint);
+      process.off('SIGTERM', onStartupSigterm);
+      if (exitOnStdinClose) {
+        stdin.off('end', onStartupStdinClose);
+        stdin.off('close', onStartupStdinClose);
+        stdin.off('error', onStartupStdinClose);
+      }
+    };
+
+    const reportExistingHost = existing => {
+      const existingBase = baseVersion(existing.version);
+      const versionMismatch = existingBase !== runtimeBaseVersion;
+      diagEvent({
+        comp: 'ag_host',
+        op: 'host_start',
+        app: 'antigravity',
+        ok: true,
+        detail: 'dedup_existing',
+        host_pid: existing.pid,
+        ...(versionMismatch ? { reason: 'version_mismatch', lvl: 'warn' } : {}),
+      }, { stateDir, env: effectiveEnv, stderr });
+      const versionNote = versionMismatch
+        ? ` Warning: the running host is ${existingBase ?? `older than ${runtimeBaseVersion}`}, while this script is ${runtimeBaseVersion}; stop pid ${existing.pid} and restart to upgrade.`
+        : '';
+      logError.write(`Antigravity bridge host is already running for this Language Server (pid ${existing.pid}, port ${existing.port}).${versionNote}\n`);
+      return 0;
+    };
+
+    const emitStartupCancelledStop = () => {
+      diagEvent({
+        comp: 'ag_host',
+        op: 'host_stop',
+        app: 'antigravity',
+        ok: true,
+        detail: startupStopDetail ?? 'sigterm',
+      }, { stateDir, env: effectiveEnv, stderr });
+    };
+
+    process.on('SIGINT', onStartupSigint);
+    process.on('SIGTERM', onStartupSigterm);
+    startupListenersAttached = true;
+    if (exitOnStdinClose) {
+      if (stdin.destroyed || stdin.readableEnded) {
+        abortStartup('stdin_eof');
+      } else {
+        stdin.on('end', onStartupStdinClose);
+        stdin.on('close', onStartupStdinClose);
+        stdin.on('error', onStartupStdinClose);
+        stdin.resume();
+      }
+    }
+
     try {
       stateDir = defaultStateDir({ env: effectiveEnv });
-      const existing = await findLiveAntigravityHostForLs({ stateDir, lsAddress, csrfToken });
-      if (existing) {
-        const existingBase = baseVersion(existing.version);
-        const versionMismatch = existingBase !== runtimeBaseVersion;
-        diagEvent({
-          comp: 'ag_host',
-          op: 'host_start',
-          app: 'antigravity',
-          ok: true,
-          detail: 'dedup_existing',
-          host_pid: existing.pid,
-          ...(versionMismatch ? { reason: 'version_mismatch', lvl: 'warn' } : {}),
-        }, { stateDir, env: effectiveEnv, stderr });
-        const versionNote = versionMismatch
-          ? ` Warning: the running host is ${existingBase ?? `older than ${runtimeBaseVersion}`}, while this script is ${runtimeBaseVersion}; stop pid ${existing.pid} and restart to upgrade.`
-          : '';
-        logError.write(`Antigravity bridge host is already running for this Language Server (pid ${existing.pid}, port ${existing.port}).${versionNote}\n`);
+      if (startupController.signal.aborted) {
+        detachStartupListeners();
+        emitStartupCancelledStop();
         return 0;
       }
-      host = await startAntigravityHostServer({
+      const existing = await findLiveAntigravityHostForLs({
         stateDir,
         lsAddress,
         csrfToken,
-        env: effectiveEnv,
-        unref: false,
-        backgroundIndex: true,
+        signal: startupController.signal,
       });
+      if (existing) {
+        detachStartupListeners();
+        return reportExistingHost(existing);
+      }
+      for (let attempt = 0; ; attempt++) {
+        if (startupController.signal.aborted) {
+          detachStartupListeners();
+          emitStartupCancelledStop();
+          return 0;
+        }
+        try {
+          host = await startAntigravityHostServer({
+            stateDir,
+            lsAddress,
+            csrfToken,
+            env: effectiveEnv,
+            signal: startupController.signal,
+            unref: false,
+            backgroundIndex: true,
+          });
+          break;
+        } catch (startError) {
+          if (startupController.signal.aborted) throw startError;
+          if (startError?.reason !== 'state_busy' || attempt >= STARTUP_STATE_BUSY_RETRIES) {
+            throw startError;
+          }
+          const baseMs = 250 + attempt * 150;
+          const jitteredMs = Math.max(250, Math.min(1000, Math.round(baseMs * (0.8 + Math.random() * 0.4))));
+          await delay(jitteredMs, undefined, { signal: startupController.signal });
+          const existingAfterRetry = await findLiveAntigravityHostForLs({
+            stateDir,
+            lsAddress,
+            csrfToken,
+            signal: startupController.signal,
+          });
+          if (existingAfterRetry) {
+            detachStartupListeners();
+            return reportExistingHost(existingAfterRetry);
+          }
+        }
+      }
+      if (startupController.signal.aborted) {
+        detachStartupListeners();
+        await Promise.resolve(host.close()).catch(() => {});
+        emitStartupCancelledStop();
+        return 0;
+      }
       diagEvent({
         comp: 'ag_host',
         op: 'host_start',
@@ -175,19 +292,28 @@ export async function runAntigravityHostSidecar({
         void Promise.resolve(host.warmList()).catch(() => {});
       }
     } catch (error) {
+      detachStartupListeners();
+      if (startupController.signal.aborted) {
+        if (host) await Promise.resolve(host.close()).catch(() => {});
+        emitStartupCancelledStop();
+        return 0;
+      }
+      const reason = reasonOf(error);
       diagEvent({
         comp: 'ag_host',
         op: 'host_start',
         app: 'antigravity',
         ok: false,
-        reason: reasonOf(error),
+        reason,
         detail: 'start_failed',
       }, { stateDir, env: effectiveEnv, stderr });
-      logError.write(`Antigravity bridge host failed to start: ${error instanceof Error ? error.message : 'unknown error'}\n`);
+      const advice = reason === 'invalid_argument'
+        ? 'Check ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN.'
+        : 'Check access to the shared bridge state directory and retry.';
+      logError.write(`Antigravity bridge host failed to start (${reason}). ${advice}\n`);
       return 1;
     }
 
-    const exitOnStdinClose = argv.includes('--exit-on-stdin-close');
     await new Promise(resolve => {
       let stopping = false;
       let probing = false;
@@ -231,6 +357,7 @@ export async function runAntigravityHostSidecar({
       if (Number.isFinite(livenessIntervalMs) && livenessIntervalMs > 0) {
         livenessTimer = setInterval(async () => {
           if (stopping || probing) return;
+          if (typeof host.isBusy === 'function' && host.isBusy()) return;
           probing = true;
           probeController = new AbortController();
           try {
@@ -267,7 +394,7 @@ export async function runAntigravityHostSidecar({
                 op: 'host_liveness',
                 app: 'antigravity',
                 ok: false,
-                lvl: consecutiveTimeouts >= 2 ? 'warn' : 'debug',
+                lvl: consecutiveTimeouts >= 3 ? 'warn' : 'debug',
                 reason,
                 counts: {
                   consecutive_failures: consecutiveFailures,
@@ -283,6 +410,8 @@ export async function runAntigravityHostSidecar({
         livenessTimer.unref?.();
       }
 
+      // Synchronously hand off from startup abort listeners to steady-state shutdown listeners.
+      detachStartupListeners();
       process.on('SIGINT', onSigint);
       process.on('SIGTERM', onSigterm);
       if (exitOnStdinClose) {
@@ -298,6 +427,10 @@ export async function runAntigravityHostSidecar({
     });
     return 0;
   } finally {
+    if (exitOnStdinClose) {
+      stdin?.pause?.();
+      stdin?.unref?.();
+    }
     logError.dispose();
   }
 }

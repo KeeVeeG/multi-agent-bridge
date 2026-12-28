@@ -89,7 +89,7 @@ function createCrossPlatformFakeBinary(dir, scriptPath) {
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'commonjs' }));
     fs.writeFileSync(
       path.join(dir, 'agentapi.js'),
-      `const { pathToFileURL } = require('node:url');\nimport(pathToFileURL(${JSON.stringify(scriptPath)}).href).catch(err => { console.error(err); process.exit(1); });\n`,
+      `const { pathToFileURL } = require('node:url');\nimport(pathToFileURL(${JSON.stringify(scriptPath)}).href).catch(() => { process.exit(1); });\n`,
     );
     const batPath = path.join(dir, 'agentapi.bat');
     fs.writeFileSync(batPath, `@echo off\r\n"${process.execPath}" agentapi %*\r\n`);
@@ -266,9 +266,7 @@ async function spawnSidecar(h, { lsAddress, csrfToken, fakeBin, cliLogFile }) {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
-  let stderr = '';
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-16_000); });
+  child.stderr.resume();
   const closed = new Promise(resolve => child.once('close', resolve));
   const stop = async ({ hard = false } = {}) => {
     if (child.exitCode !== null || child.signalCode !== null) return child.exitCode;
@@ -288,7 +286,7 @@ async function spawnSidecar(h, { lsAddress, csrfToken, fakeBin, cliLogFile }) {
   h.registerCleanup(() => stop());
 
   await waitFor(() => {
-    if (child.exitCode !== null) throw new Error(`Sidecar exited early (${child.exitCode}): ${stderr}`);
+    if (child.exitCode !== null) throw new Error(`Sidecar exited early (${child.exitCode})`);
     if (!fs.existsSync(hostFile)) return false;
     try {
       const parsed = JSON.parse(fs.readFileSync(hostFile, 'utf8'));
@@ -299,7 +297,7 @@ async function spawnSidecar(h, { lsAddress, csrfToken, fakeBin, cliLogFile }) {
     }
   }, { label: `sidecar pid=${child.pid} registration` });
 
-  return { child, pid: child.pid, stop, getStderr: () => stderr };
+  return { child, pid: child.pid, stop };
 }
 
 async function spawnMcpClient(h, {
@@ -323,7 +321,6 @@ async function spawnMcpClient(h, {
     windowsHide: true,
   });
   let buffer = '';
-  let stderr = '';
   let exited = false;
   let exitCode = null;
   const pending = new Map();
@@ -333,7 +330,7 @@ async function spawnMcpClient(h, {
       exitCode = code;
       for (const { reject, timer } of pending.values()) {
         clearTimeout(timer);
-        reject(new Error(`MCP process exited early (code ${code}): ${stderr}`));
+        reject(new Error(`MCP process exited early (code ${code})`));
       }
       pending.clear();
       resolve(code);
@@ -341,8 +338,7 @@ async function spawnMcpClient(h, {
   });
 
   child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-16_000); });
+  child.stderr.resume();
   child.stdout.on('data', chunk => {
     buffer += chunk;
     for (;;) {
@@ -363,11 +359,11 @@ async function spawnMcpClient(h, {
 
   let nextId = 1;
   const request = (method, params = {}) => new Promise((resolve, reject) => {
-    if (exited) return reject(new Error(`MCP process already exited (code ${exitCode}): ${stderr}`));
+    if (exited) return reject(new Error(`MCP process already exited (code ${exitCode})`));
     const id = nextId++;
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error(`MCP request ${method} timed out: ${stderr}`));
+      reject(new Error(`MCP request ${method} timed out`));
     }, 20_000);
     pending.set(id, { resolve, reject, timer });
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
@@ -390,11 +386,11 @@ async function spawnMcpClient(h, {
   let initReply = null;
   if (autoInit) {
     initReply = await request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo });
-    assert.equal(initReply.error, undefined, `initialize failed: ${JSON.stringify(initReply.error)}`);
+    assert.ok(initReply.error === undefined, 'MCP initialization failed');
     notify('notifications/initialized', {});
   }
 
-  return { pid: child.pid, request, notify, initReply, close, getStderr: () => stderr };
+  return { pid: child.pid, request, notify, initReply, close };
 }
 
 function runHookSubprocess(payload, { env, cwd = repoRoot, args = [] }) {
@@ -406,19 +402,17 @@ function runHookSubprocess(payload, { env, cwd = repoRoot, args = [] }) {
       windowsHide: true,
     });
     let stdout = '';
-    let stderr = '';
     const timer = setTimeout(() => {
       child.kill();
-      reject(new Error(`Hook subprocess timed out: ${stderr}`));
+      reject(new Error(`Hook subprocess timed out`));
     }, 15_000);
     child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
+    child.stderr.resume();
     child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
     child.on('error', err => { clearTimeout(timer); reject(err); });
     child.once('close', code => {
       clearTimeout(timer);
-      resolve({ code, stdout, stderr });
+      resolve({ code, stdout });
     });
     child.stdin.end(JSON.stringify(payload));
   });
@@ -444,7 +438,7 @@ async function fireCallMcpToolHook(h, {
       },
     },
   }, { env: cleanBaseEnv(h.root, { MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir }), args: ['--event=PreToolUse'] });
-  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.code, 0);
   assert.equal(res.stdout, '');
   return res;
 }
@@ -758,7 +752,7 @@ test('Scenario 2: 3 simultaneous parallel Antigravity conversations sharing one 
   for (const convId of [convA, convB, convC]) {
     for (const hookEventName of ['SessionStart', 'PreInvocation']) {
       const res = await runHookSubprocess({ hookEventName, conversationId: convId, cwd: h.cwd }, { env: hookEnv });
-      assert.equal(res.code, 0, res.stderr);
+      assert.equal(res.code, 0);
       assert.equal(res.stdout, '{}\n');
     }
   }
@@ -1188,7 +1182,7 @@ test('Scenario 6: Antigravity before sidecar is enabled handles pre-init server/
     capabilities: {},
     clientInfo: { name: 'antigravity-client', version: 'v1.0.0' },
   });
-  assert.equal(initReply.error, undefined, JSON.stringify(initReply.error));
+  assert.ok(initReply.error === undefined, 'MCP initialization failed');
   agMcp.notify('notifications/initialized', {});
 
   // 3. Outbound send({ app: 'claude' }) SUCCEEDS via PreToolUse (call_mcp_tool) hook without any sidecar!

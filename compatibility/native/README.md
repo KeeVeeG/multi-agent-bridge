@@ -31,7 +31,7 @@ See [docs/REFERENCE.md](docs/REFERENCE.md) for [Git marketplace install](docs/RE
 
 - **Claude Code:** run `/reload-plugins` (or fully quit and reopen Claude Desktop, including background instances).
 - **Codex:** fully quit and reopen Codex Desktop (not just its window), and restart Codex CLI sessions.
-- **Google Antigravity:** restart Antigravity (App, IDE, or `agy`). For inbound peer messaging and `list_conversations({ app: "antigravity" })`, in **Antigravity App** enable `"sidecars": { "multi-agent-bridge-host": { "enabled": true } }` in `~/.gemini/config/config.json` and restart; in **Antigravity IDE & CLI (`agy`)** (or App without the sidecar), start `node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs` as a background daemon from an Antigravity chat shell.
+- **Google Antigravity:** restart the App, IDE, or `agy`. For incoming messages and discovery, enable the separate global `multi-agent-bridge-host` sidecar in the App or start the host from an Antigravity chat shell. See [Antigravity setup](docs/REFERENCE.md#google-antigravity-setup).
 - **OpenCode:** quit and reopen OpenCode (TUI, Desktop, Web, or ACP), and run `opencode service restart` if the background service is running. Requires OpenCode v2 (`@opencode/cli` >= 2.0) running with its shared local service (not `--standalone`) for inbound messaging and discovery.
 
 ## Tools

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { DaemonUnavailableError, NOT_RUNNING_MESSAGE, TerminalNotLoadedError, openDaemon, queueTargetRefusal, queueToTerminalThread, readDaemonVersions } from '../lib/providers/codex/daemon.mjs';
-import { inquire, startCall } from '../lib/call-time.mjs';
+import { CallDeadlineError, inquire, startCall } from '../lib/call-time.mjs';
 import { codexProvider } from '../lib/providers/codex/index.mjs';
 import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { fakeDaemon, fakeQueue } from './codex-daemon-helpers.mjs';
@@ -35,13 +35,19 @@ test('a daemon that is not running is reported plainly, without the OS error, an
 });
 
 test('a missing Codex executable and the kill switch are reported as unavailable', async () => {
-  await assert.rejects(() => openDaemon({ env: { MULTI_AGENT_BRIDGE_DAEMON: '', MULTI_AGENT_BRIDGE_CODEX_BIN: '', PATH: '', LOCALAPPDATA: '' } }),
+  await assert.rejects(() => openDaemon({ env: { MULTI_AGENT_BRIDGE_DAEMON: '', MULTI_AGENT_BRIDGE_CODEX_BIN: '', PATH: '', LOCALAPPDATA: '', APPDATA: '' } }),
     error => error instanceof DaemonUnavailableError && /not found/.test(error.message));
   // A partial env must not lift the kill switch forced on the test process.
   await assert.rejects(() => openDaemon({ env: { PATH: process.env.PATH } }),
     error => error instanceof DaemonUnavailableError && /disabled/.test(error.message));
   await assert.rejects(() => openDaemon({ env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' } }),
     error => error instanceof DaemonUnavailableError && /disabled/.test(error.message));
+});
+
+test('Windows honors a mixed-case daemon opt-out before resolving either executable', { skip: process.platform !== 'win32' }, async () => {
+  const env = { MULTI_AGENT_BRIDGE_DAEMON: '', multi_agent_bridge_daemon: 'off', MULTI_AGENT_BRIDGE_CODEX_BIN: 'absent' };
+  await assert.rejects(openDaemon({ env }), /disabled/);
+  await assert.rejects(queueToTerminalThread({ env, threadId: randomUUID(), text: 'fixture' }), /disabled/);
 });
 
 test('the kill switch accepts the usual spellings of off, and nothing else disables terminal support', async () => {
@@ -51,7 +57,7 @@ test('the kill switch accepts the usual spellings of off, and nothing else disab
     assert.equal(await readDaemonVersions({ env: { MULTI_AGENT_BRIDGE_DAEMON: value } }), null);
   }
   for (const value of ['', 'on', 'offline']) {
-    await assert.rejects(() => openDaemon({ env: { MULTI_AGENT_BRIDGE_DAEMON: value, MULTI_AGENT_BRIDGE_CODEX_BIN: '', PATH: '', LOCALAPPDATA: '' } }),
+    await assert.rejects(() => openDaemon({ env: { MULTI_AGENT_BRIDGE_DAEMON: value, MULTI_AGENT_BRIDGE_CODEX_BIN: '', PATH: '', LOCALAPPDATA: '', APPDATA: '' } }),
       error => /not found/.test(error.message), JSON.stringify(value));
   }
 });
@@ -643,4 +649,70 @@ test('v2.1.1: Windows localized os error 10050/10054 suppresses optional daemon 
   assert.equal(mutatingEvents[0].wrote, true);
   assert.equal(mutatingEvents[0].reason, 'delivery_unconfirmed');
   assert.equal(mutatingEvents[0].detail, 'daemon_rpc_timeout');
+});
+
+test('R1-11: daemon openDaemon, request(), and queueToTerminalThread preserve BRIDGE_DEADLINE and BRIDGE_OUTPUT_BUSY', async t => {
+  const makeBusy = () => Object.assign(new Error('Bridge server output is busy.'), {
+    code: 'BRIDGE_OUTPUT_BUSY',
+    reason: 'server_busy',
+  });
+  const makeDeadline = () => new CallDeadlineError({ phase: 'route', elapsedMs: 300, deadlineMs: 30_000 });
+
+  // 1. Pre-aborted openDaemon and queueToTerminalThread preserve BRIDGE_DEADLINE and BRIDGE_OUTPUT_BUSY without starting a child.
+  const queueSetup = await fakeQueue(t, { mode: 'ok' });
+  for (const [label, reason, code, expectedReason] of [
+    ['deadline', makeDeadline(), 'BRIDGE_DEADLINE', 'deadline'],
+    ['busy', makeBusy(), 'BRIDGE_OUTPUT_BUSY', 'server_busy'],
+  ]) {
+    const ac = new AbortController();
+    ac.abort(reason);
+    await assert.rejects(
+      () => openDaemon({ command: process.execPath, args: ['-e', 'process.exit(1)'], signal: ac.signal }),
+      err => err.code === code && err.reason === expectedReason,
+      `openDaemon pre-aborted ${label}`,
+    );
+    await assert.rejects(
+      () => queueToTerminalThread({ threadId: QUEUE_TARGET_ID, text: 'x', signal: ac.signal, ...queueSetup.queue }),
+      err => err.code === code && err.reason === expectedReason && !err.deliveryUnknown,
+      `queueToTerminalThread pre-aborted ${label}`,
+    );
+  }
+  assert.equal(queueSetup.queueCalls().length, 0);
+
+  // 2. Mid-flight BRIDGE_OUTPUT_BUSY on hanging openDaemon preserves BRIDGE_OUTPUT_BUSY (not ABORT_ERR).
+  const hangOpen = await fakeDaemon(t, { silent: 'initialize' });
+  const openAc = new AbortController();
+  const openTimer = setTimeout(() => openAc.abort(makeBusy()), 80);
+  t.after(() => clearTimeout(openTimer));
+  await assert.rejects(
+    () => openDaemon({ ...hangOpen.daemon, signal: openAc.signal, timeoutMs: 5_000 }),
+    err => err.code === 'BRIDGE_OUTPUT_BUSY' && err.reason === 'server_busy',
+  );
+
+  // 3. Pre-aborted and mid-flight BRIDGE_OUTPUT_BUSY / BRIDGE_DEADLINE on connection.request() preserve code & reason.
+  const slowRpc = await fakeDaemon(t, { silent: 'thread/list' });
+  const conn = await openDaemon({ ...slowRpc.daemon });
+  t.after(() => conn.close());
+
+  const preBusy = new AbortController();
+  preBusy.abort(makeBusy());
+  await assert.rejects(
+    () => conn.request('thread/list', {}, { signal: preBusy.signal }),
+    err => err.code === 'BRIDGE_OUTPUT_BUSY' && err.reason === 'server_busy',
+  );
+
+  const preDeadline = new AbortController();
+  preDeadline.abort(makeDeadline());
+  await assert.rejects(
+    () => conn.request('thread/list', {}, { signal: preDeadline.signal }),
+    err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.deadlineMs === 30_000,
+  );
+
+  const midBusy = new AbortController();
+  const rpcTimer = setTimeout(() => midBusy.abort(makeBusy()), 80);
+  t.after(() => clearTimeout(rpcTimer));
+  await assert.rejects(
+    () => conn.request('thread/list', {}, { signal: midBusy.signal, timeoutMs: 5_000 }),
+    err => err.code === 'BRIDGE_OUTPUT_BUSY' && err.reason === 'server_busy',
+  );
 });

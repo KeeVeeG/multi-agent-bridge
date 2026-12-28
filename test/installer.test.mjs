@@ -654,3 +654,91 @@ test('failed Claude plugin installation does not grant send permission', t => {
   }), /Simulated Claude installation failure/);
   assert.equal(fs.existsSync(path.join(homeDir, '.claude', 'settings.json')), false);
 });
+
+test('primary staging finally and undoStage retry transient sharing errors when removing temporary stage', async t => {
+  const retryOption = process.platform === 'win32' ? undefined : { enabled: true, fileTimeoutMs: 500 };
+
+  // 1. prepareInstallation finally retries transient EBUSY/EPERM on temporary cleanup without masking the original error.
+  {
+    const { homeDir } = fixture(t);
+    const pluginsDir = path.join(homeDir, 'plugins');
+    const rename = fs.renameSync;
+    const remove = fs.rmSync;
+    let finallyRmFailures = 0;
+    const seenOpts = [];
+    fs.renameSync = (source, destination) => {
+      if (path.basename(String(source)).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        throw Object.assign(new Error('simulated primary stage publish failure'), { code: 'EXDEV' });
+      }
+      return rename(source, destination);
+    };
+    fs.rmSync = (target, opts) => {
+      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        seenOpts.push(opts);
+        if (finallyRmFailures < 2) {
+          finallyRmFailures++;
+          throw Object.assign(new Error('transient lock on primary temporary stage'), { code: finallyRmFailures === 1 ? 'EBUSY' : 'EPERM' });
+        }
+      }
+      return remove(target, opts);
+    };
+    try {
+      assert.throws(
+        () => prepareInstallation({ sourceRoot: root, homeDir, codex: false, claude: true, env: {}, liveUpgrade: retryOption }),
+        /simulated primary stage publish failure/,
+      );
+    } finally {
+      fs.renameSync = rename;
+      fs.rmSync = remove;
+    }
+    assert.equal(finallyRmFailures, 2);
+    assert.equal(seenOpts.length, 3);
+    assert.ok(seenOpts.every(opts => opts?.recursive === true && opts?.force === true));
+    assert.deepEqual(fs.readdirSync(pluginsDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), []);
+  }
+
+  // 2. Primary undoStage retries transient EPERM/EACCES on temporary cleanup and finishes rollback cleanly.
+  {
+    const { homeDir } = fixture(t);
+    const pluginsDir = path.join(homeDir, 'plugins');
+    const first = prepareInstallation({ sourceRoot: root, homeDir, codex: false, claude: true, env: {} });
+    const originalPackageJson = fs.readFileSync(path.join(first.destination, 'package.json'), 'utf8');
+    const remove = fs.rmSync;
+    let inRollback = false;
+    let undoRmFailures = 0;
+    const seenOpts = [];
+    fs.rmSync = (target, opts) => {
+      if (inRollback && path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        seenOpts.push(opts);
+        if (undoRmFailures < 2) {
+          undoRmFailures++;
+          throw Object.assign(new Error('transient lock on primary undoStage temporary'), { code: undoRmFailures === 1 ? 'EPERM' : 'EACCES' });
+        }
+      }
+      return remove(target, opts);
+    };
+    try {
+      await assert.rejects(
+        main(['--claude'], {
+          ...installationOptions(homeDir),
+          liveUpgrade: retryOption,
+          execute(app, args) {
+            if (app === 'claude' && args[1] === 'install') {
+              inRollback = true;
+              throw new Error('simulated claude install refusal for primary undoStage retry');
+            }
+            return '[]';
+          },
+        }),
+        error => /simulated claude install refusal for primary undoStage retry/.test(error.message) && !/Rollback could not finish/.test(error.message),
+      );
+    } finally {
+      fs.rmSync = remove;
+    }
+    assert.equal(undoRmFailures, 2);
+    assert.equal(seenOpts.length, 3);
+    assert.ok(seenOpts.every(opts => opts?.recursive === true && opts?.force === true));
+    assert.equal(fs.readFileSync(path.join(first.destination, 'package.json'), 'utf8'), originalPackageJson);
+    assert.deepEqual(fs.readdirSync(pluginsDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), []);
+  }
+});

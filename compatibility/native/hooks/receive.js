@@ -111,7 +111,7 @@ function renewWhileSubmitting($, run) {
 async function receive($, run, state) {
   if (state.submitting || run.stopped) return 500;
   if (run.closePending || !await permitsInbox($) || run.stopped) {
-    if (run.closePending && !run.stopped && !await connectInbox($, run)) return RETRY_MS;
+    if ((run.closePending || (run.reconnect && run.server)) && !run.stopped && !await connectInbox($, run)) return RETRY_MS;
     await closeInbox($, run, run.closePending ?? policyHandOff(run));
     return RETRY_MS;
   }
@@ -134,12 +134,15 @@ async function receive($, run, state) {
   run.unsubmittedId = item.id;
   run.legacyClaim = item.recoverable !== true;
   if (typeof item.text !== "string" || !item.text) throw new Error("Invalid bridge inbox item");
+  if (run.stopped) return RETRY_MS;
+  const allowed = await permitsInbox($);
+  // A chat can switch during the settings reads, before session.load reaches the mod.
   if (await $.session.id() !== run.sessionId || run.stopped) {
     try { if (run.server) await callInbox($, run, { action: "settle", id: item.id, accepted: false }); }
     finally { await closeInbox($, run); }
     return RETRY_MS;
   }
-  if (!await permitsInbox($) || run.stopped) {
+  if (!allowed) {
     await closeInbox($, run, policyHandOff(run));
     return RETRY_MS;
   }

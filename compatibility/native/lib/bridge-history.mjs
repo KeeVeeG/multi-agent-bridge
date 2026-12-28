@@ -168,7 +168,12 @@ function buildView(ledgerKey, owner, full, ownerLedger) {
     }
     const { from, to } = record.route;
     // Same-UUID remote deliveries and apparent routes stamped by a different ledger owner are not local history.
-    if (Object.hasOwn(from, 'host_id') || Object.hasOwn(to, 'host_id')) return;
+    if (Object.hasOwn(from, 'host_id') || Object.hasOwn(to, 'host_id')) {
+      // Real SSH rows use a host-specific key. A local key with a hosted body
+      // is damaged and must hold the local paging interval.
+      if (key.startsWith('route:' + routeHash(record.route) + ':')) damaged(key);
+      return;
+    }
     const toPeer = ownerLedger && from.kind === 'codex' && from.id === owner ? getPeerProvider(to.kind) : null;
     const isOutgoing = Boolean(toPeer && record.direction === toPeer.direction);
     let peerProvider = null;
@@ -211,7 +216,8 @@ function buildView(ledgerKey, owner, full, ownerLedger) {
         (isIncoming && (typeof to.id !== 'string' || !to.id.trim() || Buffer.byteLength(to.id) > 512 || /[\r\n\0]/.test(to.id)))) {
       damaged(key); return;
     }
-    if (typeof record.id !== 'string' || !idPattern.test(record.id) ||
+    if (Object.keys(record.route).length !== 2 || Object.keys(from).length !== 2 || Object.keys(to).length !== 2 ||
+        typeof record.id !== 'string' || !idPattern.test(record.id) ||
         typeof record.message !== 'string' || Buffer.byteLength(record.message) > 65536 ||
         !Number.isSafeInteger(record.createdAt) || record.createdAt < 0 || !statuses.has(record.status)) {
       damaged(key, record.route); return;

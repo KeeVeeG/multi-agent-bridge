@@ -1,9 +1,18 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import net from 'node:net';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
+import { CallDeadlineError, beforeWrite, callPhaseOf, inquire, setCallPhase, startCall, stopError } from '../lib/call-time.mjs';
+import { errorOutcome, sendErrorText } from '../lib/outcome.mjs';
+import { sanitizeSingleLine } from '../lib/peer-framing.mjs';
 import { sendToClaude } from '../lib/providers/claude/sessions.mjs';
+import { unconfirmedReply } from '../lib/providers/codex/daemon.mjs';
 import { MAX_CODEX_CHAT_LIMIT, listCodexTools, listCodexChats, sendToCodex } from '../lib/providers/codex/desktop.mjs';
-import { encodeFrame, mockPipe, messageTool } from './native-helpers.mjs';
+import { publishCodexHost } from '../lib/providers/codex/host.mjs';
+import { codexProvider } from '../lib/providers/codex/index.mjs';
+import { encodeFrame, mockPipe, messageTool, nativeFixture } from './native-helpers.mjs';
 
 function answer(socket, id, result) {
   socket.write(encodeFrame({ jsonrpc: '2.0', id, result }));
@@ -81,6 +90,105 @@ test('Codex adapter discovers the app tool and addresses only the selected task'
     jsonrpc: '2.0', id: 1, method: 'tools/call',
     params: { arguments: { threadId: 'paired-task', hostId: 'local', prompt: message }, callerSource: 'codex', callId: 'bridge-call', namespace: 'codex_app', threadId: 'bridge-context', tool: 'send_message_to_thread', turnId: 'bridge-turn' },
   });
+});
+
+async function desktopProbe(t, intercept) {
+  const { stateDir } = await nativeFixture(t);
+  const config = { stateDir, env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' } };
+  const calls = [];
+  const { pipePath } = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      const method = message.params?.tool ?? message.method;
+      calls.push(method);
+      if (intercept(method, message, socket)) return;
+      if (method === 'tools/list') {
+        answer(socket, message.id, { tools: [messageTool, { name: 'list_threads', namespace: 'codex_app' }] });
+      } else {
+        const contentItems = method === 'list_threads'
+          ? [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'target', kind: 'codex' }] }) }] : [];
+        answer(socket, message.id, { success: true, contentItems });
+      }
+    },
+  });
+  publishCodexHost({ stateDir, pipePath, threadId: 'context' });
+  const send = signal => codexProvider.deliver({
+    config, signal, target: { transport: 'desktop' }, route: { from: { kind: 'opencode', id: 'sender' }, to: { id: 'target' } },
+    who: { kind: 'opencode' }, messageId: randomUUID(), message: 'fixture',
+  });
+  return { calls, config, pipePath, send };
+}
+
+test('Desktop discovery never repeats a written RPC when its reply beats the timer but misses the deadline', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const { calls, config } = await desktopProbe(t, method => {
+    if (method === 'list_threads') now += 16_000;
+  });
+  const error = await codexProvider.list({}, {}, config).catch(reason => reason);
+  assert.deepEqual(calls, ['tools/list', 'list_threads']);
+  assert.equal(error.reason, 'route_unverified');
+  assert.match(error.message, /list_threads reply timeout/);
+});
+
+test('Desktop does not repeat an unsupported RPC method across contexts on one pipe', async t => {
+  const { calls, config, pipePath } = await desktopProbe(t, (method, { id }, socket) => {
+    if (method === 'list_threads') {
+      socket.write(encodeFrame({ jsonrpc: '2.0', id, error: { code: -32601, message: 'fixture' } }));
+      return true;
+    }
+  });
+  publishCodexHost({ stateDir: config.stateDir, pipePath, threadId: 'other-context' });
+  await assert.rejects(codexProvider.list({}, {}, config), { reason: 'protocol_incompatible' });
+  assert.deepEqual(calls, ['tools/list', 'list_threads']);
+});
+
+test('Desktop catalog refresh failure during doctor leaves a warm send available after a handler stall', async t => {
+  let stalled = false;
+  const { calls, config, send } = await desktopProbe(t, (method, { id }, socket) => {
+    if (stalled && method === 'tools/list') {
+      socket.write(encodeFrame({ jsonrpc: '2.0', id, error: { code: -32000, message: 'fixture' } }));
+      return true;
+    }
+  });
+  await codexProvider.list({}, {}, config);
+  stalled = true;
+  const report = await codexProvider.doctor({}, config);
+  assert.match(report.checks.find(check => check.name === 'codex_tools').detail, /-32000/);
+  await send();
+  assert.deepEqual(calls, ['tools/list', 'list_threads', 'tools/list', 'send_message_to_thread']);
+});
+
+test('Desktop output cancellation isolates post-write uncertainty and preserves the warm route', async t => {
+  const controller = new AbortController();
+  const busy = Object.assign(new Error('Output busy.'), { code: 'BRIDGE_OUTPUT_BUSY', reason: 'server_busy' });
+  const { calls, send } = await desktopProbe(t, method => {
+    if (method === 'send_message_to_thread' && !controller.signal.aborted) {
+      controller.abort(busy);
+      return true;
+    }
+  });
+  await assert.rejects(send(controller.signal), { code: 'BRIDGE_OUTPUT_BUSY', deliveryUnknown: true });
+  assert.equal(busy.deliveryUnknown, undefined);
+  assert.equal(busy.message, 'Output busy.');
+  await send();
+  assert.deepEqual(calls, ['tools/list', 'list_threads', 'send_message_to_thread', 'send_message_to_thread']);
+});
+
+test('Desktop discovery canonicalizes UUIDs before pinned deduplication and preserves opaque IDs', async t => {
+  const id = '01a13000-abcd-7000-8000-000000000001';
+  const pinnedIds = new Set();
+  const { pipePath } = await desktopProbe(t, (method, message, socket) => {
+    if (method === 'list_threads') {
+      const listing = { pinnedThreads: [{ id: id.toUpperCase(), kind: 'codex' }],
+        threads: [{ id, kind: 'codex' }, { id: 'CaseSensitive', kind: 'codex' }] };
+      answer(socket, message.id, { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(listing) }] });
+      return true;
+    }
+  });
+  const chats = await listCodexChats({ pipePath, contextThreadId: 'context', pinnedIds });
+  assert.deepEqual(chats.map(chat => chat.thread_id), [id, 'CaseSensitive']);
+  assert.deepEqual([...pinnedIds], [id]);
 });
 
 test('Codex adapter handles split frames and unrelated response IDs', async t => {
@@ -189,4 +297,497 @@ test('a generic app tool failure is not presented as a rejected task context (E0
   await assert.rejects(listCodexChats({ pipePath: pipe.pipePath, contextThreadId: 'deleted-task' }), error =>
     /could not complete the app tool request/.test(error.message) && !/rejected|removed|app tool request failed/.test(error.message) &&
     error.reason === 'internal_error');
+});
+
+test('CallDeadlineError and beforeWrite include active call phase across root and child inquiry signals', async t => {
+  const call = startCall({ deadlineMs: 30_000 });
+  t.after(() => call.dispose());
+  setCallPhase(call.signal, 'route');
+  assert.equal(callPhaseOf(call.signal), 'route');
+
+  const deadlineErr = new CallDeadlineError(call.signal);
+  assert.equal(deadlineErr.code, 'BRIDGE_DEADLINE');
+  assert.equal(deadlineErr.reason, 'deadline');
+  assert.equal(deadlineErr.phase, 'route');
+  assert.equal(typeof deadlineErr.elapsedMs, 'number');
+  assert.match(deadlineErr.message, /during route discovery \(elapsed \d+\.\d s\)\./);
+
+  // Child attempt signal inside inquire() shares phase tracking with its root call signal.
+  let childErr;
+  await inquire(async attempt => {
+    setCallPhase(attempt.signal, 'precheck');
+    assert.equal(callPhaseOf(attempt.signal), 'precheck');
+    assert.equal(callPhaseOf(call.signal), 'precheck');
+    childErr = new CallDeadlineError(attempt.signal);
+    return 'ok';
+  }, { signal: call.signal, attempts: 1, attemptMs: 5_000 });
+  assert.equal(childErr.phase, 'precheck');
+  assert.match(childErr.message, /during pre-write verification/);
+
+  // stopError preserves phase/elapsedMs when aborted with a CallDeadlineError.
+  const ac = new AbortController();
+  ac.abort(deadlineErr);
+  const mapped = stopError(ac.signal);
+  assert.equal(mapped.code, 'BRIDGE_DEADLINE');
+  assert.equal(mapped.phase, 'route');
+  assert.match(mapped.message, /during route discovery/);
+
+  // beforeWrite includes the active phase name when remaining time is below WRITE_RESERVE_MS.
+  const shortCall = startCall({ deadlineMs: 1_000 });
+  t.after(() => shortCall.dispose());
+  setCallPhase(shortCall.signal, 'dispatch');
+  assert.throws(
+    () => beforeWrite(shortCall.signal),
+    err => err.code === 'BRIDGE_DEADLINE' &&
+      err.phase === 'dispatch' &&
+      /Phase: message dispatch; \d+\.\d s remaining, 5 s write reserve required\./.test(err.message),
+  );
+
+  // beforeWrite without a phase still formats remaining reserve cleanly.
+  const unphasedShort = startCall({ deadlineMs: 1_000 });
+  t.after(() => unphasedShort.dispose());
+  assert.throws(
+    () => beforeWrite(unphasedShort.signal),
+    err => err.code === 'BRIDGE_DEADLINE' &&
+      /\(\d+\.\d s remaining, 5 s write reserve required\.\)/.test(err.message),
+  );
+});
+
+test('Codex Desktop chunk queue decodes multi-byte UTF-8 frames split across 1-byte chunks and multi-frame buffers', async t => {
+  const listTool = { name: 'list_threads', namespace: 'codex_app' };
+  const unicodeTitle = '🦊✅ Привет 日本語 café — split-byte UTF-8';
+  const pipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        // Coalesced buffer: unrelated ID frame + matching frame in one single chunk.
+        const combined = Buffer.concat([
+          encodeFrame({ jsonrpc: '2.0', id: 777, result: { ignore: true } }),
+          encodeFrame({ jsonrpc: '2.0', id: message.id, result: { tools: [listTool] } }),
+        ]);
+        socket.write(combined);
+        return;
+      }
+      // Feed unrelated frame + multi-byte UTF-8 list_threads response 1 byte per event loop turn!
+      const wire = Buffer.concat([
+        encodeFrame({ jsonrpc: '2.0', id: 888, result: { ignore: 'noise' } }),
+        encodeFrame({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: {
+            success: true,
+            contentItems: [{
+              type: 'inputText',
+              text: JSON.stringify({
+                threads: [{ id: 'utf8-thread', kind: 'codex', title: unicodeTitle }],
+              }),
+            }],
+          },
+        }),
+      ]);
+      let offset = 0;
+      const sendNextByte = () => {
+        if (socket.destroyed || offset >= wire.length) return;
+        socket.write(wire.subarray(offset, offset + 1));
+        offset++;
+        if (offset < wire.length) setImmediate(sendNextByte);
+      };
+      sendNextByte();
+    },
+  });
+
+  const chats = await listCodexChats({ pipePath: pipe.pipePath, contextThreadId: 'ctx-utf8', limit: 5 });
+  assert.equal(chats.length, 1);
+  assert.equal(chats[0].thread_id, 'utf8-thread');
+  assert.equal(chats[0].title, unicodeTitle);
+});
+
+test('Codex Desktop maps pre-aborted BRIDGE_DEADLINE signal cleanly to BRIDGE_DEADLINE (not ABORT_ERR) without connecting', async t => {
+  const pipe = await mockPipe(t, { framed: true });
+  const ac = new AbortController();
+  ac.abort(new CallDeadlineError({ phase: 'route', elapsedMs: 1_500, deadlineMs: 60_000 }));
+
+  for (const op of [
+    listCodexTools(pipe.pipePath, { signal: ac.signal }),
+    listCodexChats({ pipePath: pipe.pipePath, contextThreadId: 'ctx-dead', signal: ac.signal }),
+    sendToCodex({ pipePath: pipe.pipePath, contextThreadId: 'ctx-dead', threadId: 'dst-dead', message: 'no send', signal: ac.signal }),
+  ]) {
+    await assert.rejects(op, err => {
+      assert.equal(err.code, 'BRIDGE_DEADLINE');
+      assert.equal(err.name, 'TimeoutError');
+      assert.equal(err.reason, 'deadline');
+      assert.notEqual(err.deliveryUnknown, true);
+      assert.match(err.message, /during route discovery/);
+      return true;
+    });
+  }
+  assert.equal(pipe.connections.length, 0, 'pre-aborted BRIDGE_DEADLINE signal must never connect');
+});
+
+test('Codex Desktop unconfirmedReply preserves concrete detail with a single "may already have arrived" across all post-write failures', async t => {
+  const directErr = unconfirmedReply('Codex Desktop', 'send_message_to_thread reply timed out after 0.2 s');
+  assert.equal(directErr.deliveryUnknown, true);
+  assert.match(directErr.message, /\(send_message_to_thread reply timed out after 0\.2 s\)/);
+  assert.equal(directErr.message.match(/may (?:already )?have arrived/gi)?.length, 1);
+
+  const scenarios = [
+    {
+      name: 'reply_timeout',
+      expectPattern: /send_message_to_thread reply timed out after \d+\.\d s/,
+      onCall() { /* intentionally silent */ },
+      extraOpts: { timeoutMs: 250, connectTimeoutMs: 200 },
+    },
+    {
+      name: 'rpc_32000',
+      expectPattern: /send_message_to_thread returned RPC error -32000 after \d+\.\d s/,
+      onCall(message, socket) {
+        socket.write(encodeFrame({
+          jsonrpc: '2.0',
+          id: message.id,
+          error: { code: -32000, message: 'SECRET_UPSTREAM_TEXT_DO_NOT_LEAK' },
+        }));
+      },
+    },
+    {
+      name: 'socket_closed',
+      expectPattern: /socket closed after writing send_message_to_thread/,
+      onCall(_message, socket) { socket.end(); },
+    },
+    {
+      name: 'success_false',
+      expectPattern: /send_message_to_thread returned success: false/,
+      onCall(message, socket) { answer(socket, message.id, { success: false, contentItems: [] }); },
+    },
+    {
+      name: 'invalid_result',
+      expectPattern: /send_message_to_thread returned an invalid tool result/,
+      onCall(message, socket) { answer(socket, message.id, { unexpected: true }); },
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    await t.test(scenario.name, async sub => {
+      const pipe = await mockPipe(sub, {
+        framed: true,
+        onMessage(message, socket) {
+          if (message.method === 'tools/list') answer(socket, message.id, { tools: [messageTool] });
+          else scenario.onCall(message, socket);
+        },
+      });
+      await assert.rejects(
+        sendToCodex({
+          pipePath: pipe.pipePath,
+          contextThreadId: 'ctx-unconfirmed',
+          threadId: 'dst-unconfirmed',
+          message: 'hello',
+          ...(scenario.extraOpts ?? {}),
+        }),
+        err => {
+          assert.equal(err.deliveryUnknown, true);
+          assert.match(err.message, scenario.expectPattern);
+          assert.equal(err.message.includes('SECRET_UPSTREAM_TEXT_DO_NOT_LEAK'), false);
+          assert.equal(err.message.match(/may (?:already )?have arrived/gi)?.length, 1,
+            `expected single "may already have arrived" in: ${err.message}`);
+          const formatted = sendErrorText(err.message, errorOutcome(err));
+          assert.equal(formatted.match(/may (?:already )?have arrived/gi)?.length, 1,
+            `sendErrorText must not duplicate "may already have arrived": ${formatted}`);
+          return true;
+        },
+      );
+    });
+  }
+});
+
+test('R1-1: Codex Desktop rejects timeoutMs <= 0 and non-finite timeouts before connecting, guards connect-vs-timeout race, and never leaks replyTimer', async t => {
+  const pipe = await mockPipe(t, { framed: true });
+
+  // 1. timeoutMs <= 0 rejects with DESKTOP_TIMEOUT (wrote: false, phase: 'connect') before net.createConnection().
+  for (const timeoutMs of [0, -50]) {
+    for (const op of [
+      listCodexTools(pipe.pipePath, { timeoutMs }),
+      listCodexChats({ pipePath: pipe.pipePath, contextThreadId: 'ctx-zero', timeoutMs }),
+      sendToCodex({ pipePath: pipe.pipePath, contextThreadId: 'ctx-zero', threadId: 'dst', message: 'hi', timeoutMs }),
+      sendToCodex({ pipePath: pipe.pipePath, contextThreadId: 'ctx-zero', threadId: 'dst', message: 'hi', catalog: [messageTool], timeoutMs }),
+    ]) {
+      await assert.rejects(op, err => {
+        assert.equal(err.code, 'DESKTOP_TIMEOUT');
+        assert.equal(err.wrote, false);
+        assert.equal(err.phase, 'connect');
+        assert.equal(err.elapsedMs, 0);
+        assert.notEqual(err.deliveryUnknown, true);
+        return true;
+      });
+    }
+  }
+
+  // 2. Non-finite timeouts (Infinity, -Infinity, NaN) reject cleanly before connecting.
+  for (const timeoutMs of [Infinity, -Infinity, Number.NaN]) {
+    for (const op of [
+      listCodexTools(pipe.pipePath, { timeoutMs }),
+      sendToCodex({ pipePath: pipe.pipePath, contextThreadId: 'ctx-inf', threadId: 'dst', message: 'hi', catalog: [messageTool], timeoutMs }),
+    ]) {
+      await assert.rejects(op, err => err instanceof RangeError && /finite/i.test(err.message));
+    }
+  }
+  assert.equal(pipe.connections.length, 0, 'invalid or expired timeoutMs must never open a socket');
+
+  // 3. Connect-vs-timeout race: if connect fires after effectiveConnectTimeoutMs/timeoutMs elapsed,
+  //    abort with wrote: false (no socket.write and not deliveryUnknown).
+  await t.test('connect-vs-timeout race avoids writing after connect budget elapsed', async sub => {
+    let writes = 0;
+    const fakeSocket = new EventEmitter();
+    fakeSocket.write = () => { writes++; return true; };
+    fakeSocket.destroy = () => { fakeSocket.destroyed = true; };
+    sub.mock.method(net, 'createConnection', () => fakeSocket);
+
+    const pending = sendToCodex({
+      pipePath: '\\\\.\\pipe\\race-connect-timeout',
+      contextThreadId: 'ctx-race',
+      threadId: 'dst-race',
+      message: 'must not write',
+      catalog: [messageTool],
+      timeoutMs: 250,
+      connectTimeoutMs: 15,
+    });
+    const until = performance.now() + 25;
+    while (performance.now() < until) { /* advance past connectTimeoutMs before timer phase */ }
+    fakeSocket.emit('connect');
+
+    await assert.rejects(pending, err => {
+      assert.equal(err.code, 'DESKTOP_TIMEOUT');
+      assert.equal(err.wrote, false);
+      assert.equal(err.phase, 'connect');
+      assert.notEqual(err.deliveryUnknown, true);
+      return true;
+    });
+    assert.equal(writes, 0, 'connect-vs-timeout race must not call socket.write');
+  });
+
+  // 4. Orphaned replyTimer guard: if socket.write synchronously triggers close/finish, no replyTimer is armed.
+  await t.test('synchronous close during socket.write leaves zero orphaned replyTimer handles', async sub => {
+    const activeTimers = new Set();
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    sub.mock.method(globalThis, 'setTimeout', (...args) => {
+      const handle = realSetTimeout(...args);
+      activeTimers.add(handle);
+      return handle;
+    });
+    sub.mock.method(globalThis, 'clearTimeout', handle => {
+      activeTimers.delete(handle);
+      return realClearTimeout(handle);
+    });
+    const fakeSocket = new EventEmitter();
+    fakeSocket.write = () => { fakeSocket.emit('close'); return false; };
+    fakeSocket.destroy = () => { fakeSocket.destroyed = true; };
+    sub.mock.method(net, 'createConnection', () => fakeSocket);
+
+    const pending = sendToCodex({
+      pipePath: '\\\\.\\pipe\\sync-close-write',
+      contextThreadId: 'ctx-orphan',
+      threadId: 'dst-orphan',
+      message: 'hello',
+      catalog: [messageTool],
+      timeoutMs: 30_000,
+    });
+    fakeSocket.emit('connect');
+
+    await assert.rejects(pending, err => err.deliveryUnknown === true);
+    assert.equal(activeTimers.size, 0, 'finished request must not arm an orphaned replyTimer');
+  });
+});
+
+test('R1-2: Codex Desktop O(N) head-cursor chunk queue handles mid-stream compaction across >150 tiny chunks and multi-frame replies', async t => {
+  const listTool = { name: 'list_threads', namespace: 'codex_app' };
+  const pipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        answer(socket, message.id, { tools: [listTool] });
+        return;
+      }
+      // Three frames (>200 bytes total) delivered 1 byte at a time so head advances past 64 and compacts mid-stream.
+      const wire = Buffer.concat([
+        encodeFrame({ jsonrpc: '2.0', id: 101, result: { noise: 'a'.repeat(80) } }),
+        encodeFrame({ jsonrpc: '2.0', id: 102, result: { noise: 'b'.repeat(80) } }),
+        encodeFrame({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: {
+            success: true,
+            contentItems: [{
+              type: 'inputText',
+              text: JSON.stringify({ threads: [{ id: 'cursor-compacted', kind: 'codex', title: 'Compacted OK' }] }),
+            }],
+          },
+        }),
+      ]);
+      for (let i = 0; i < wire.length; i++) {
+        socket.write(wire.subarray(i, i + 1));
+      }
+    },
+  });
+  const chats = await listCodexChats({ pipePath: pipe.pipePath, contextThreadId: 'ctx-compact', limit: 5 });
+  assert.deepEqual(chats.map(c => [c.thread_id, c.title]), [['cursor-compacted', 'Compacted OK']]);
+});
+
+test('R1-6: inquire() never leaks unhandledRejection when step synchronously aborts parent signal and throws', async t => {
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+
+  const parent = new AbortController();
+  await assert.rejects(
+    inquire(() => {
+      parent.abort();
+      throw new Error('sync step throw after parent abort');
+    }, { signal: parent.signal, attempts: 1, attemptMs: 5_000 }),
+    err => err.name === 'AbortError' || err.code === 'ABORT_ERR',
+  );
+
+  // Also test with a CallDeadlineError abort reason.
+  const deadlineParent = new AbortController();
+  await assert.rejects(
+    inquire(() => {
+      deadlineParent.abort(new CallDeadlineError({ phase: 'route', elapsedMs: 100, deadlineMs: 10_000 }));
+      throw new Error('sync step throw after deadline');
+    }, { signal: deadlineParent.signal, attempts: 1, attemptMs: 5_000 }),
+    err => err.code === 'BRIDGE_DEADLINE' && err.phase === 'route' && err.deadlineMs === 10_000,
+  );
+
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(unhandled.length, 0, `unexpected unhandledRejection(s): ${unhandled.map(String).join('; ')}`);
+});
+
+test('R1-7: CallDeadlineError stores deadlineMs, renders custom limitSec without phase, and propagates nested startCall phases', async t => {
+  // 1. Non-phase branch renders custom deadlineMs (not hardcoded 55 s) and stores deadlineMs.
+  const noPhase = new CallDeadlineError({ deadlineMs: 12_000 });
+  assert.equal(noPhase.deadlineMs, 12_000);
+  assert.equal(noPhase.message, 'The bridge call reached its 12 s time limit.');
+
+  // 2. stopError preserves reason.deadlineMs on an untracked AbortController.
+  const external = new AbortController();
+  external.abort(new CallDeadlineError({ phase: 'route', elapsedMs: 1_500, deadlineMs: 60_000 }));
+  const stopped = stopError(external.signal);
+  assert.equal(stopped.code, 'BRIDGE_DEADLINE');
+  assert.equal(stopped.deadlineMs, 60_000);
+  assert.equal(stopped.phase, 'route');
+  assert.match(stopped.message, /60 s time limit during route discovery/);
+
+  // 3. Nested startCall({ cancelSignal: outer.signal, deadlineMs }) propagates phase to outer while keeping own deadlineMs.
+  const outer = startCall({ deadlineMs: 40_000 });
+  const inner = startCall({ cancelSignal: outer.signal, deadlineMs: 15_000 });
+  t.after(() => { inner.dispose(); outer.dispose(); });
+  setCallPhase(inner.signal, 'caller');
+  assert.equal(callPhaseOf(outer.signal), 'caller');
+  assert.equal(callPhaseOf(inner.signal), 'caller');
+
+  const outerErr = new CallDeadlineError(outer.signal);
+  assert.equal(outerErr.phase, 'caller');
+  assert.equal(outerErr.deadlineMs, 40_000);
+  assert.match(outerErr.message, /40 s time limit during caller verification/);
+
+  const innerErr = new CallDeadlineError(inner.signal);
+  assert.equal(innerErr.phase, 'caller');
+  assert.equal(innerErr.deadlineMs, 15_000);
+  assert.match(innerErr.message, /15 s time limit during caller verification/);
+
+  // 4. Inner deadline abort preserves inner's 15 s deadlineMs through stopError().
+  inner.cancel(innerErr);
+  const mappedInner = stopError(inner.signal);
+  assert.equal(mappedInner.deadlineMs, 15_000);
+  assert.equal(mappedInner.phase, 'caller');
+  assert.match(mappedInner.message, /15 s time limit during caller verification/);
+});
+
+test('R1-9: sendNativeToCodex shares startedAt/timeoutMs budget across tools/list and send_message_to_thread when catalog is omitted', async t => {
+  const timers = new Set();
+  t.after(() => { for (const timer of timers) clearTimeout(timer); });
+
+  // 1. Slow tools/list consuming >140 ms out of 240 ms leaves only ~100 ms for send_message_to_thread.
+  const slowList = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          if (!socket.destroyed) answer(socket, message.id, { tools: [messageTool] });
+        }, 140);
+        timers.add(timer);
+      }
+      // send_message_to_thread intentionally hangs
+    },
+  });
+  const started = performance.now();
+  await assert.rejects(
+    sendToCodex({
+      pipePath: slowList.pipePath,
+      contextThreadId: 'ctx-budget',
+      threadId: 'dst-budget',
+      message: 'budgeted send',
+      timeoutMs: 240,
+    }),
+    err => err.code === 'DESKTOP_TIMEOUT' && err.deliveryUnknown === true,
+  );
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 420, `sendNativeToCodex must share timeoutMs across catalog+send (took ${Math.round(elapsed)} ms)`);
+
+  // 2. When tools/list exceeds timeoutMs right at reply boundary, send_message_to_thread is never sent (wrote: false).
+  const lateList = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          if (!socket.destroyed) answer(socket, message.id, { tools: [messageTool] });
+        }, 250);
+        timers.add(timer);
+      }
+    },
+  });
+  await assert.rejects(
+    sendToCodex({
+      pipePath: lateList.pipePath,
+      contextThreadId: 'ctx-late',
+      threadId: 'dst-late',
+      message: 'never written',
+      timeoutMs: 120,
+    }),
+    err => err.code === 'DESKTOP_TIMEOUT' && err.deliveryUnknown !== true,
+  );
+  assert.equal(lateList.messages.filter(m => m.message.method === 'tools/call').length, 0);
+});
+
+test('R3-6: sanitizeSingleLine never splits UTF-16 surrogate pairs and always emits well-formed Unicode', () => {
+  // 1. Truncation landing between high and low surrogate backs off by 1 code unit (no lone surrogate, no U+FFFD).
+  const boundaryInput = `${'a'.repeat(199)}🚀tail`;
+  const truncated = sanitizeSingleLine(boundaryInput, 200);
+  assert.equal(truncated, 'a'.repeat(199));
+  assert.equal(truncated.length, 199);
+  assert.equal(truncated.isWellFormed(), true);
+  assert.equal(truncated.includes('\uFFFD'), false);
+
+  // 2. Exact-fit surrogate pair at maxLength stays intact.
+  const exactFit = `${'a'.repeat(198)}🚀`;
+  assert.equal(sanitizeSingleLine(exactFit, 200), exactFit);
+  assert.equal(sanitizeSingleLine(exactFit, 200).isWellFormed(), true);
+
+  // 3. Surrogate pair at index 0 with maxLength=1 backs off to empty and returns fallback.
+  assert.equal(sanitizeSingleLine('🚀', 1, 'fallback-title'), 'fallback-title');
+  assert.equal(sanitizeSingleLine('🚀', 0, 'fallback-title'), 'fallback-title');
+
+  // 4. Pre-existing lone high/low surrogates become well-formed via toWellFormed().
+  const withLoneHigh = sanitizeSingleLine('hello \uD83D world', 200);
+  assert.equal(withLoneHigh.isWellFormed(), true);
+  assert.equal(withLoneHigh, 'hello \uFFFD world');
+
+  const withLoneLow = sanitizeSingleLine('hello \uDC00 world', 200);
+  assert.equal(withLoneLow.isWellFormed(), true);
+  assert.equal(withLoneLow, 'hello \uFFFD world');
+
+  // 5. Lone high surrogate right at maxLength - 1 followed by non-low char is converted cleanly via toWellFormed().
+  const loneAtBoundary = sanitizeSingleLine(`${'x'.repeat(9)}\uD83Dy`, 10);
+  assert.equal(loneAtBoundary.isWellFormed(), true);
+  assert.equal(loneAtBoundary, `${'x'.repeat(9)}\uFFFD`);
 });

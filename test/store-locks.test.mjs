@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import childProcess, { spawn } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
-import { createSession, processAlive, readSession, updateSession, readMacProcessStart, macLockOwnerAlive } from '../lib/store.mjs';
+import { createSession, processAlive, readSession, updateSession, readMacProcessStart, macLockOwnerAlive, withStateLock, withStateLockAsync } from '../lib/store.mjs';
+import { inspectStateLocks } from '../lib/state-lock.mjs';
+import { startCall } from '../lib/call-time.mjs';
 import { nativeFixture as fixture } from './native-helpers.mjs';
 
 const storeUrl = new URL('../lib/store.mjs', import.meta.url).href;
@@ -645,3 +648,650 @@ test('recovery retry rereads ownership and never removes a live replacement lock
     assert.equal(fs.existsSync(recovery), false);
     assert.equal(readSession(session).unexpected, undefined);
   });
+
+test('C4-P1#2: state lock refuses a symlink or NTFS junction directory without leaking state.lock in the target', async t => {
+  const setup = await fixture(t);
+  const realTarget = path.join(setup.root, 'real-target');
+  const linkDir = path.join(setup.root, 'link-lock-dir');
+  fs.mkdirSync(realTarget, { recursive: true });
+  fs.symlinkSync(realTarget, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(
+    () => withStateLock(linkDir, () => assert.fail('must not enter symlink lock directory')),
+    { reason: 'state_unavailable' },
+  );
+  await assert.rejects(
+    withStateLockAsync(linkDir, () => assert.fail('must not enter symlink lock directory')),
+    { reason: 'state_unavailable' },
+  );
+  assert.equal(fs.existsSync(path.join(realTarget, 'state.lock')), false, 'must not leak state.lock into symlink target');
+  assert.equal(fs.existsSync(path.join(realTarget, 'state.lock.recovery')), false);
+});
+
+test('sync locks bound a cold process query and back off after a failed launch', { skip: process.platform !== 'win32' }, async t => {
+  const { root } = await fixture(t);
+  const timeouts = [];
+  const probe = t.mock.method(childProcess, 'spawnSync', (_cmd, _args, options) => {
+    timeouts.push(options.timeout);
+    return { status: null, error: Object.assign(new Error('busy'), { code: 'ETIMEDOUT' }) };
+  });
+  syncBuiltinESMExports();
+  try {
+    const cold = await import('../lib/state-lock.mjs?sync-cold');
+    for (const dir of ['one', 'two', 'three']) {
+      assert.equal(cold.withStateLock(path.join(root, dir), () => 'ok', { waitMs: 300 }), 'ok');
+    }
+    assert.equal(timeouts.length, 1, 'a failed cold launch must not repeat on every lock');
+    assert.ok(timeouts[0] > 0 && timeouts[0] <= 300);
+  } finally {
+    probe.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('C4-P1#3a: same-process lock contention uses cached ownStart without spawning PowerShell or ps', {
+  skip: !['win32', 'darwin'].includes(process.platform),
+  timeout: 20_000,
+}, async t => {
+  const setup = await fixture(t);
+  const lockDir = path.join(setup.root, 'same-proc-contention');
+  const script = `
+    import assert from 'node:assert/strict';
+    import childProcess from 'node:child_process';
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import path from 'node:path';
+    import { setTimeout as delay } from 'node:timers/promises';
+    const origSpawn = childProcess.spawn;
+    const origSpawnSync = childProcess.spawnSync;
+    const origExecFile = childProcess.execFile;
+    let spawns = 0;
+    childProcess.spawn = (...args) => { spawns++; return origSpawn(...args); };
+    childProcess.spawnSync = (...args) => { spawns++; return origSpawnSync(...args); };
+    childProcess.execFile = (...args) => { spawns++; return origExecFile(...args); };
+    syncBuiltinESMExports();
+    const { withStateLockAsync } = await import(${JSON.stringify(new URL('../lib/state-lock.mjs', import.meta.url).href)});
+    const dir = process.argv[1];
+    // Warm ownStart on first lock acquisition.
+    await withStateLockAsync(dir, async () => {});
+    const spawnsAfterWarm = spawns;
+    // Now contend on the same lock inside this process: alive() must short-circuit via cached ownStart.
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let entered;
+    const holding = new Promise(resolve => { entered = resolve; });
+    const first = withStateLockAsync(dir, async () => { entered(); await gate; });
+    await holding;
+    const second = withStateLockAsync(dir, async () => 'acquired');
+    await delay(120);
+    release();
+    await first;
+    assert.equal(await second, 'acquired');
+    assert.equal(spawns, spawnsAfterWarm, 'same-process contention must spawn zero child processes');
+    fs.writeSync(1, 'ready\\n');
+  `;
+  const child = worker(t, script, [lockDir], { watchdogMs: 15_000 });
+  await child.ready;
+  const result = await child.closed;
+  assert.equal(result.code, 0, result.stderr);
+});
+
+test('C4-P1#3b: foreign live owner throttles repeated start-time probes to 500ms while preserving guard re-verification', {
+  skip: !['win32', 'darwin'].includes(process.platform),
+}, async t => {
+  const setup = await fixture(t);
+  const lockDir = path.join(setup.root, 'foreign-throttle');
+  fs.mkdirSync(lockDir, { recursive: true });
+  const lockFile = path.join(lockDir, 'state.lock');
+  const startField = process.platform === 'win32'
+    ? { procStartFt: '133700000000000100' }
+    : { procStartUtc: '2026-10-15T07:08:09.000Z' };
+  const liveToken = process.platform === 'win32' ? '133700000000000100' : '2026-10-15T07:08:09.000Z';
+  const staleToken = process.platform === 'win32' ? '133700000000000999' : '2026-10-16T07:08:09.000Z';
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.ppid, token: 'foreign-live', createdAt: Date.now(), ...startField }));
+
+  let clock = 0;
+  let probes = 0;
+  const origOpen = fs.openSync;
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    if (file === lockFile) clock += 50;
+    return origOpen(file, ...args);
+  });
+  await assert.rejects(
+    withStateLockAsync(lockDir, () => assert.fail('must not steal live foreign lock'), {
+      waitMs: 1200,
+      now: () => clock,
+      probe: pid => {
+        if (pid === process.ppid) probes++;
+        return liveToken;
+      },
+    }),
+    { reason: 'state_busy' },
+  );
+  // Across ~24 iterations spanning 1200ms, 500ms throttling keeps foreign probes <= 4 instead of ~23.
+  assert.ok(probes >= 2 && probes <= 4, `expected 2-4 throttled foreign probes over 1200ms, got ${probes}`);
+
+  // When probe reports PID reuse, stale takeover STILL re-verifies inside the recovery guard!
+  let guardProbes = 0;
+  fs.openSync.mock.restore();
+  await withStateLockAsync(lockDir, () => 'taken', {
+    probe: pid => {
+      if (pid === process.ppid) guardProbes++;
+      return staleToken;
+    },
+  });
+  assert.ok(guardProbes >= 2, `stale takeover must re-verify inside guard (got ${guardProbes} probes)`);
+});
+
+test('C4-P1#3c: cold-start shared ownStart warmup does not kill slow PowerShell helper and never blocks settlement', {
+  skip: process.platform !== 'win32',
+  timeout: 20_000,
+}, async t => {
+  const setup = await fixture(t);
+  const slowHelper = path.join(setup.root, 'slow-ps-helper.mjs');
+  fs.writeFileSync(slowHelper, `
+    import { createInterface } from 'node:readline';
+    setTimeout(() => {
+      process.stdout.write('R\\n');
+      createInterface({ input: process.stdin }).on('line', () => {
+        process.stdout.write('S:133700000000000042\\n');
+      });
+    }, 1800);
+  `);
+  const script = `
+    import assert from 'node:assert/strict';
+    import childProcess from 'node:child_process';
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import path from 'node:path';
+    import { performance } from 'node:perf_hooks';
+    const [root, helperFile] = process.argv.slice(1);
+    const origSpawn = childProcess.spawn;
+    let helperSpawns = 0;
+    let helperKills = 0;
+    let answered;
+    const firstAnswer = new Promise(resolve => { answered = resolve; });
+    childProcess.spawn = (command, args, options) => {
+      if (typeof command === 'string' && path.basename(command).toLowerCase() === 'powershell.exe' && args.at(-1)?.includes("WriteLine('R')")) {
+        helperSpawns++;
+        const child = origSpawn(process.execPath, [helperFile], options);
+        let output = '';
+        child.stdout.on('data', chunk => {
+          output += chunk;
+          if (output.includes('S:133700000000000042')) setImmediate(answered);
+        });
+        const origKill = child.kill.bind(child);
+        child.kill = (...kargs) => { helperKills++; return origKill(...kargs); };
+        return child;
+      }
+      return origSpawn(command, args, options);
+    };
+    syncBuiltinESMExports();
+    const { withStateLockAsync } = await import(${JSON.stringify(new URL('../lib/state-lock.mjs', import.meta.url).href)});
+    const { startCall, waitForSettlement } = await import(${JSON.stringify(new URL('../lib/call-time.mjs', import.meta.url).href)});
+    const { stopProcessProbe } = await import(${JSON.stringify(new URL('../lib/providers/claude/process.mjs', import.meta.url).href)});
+    const d1 = path.join(root, 'd1'), d2 = path.join(root, 'd2'), d3 = path.join(root, 'd3');
+    try {
+      // 1. First uncontended lock bounds cold-start wait without killing the booting helper.
+      const t1 = performance.now();
+      await withStateLockAsync(d1, async () => {});
+      const firstMs = performance.now() - t1;
+      assert.ok(firstMs < 1750, 'first lock wait must stay bounded, took ' + Math.round(firstMs) + 'ms');
+      assert.equal(helperSpawns, 1);
+      assert.equal(helperKills, 0, 'caller wait timeout must never kill the shared warmup helper');
+
+      // 2. Follow-up settlement lock while helper is STILL booting finishes well inside 1000ms waitForSettlement!
+      const call = startCall({ deadlineMs: 10_000 });
+      try {
+        const t2 = performance.now();
+        const settled = await waitForSettlement(withStateLockAsync(d2, async () => 'settled'), call.signal);
+        const settleMs = performance.now() - t2;
+        assert.equal(settled, 'settled');
+        assert.ok(settleMs < 500, 'settlement lock must cap warmup wait inside 1000ms budget, took ' + Math.round(settleMs) + 'ms');
+        assert.equal(helperSpawns, 1);
+        assert.equal(helperKills, 0);
+      } finally { call.dispose(); }
+
+      // 3. Once the single helper finishes booting, ownStart is cached for 0ms instant lock publication!
+      // Cold process creation precedes the helper's own boot delay.
+      await firstAnswer;
+      let ownerToken;
+      const t3 = performance.now();
+      await withStateLockAsync(d3, async () => {
+        ownerToken = JSON.parse(fs.readFileSync(path.join(d3, 'state.lock'), 'utf8')).procStartFt;
+      });
+      const thirdMs = performance.now() - t3;
+      assert.equal(ownerToken, '133700000000000042');
+      assert.ok(thirdMs < 200, 'cached ownStart acquisition must be instant, took ' + Math.round(thirdMs) + 'ms');
+      assert.equal(helperSpawns, 1, 'exactly one helper spawned across all 3 locks');
+      assert.equal(helperKills, 0, 'helper was never killed mid-boot');
+    } finally {
+      stopProcessProbe();
+    }
+    fs.writeSync(1, 'ready\\n');
+  `;
+  const child = worker(t, script, [setup.root, slowHelper], { watchdogMs: 15_000 });
+  await child.ready;
+  const result = await child.closed;
+  assert.equal(result.code, 0, result.stderr);
+});
+
+test('R2-C4-P1#2: atomic lock handoff open/read races retry as LOCK_CHANGED past 500ms and valid reads reset incompleteUntil', async t => {
+  // 1. Concurrent atomic lock handoff causing >500ms of read-phase races retries up to waitMs without throwing LOCK_INCOMPLETE.
+  {
+    const setup = await fixture(t);
+    const lockDir = path.join(setup.root, 'lock-changed-retry');
+    fs.mkdirSync(lockDir, { recursive: true });
+    const lockFile = path.join(lockDir, 'state.lock');
+    const altFile = path.join(setup.root, 'alt-lock.json');
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, token: 'holder-a', createdAt: Date.now() }));
+    fs.writeFileSync(altFile, JSON.stringify({ pid: process.pid, token: 'holder-b', createdAt: Date.now() }));
+
+    let clock = 0;
+    let openCount = 0;
+    const origLstat = fs.lstatSync;
+    const origOpen = fs.openSync;
+    let inLockRead = false;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === lockFile) {
+        openCount++;
+        clock += 100;
+        inLockRead = true;
+      }
+      return origOpen(file, ...args);
+    });
+    t.mock.method(fs, 'lstatSync', (file, opts) => {
+      if (file === lockFile && inLockRead) {
+        inLockRead = false;
+        if (openCount <= 7) return origLstat(altFile, opts);
+        // Release after 700ms (> 500ms incomplete fuse) of concurrent handoffs.
+        try { fs.unlinkSync(lockFile); } catch {}
+      }
+      return origLstat(file, opts);
+    });
+    const acquired = await withStateLockAsync(lockDir, () => 'acquired', { waitMs: 1500, now: () => clock });
+    assert.equal(acquired, 'acquired');
+    assert.ok(openCount >= 7, `expected >= 7 LOCK_CHANGED retries past 500ms, got ${openCount}`);
+    fs.openSync.mock.restore();
+    fs.lstatSync.mock.restore();
+
+    // Persistent open/read races past waitMs report state_busy, never fatal LOCK_INCOMPLETE.
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, token: 'holder-a', createdAt: Date.now() }));
+    clock = 0;
+    inLockRead = false;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === lockFile) { clock += 150; inLockRead = true; }
+      return origOpen(file, ...args);
+    });
+    t.mock.method(fs, 'lstatSync', (file, opts) => {
+      if (file === lockFile && inLockRead) { inLockRead = false; return origLstat(altFile, opts); }
+      return origLstat(file, opts);
+    });
+    await assert.rejects(
+      withStateLockAsync(lockDir, () => assert.fail('must not acquire while racing'), { waitMs: 600, now: () => clock }),
+      err => err.reason === 'state_busy' && err.code !== 'LOCK_INCOMPLETE',
+    );
+    fs.openSync.mock.restore();
+    fs.lstatSync.mock.restore();
+    try { fs.unlinkSync(lockFile); } catch {}
+  }
+
+  // 2. Valid readOwner(lock) resets incompleteUntil so a later transient incomplete lock after 500ms does not trip the old fuse.
+  {
+    const setup = await fixture(t);
+    const lockDir = path.join(setup.root, 'incomplete-fuse-reset');
+    fs.mkdirSync(lockDir, { recursive: true });
+    const lockFile = path.join(lockDir, 'state.lock');
+    fs.writeFileSync(lockFile, ''); // Initial transient empty lock from legacy writer #1.
+
+    let clock = 0;
+    let reads = 0;
+    const origOpen = fs.openSync;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === lockFile) {
+        reads++;
+        if (reads === 1) {
+          // Read 1 sees empty file at t=0 -> sets incompleteUntil = 500.
+          const fd = origOpen(file, ...args);
+          fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, token: 'valid-owner', createdAt: Date.now() }));
+          clock = 100;
+          return fd;
+        }
+        if (reads === 2) {
+          // Read 2 succeeds with valid owner at t=100 -> must reset incompleteUntil = undefined!
+          const fd = origOpen(file, ...args);
+          // Advance past the original 500ms fuse and inject a second transient empty lock.
+          clock = 700;
+          fs.writeFileSync(lockFile, '');
+          return fd;
+        }
+        if (reads === 3) {
+          // Read 3 sees second empty lock at t=700 -> fresh 500ms window (until 1200), NOT immediate throw!
+          const fd = origOpen(file, ...args);
+          clock = 800;
+          fs.unlinkSync(lockFile);
+          return fd;
+        }
+      }
+      return origOpen(file, ...args);
+    });
+    let acquiredReads = 0;
+    const acquired = await withStateLockAsync(lockDir, () => { acquiredReads = reads; return 'reset-ok'; }, { waitMs: 2000, now: () => clock });
+    assert.equal(acquired, 'reset-ok');
+    assert.equal(acquiredReads, 3, 'all 3 contention reads (empty -> valid -> second empty after 700ms) completed before acquisition');
+  }
+});
+
+test('R2-C4-P2#6: sync withStateLock cleans its own pendingRelease main and guard tokens inside the wait loop', async t => {
+  // 1. Main lock pendingRelease retried inside sync wait loop without deadlocking for waitMs.
+  {
+    const setup = await fixture(t);
+    const lockDir = path.join(setup.root, 'sync-pending-main');
+    const lockFile = path.join(lockDir, 'state.lock');
+    const origUnlink = fs.unlinkSync;
+    let denyCount = Infinity;
+    t.mock.method(fs, 'unlinkSync', file => {
+      if (file === lockFile && denyCount > 0) {
+        denyCount--;
+        throw Object.assign(new Error('temporary read-only'), { code: 'EROFS' });
+      }
+      return origUnlink(file);
+    });
+    assert.equal(withStateLock(lockDir, () => 'first'), 'first');
+    assert.equal(fs.existsSync(lockFile), true, 'lock remains in pendingRelease');
+
+    // Still fail once on pre-loop cleanup and once inside the loop, then succeed on 3rd attempt.
+    denyCount = 2;
+    const started = performance.now();
+    const second = withStateLock(lockDir, () => 'second', { waitMs: 3000 });
+    const elapsed = performance.now() - started;
+    assert.equal(second, 'second');
+    assert.ok(elapsed < 1000, `sync lock must recover quickly instead of deadlocking for waitMs, took ${Math.round(elapsed)}ms`);
+    assert.equal(fs.existsSync(lockFile), false);
+    fs.unlinkSync.mock.restore();
+  }
+
+  // 2. Recovery guard pendingRelease retried inside sync wait loop without deadlocking for waitMs.
+  {
+    const setup = await fixture(t);
+    const lockDir = path.join(setup.root, 'sync-pending-guard');
+    fs.mkdirSync(lockDir, { recursive: true });
+    const lockFile = path.join(lockDir, 'state.lock');
+    const guardFile = path.join(lockDir, 'state.lock.recovery');
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: DEAD_PID, token: 'dead-main' }));
+    const origUnlink = fs.unlinkSync;
+    let denyLock = true;
+    let denyGuardCount = Infinity;
+    t.mock.method(fs, 'unlinkSync', file => {
+      if (file === lockFile && denyLock) throw Object.assign(new Error('temporary read-only'), { code: 'EROFS' });
+      if (file === guardFile && denyGuardCount > 0) {
+        denyGuardCount--;
+        throw Object.assign(new Error('temporary read-only guard'), { code: 'EROFS' });
+      }
+      return origUnlink(file);
+    });
+    assert.throws(() => withStateLock(lockDir, () => assert.fail('must fail on dead lock unlink')), { code: 'EROFS' });
+    assert.equal(fs.existsSync(guardFile), true, 'guard remains in pendingRelease');
+
+    // Allow dead lock unlink, fail guard cleanup on pre-loop + first in-loop check, then allow!
+    denyLock = false;
+    denyGuardCount = 2;
+    const started = performance.now();
+    const recovered = withStateLock(lockDir, () => 'recovered', { waitMs: 3000 });
+    const elapsed = performance.now() - started;
+    assert.equal(recovered, 'recovered');
+    assert.ok(elapsed < 1000, `sync guard recovery must not deadlock for waitMs, took ${Math.round(elapsed)}ms`);
+    assert.equal(fs.existsSync(lockFile), false);
+    assert.equal(fs.existsSync(guardFile), false);
+  }
+});
+
+test('R2-C4-P2#7: injected probe bypasses cached module ownStart', {
+  skip: !['win32', 'darwin'].includes(process.platform),
+  timeout: 20_000,
+}, async t => {
+  const setup = await fixture(t);
+  const customToken = process.platform === 'win32' ? '133700000000099999' : '2025-01-02T03:04:05.000Z';
+  const fieldName = process.platform === 'win32' ? 'procStartFt' : 'procStartUtc';
+  const script = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    const [root, customToken, fieldName] = process.argv.slice(1);
+    if (process.platform === 'win32') {
+      // This exercises cache selection. PowerShell startup can outlive
+      // the first lock's deliberately bounded wait on a saturated host.
+      const { testing } = await import(${JSON.stringify(new URL('../lib/providers/claude/process.mjs', import.meta.url).href)});
+      testing.WindowsProcessHelper.prototype.query = async () => ({ start: '133700000000000042' });
+    }
+    const { withStateLockAsync } = await import(${JSON.stringify(new URL('../lib/state-lock.mjs', import.meta.url).href)});
+    const d1 = path.join(root, 'warm');
+    const d2 = path.join(root, 'probed');
+    const d3 = path.join(root, 'after');
+    let cachedStart;
+    await withStateLockAsync(d1, async () => {
+      cachedStart = JSON.parse(fs.readFileSync(path.join(d1, 'state.lock'), 'utf8'))[fieldName];
+    });
+    assert.ok(cachedStart, 'first un-probed call must populate ownStart');
+    assert.notEqual(cachedStart, customToken);
+
+    let probeCalls = 0;
+    let probedStart;
+    await withStateLockAsync(d2, async () => {
+      probedStart = JSON.parse(fs.readFileSync(path.join(d2, 'state.lock'), 'utf8'))[fieldName];
+    }, { probe: pid => { if (pid === process.pid) probeCalls++; return customToken; } });
+    assert.equal(probeCalls, 1, 'injected probe must be called even when ownStart cache is warm');
+    assert.equal(probedStart, customToken, 'published lock must use injected probe start token');
+
+    let afterStart;
+    await withStateLockAsync(d3, async () => {
+      afterStart = JSON.parse(fs.readFileSync(path.join(d3, 'state.lock'), 'utf8'))[fieldName];
+    });
+    assert.equal(afterStart, cachedStart, 'injected probe must not overwrite module ownStart cache');
+    fs.writeSync(1, 'ready\\n');
+  `;
+  const child = worker(t, script, [setup.root, customToken, fieldName], { watchdogMs: 15_000 });
+  await child.ready;
+  const result = await child.closed;
+  assert.equal(result.code, 0, result.stderr);
+});
+
+test('R3-C4-P2#1: inspectStateLocks propagates signal cancellation/deadline and retries transient LOCK_CHANGED and Windows sharing errors before warning', async t => {
+  const expectedWarning = { status: 'warning', detail: 'The lock changed while it was inspected; retry bridge_doctor.' };
+
+  await t.test('pre-aborted signal and expired deadline propagate instead of false fail', async sub => {
+    const setup = await fixture(sub);
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(inspectStateLocks(setup.root, { signal: controller.signal }), { code: 'ABORT_ERR' });
+
+    const call = startCall({ deadlineMs: 0 });
+    sub.after(() => call.dispose());
+    await assert.rejects(inspectStateLocks(setup.root, { signal: call.signal }), { code: 'BRIDGE_DEADLINE' });
+  });
+
+  await t.test('mid-probe cancellation and deadline propagate instead of false fail', {
+    skip: !['win32', 'darwin'].includes(process.platform),
+  }, async sub => {
+    const setup = await fixture(sub);
+    const ownerFile = path.join(setup.root, 'state.lock');
+    const guardFile = path.join(setup.root, 'state.lock.recovery');
+    const startField = process.platform === 'win32'
+      ? { procStartFt: '133700000000000123' }
+      : { procStartUtc: '2026-10-15T07:08:09.000Z' };
+    fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, token: 'live-owner', ...startField }));
+    fs.writeFileSync(guardFile, JSON.stringify({ pid: process.pid, token: 'live-guard', ...startField }));
+
+    // 1. Cancel during owner probe -> ABORT_ERR (even if probe returns null or throws).
+    const c1 = new AbortController();
+    await assert.rejects(
+      inspectStateLocks(setup.root, { signal: c1.signal, probe: async () => { c1.abort(); return null; } }),
+      { code: 'ABORT_ERR' },
+    );
+
+    // 2. Deadline expires during owner probe -> BRIDGE_DEADLINE.
+    const normal = performance.now.bind(performance);
+    let shift = 0;
+    sub.mock.method(performance, 'now', () => normal() + shift);
+    const call = startCall({ deadlineMs: 5000 });
+    sub.after(() => call.dispose());
+    await assert.rejects(
+      inspectStateLocks(setup.root, { signal: call.signal, probe: async () => { shift = 6000; return null; } }),
+      { code: 'BRIDGE_DEADLINE' },
+    );
+    performance.now.mock.restore();
+
+    // 3. Cancel during guard probe -> ABORT_ERR.
+    fs.writeFileSync(ownerFile, JSON.stringify({ pid: DEAD_PID, token: 'dead-owner' }));
+    const c2 = new AbortController();
+    await assert.rejects(
+      inspectStateLocks(setup.root, { signal: c2.signal, probe: async () => { c2.abort(); throw Object.assign(new Error('aborted'), { code: 'ABORT_ERR' }); } }),
+      { code: 'ABORT_ERR' },
+    );
+  });
+
+  await t.test('transient LOCK_CHANGED retries and succeeds, while persistent LOCK_CHANGED downgrades to warning', async sub => {
+    const setup = await fixture(sub);
+    const ownerFile = path.join(setup.root, 'state.lock');
+    const guardFile = path.join(setup.root, 'state.lock.recovery');
+    const altFile = path.join(setup.root, 'alt-lock.json');
+    fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, token: 'live-owner' }));
+    fs.writeFileSync(altFile, JSON.stringify({ pid: process.pid, token: 'other-owner' }));
+    const origLstat = fs.lstatSync;
+    const fixedNow = performance.now();
+    let clockOffset = 0;
+    sub.mock.method(performance, 'now', () => fixedNow + clockOffset);
+
+    // 1. Two LOCK_CHANGED races on ownerPath followed by a clean read -> succeeds (returns undefined).
+    let ownerLstats = 0;
+    let ownerOpens = 0;
+    const origOpen = fs.openSync;
+    sub.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === ownerFile) ownerOpens++;
+      return origOpen(file, ...args);
+    });
+    sub.mock.method(fs, 'lstatSync', (file, opts) => {
+      if (file === ownerFile && opts?.bigint) {
+        ownerLstats++;
+        if (ownerLstats <= 2) return origLstat(altFile, opts);
+      }
+      return origLstat(file, opts);
+    });
+    assert.equal(await inspectStateLocks(setup.root), undefined);
+    assert.equal(ownerOpens, 3, 'ownerPath should retry twice and succeed on 3rd attempt');
+    assert.equal(ownerLstats, 4, '2 failed pre-open checks + before/after checks on 3rd attempt');
+    fs.openSync.mock.restore();
+    fs.lstatSync.mock.restore();
+
+    // 2. Persistent LOCK_CHANGED on ownerPath across all 4 attempts -> warning (never fatal fail!).
+    let ownerAttempts = 0;
+    sub.mock.method(fs, 'lstatSync', (file, opts) => {
+      if (file === ownerFile && opts?.bigint) {
+        ownerAttempts++;
+        return origLstat(altFile, opts);
+      }
+      return origLstat(file, opts);
+    });
+    assert.deepEqual(await inspectStateLocks(setup.root), expectedWarning);
+    assert.equal(ownerAttempts, 4, 'ownerPath should retry up to 4 attempts before warning');
+    fs.lstatSync.mock.restore();
+
+    // 3. Persistent LOCK_CHANGED hitting the 300ms time budget stops early with warning.
+    let timedAttempts = 0;
+    sub.mock.method(fs, 'lstatSync', (file, opts) => {
+      if (file === ownerFile && opts?.bigint) {
+        timedAttempts++;
+        clockOffset += 200;
+        return origLstat(altFile, opts);
+      }
+      return origLstat(file, opts);
+    });
+    assert.deepEqual(await inspectStateLocks(setup.root), expectedWarning);
+    assert.equal(timedAttempts, 2, 'time-bounded retry should stop once 300ms budget expires');
+    fs.lstatSync.mock.restore();
+    clockOffset = 0;
+
+    // 4. Persistent LOCK_CHANGED on guardPath -> warning (never fatal fail!).
+    fs.writeFileSync(ownerFile, JSON.stringify({ pid: DEAD_PID, token: 'dead-owner' }));
+    fs.writeFileSync(guardFile, JSON.stringify({ pid: process.pid, token: 'live-guard' }));
+    let guardAttempts = 0;
+    sub.mock.method(fs, 'lstatSync', (file, opts) => {
+      if (file === guardFile && opts?.bigint) {
+        guardAttempts++;
+        return origLstat(altFile, opts);
+      }
+      return origLstat(file, opts);
+    });
+    assert.deepEqual(await inspectStateLocks(setup.root), expectedWarning);
+    assert.equal(guardAttempts, 4, 'guardPath should retry up to 4 attempts before warning');
+    fs.lstatSync.mock.restore();
+
+    // 5. Persistent LOCK_CHANGED on post-probe ownerPath re-check -> warning (never fatal fail!).
+    fs.writeFileSync(guardFile, JSON.stringify({ pid: DEAD_PID, token: 'dead-guard' }));
+    let ownerReads = 0;
+    sub.mock.method(fs, 'lstatSync', (file, opts) => {
+      if (file === ownerFile && opts?.bigint) {
+        ownerReads++;
+        if (ownerReads > 2) return origLstat(altFile, opts);
+      }
+      return origLstat(file, opts);
+    });
+    assert.deepEqual(await inspectStateLocks(setup.root), expectedWarning);
+    fs.lstatSync.mock.restore();
+
+    // 6. Genuinely corrupt lock JSON still fails immediately with offline lock recovery guidance.
+    fs.writeFileSync(ownerFile, '{"token":"missing-pid"}');
+    const corrupt = await inspectStateLocks(setup.root);
+    assert.equal(corrupt.status, 'fail');
+    assert.match(corrupt.detail, /offline lock recovery/);
+  });
+
+  await t.test('Windows sharing errors retry, downgrade to warning if persistent, and abort immediately on signal', {
+    skip: process.platform !== 'win32' && 'Windows sharing errors are platform-specific.',
+  }, async sub => {
+    const setup = await fixture(sub);
+    const ownerFile = path.join(setup.root, 'state.lock');
+    fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, token: 'live-owner' }));
+    const origOpen = fs.openSync;
+    const fixedNow = performance.now();
+    sub.mock.method(performance, 'now', () => fixedNow);
+
+    // 1. Transient EBUSY retries and succeeds.
+    let attempts = 0;
+    sub.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === ownerFile && ++attempts <= 2) {
+        throw Object.assign(new Error('Temporary sharing violation'), { code: 'EBUSY' });
+      }
+      return origOpen(file, ...args);
+    });
+    assert.equal(await inspectStateLocks(setup.root), undefined);
+    assert.equal(attempts, 3);
+    fs.openSync.mock.restore();
+
+    // 2. Persistent EPERM downgrades to warning (never fatal fail!).
+    attempts = 0;
+    sub.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === ownerFile) {
+        attempts++;
+        throw Object.assign(new Error('Persistent sharing violation'), { code: 'EPERM' });
+      }
+      return origOpen(file, ...args);
+    });
+    assert.deepEqual(await inspectStateLocks(setup.root), expectedWarning);
+    assert.equal(attempts, 4);
+    fs.openSync.mock.restore();
+
+    // 3. Aborting signal during retry backoff rejects immediately with ABORT_ERR.
+    const controller = new AbortController();
+    attempts = 0;
+    sub.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === ownerFile) {
+        attempts++;
+        if (attempts === 1) setImmediate(() => controller.abort());
+        throw Object.assign(new Error('Sharing violation while aborting'), { code: 'EBUSY' });
+      }
+      return origOpen(file, ...args);
+    });
+    await assert.rejects(inspectStateLocks(setup.root, { signal: controller.signal }), { code: 'ABORT_ERR' });
+    assert.equal(attempts, 1, 'abort during retry delay must stop before further attempts');
+  });
+});

@@ -8,9 +8,9 @@ import { execFile, spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { performance } from 'node:perf_hooks';
-import { setImmediate as turn } from 'node:timers/promises';
-import { startCall } from '../lib/call-time.mjs';
-import { manualSend, retryManualNotice, readManualRecords } from '../lib/manual-service.mjs';
+import { setImmediate as turn, setTimeout as delay } from 'node:timers/promises';
+import { startCall, CALL_DEADLINE_MS, deadlineOf } from '../lib/call-time.mjs';
+import { manualSend, retryManualNotice, readManualRecords, testing as manualTesting } from '../lib/manual-service.mjs';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { getSession } from '../lib/store.mjs';
 import { nativeFixture, mockPipe, encodeFrame, messageTool } from './native-helpers.mjs';
@@ -839,4 +839,407 @@ test('R3D04: a copy claimed by another live process stays pending although it ca
   assert.deepEqual([replay.delivery.status, replay.notice_status, replay.notice_retryable], ['submitted', 'pending', false]);
   assert.equal(fs.readFileSync(f.ledgerFile, 'utf8'), serialized);
   assert.deepEqual([userFrames(f.claude).length, f.notices.length], [1, copies]);
+});
+
+test('C4-P2#9: settle deletes committed receipts on late completion, background drain repairs disk, and 256 capacity cap refuses new reservations', windowsOnly, async t => {
+  // 1. Late commit after waitForSettlement timeout deletes receipt on .then() instead of leaking!
+  {
+    const origNow = performance.now.bind(performance);
+    let shift = 0;
+    t.mock.method(performance, 'now', () => origNow() + shift);
+    let shifted = false;
+    const call2 = startCall({ deadlineMs: 12_000 });
+    t.after(() => call2.dispose());
+    let f2;
+    f2 = await setup(t, {
+      onNotice() {
+        if (!shifted) {
+          shifted = true;
+          // Leave ~160ms before call deadline so waitForSettlement ends at ~60ms while lock is held 180ms.
+          shift = Math.max(0, deadlineOf(call2.signal) - origNow() - 160);
+          const lockFile = path.join(path.dirname(f2.ledgerFile), 'state.lock');
+          fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, token: randomUUID(), createdAt: Date.now() }));
+          setTimeout(() => { try { fs.unlinkSync(lockFile); } catch {} }, 180);
+        }
+      },
+    });
+    const beforeSize = manualTesting.receipts.size;
+    const result = await manualSend(f2.args, { ...f2.context, signal: call2.signal });
+    assert.equal(result.outcome.delivered, true);
+    assert.equal(result.notice_outcome.reason, 'settlement_failed');
+    // Wait for the held lock to release and the background updateManualEntry .then() to commit & clean up!
+    for (let i = 0; i < 60 && (manualTesting.receipts.size > beforeSize || readShadow(f2).notice_status !== 'submitted'); i++) {
+      await delay(25);
+    }
+    assert.equal(readShadow(f2).notice_status, 'submitted', 'late settle write committed to disk');
+    assert.equal(manualTesting.receipts.size, beforeSize, 'committed receipt must be removed from receipts map on .then()');
+    performance.now.mock.restore();
+  }
+
+  // 2. Transient EROFS leaves receipt retained -> unref'd background drain repairs disk automatically without replay!
+  {
+    let posted = false;
+    const f = await setup(t, { onNotice() { posted = true; } });
+    const beforeSize = manualTesting.receipts.size;
+    const origRename = fs.renameSync;
+    let deny = true;
+    t.mock.method(fs, 'renameSync', (src, dst) => {
+      if (deny && posted && dst === f.ledgerFile) throw fault('EROFS');
+      return origRename(src, dst);
+    });
+    const first = await manualSend(f.args, f.context);
+    assert.equal(first.notice_outcome.reason, 'settlement_failed');
+    assert.equal(readShadow(f).notice_status, 'pending');
+    assert.equal(manualTesting.receipts.size, beforeSize + 1);
+    deny = false;
+    for (let i = 0; i < 80 && (manualTesting.receipts.size > beforeSize || readShadow(f).notice_status !== 'submitted'); i++) {
+      await delay(50);
+    }
+    assert.equal(readShadow(f).notice_status, 'submitted', 'background drain repaired notice receipt automatically');
+    assert.equal(manualTesting.receipts.size, beforeSize, 'background drain cleared retained receipt');
+    fs.renameSync.mock.restore();
+  }
+
+  // 3. Capacity cap (256) refuses new manual reservations with state_unavailable before touching transports!
+  {
+    const f = await setup(t);
+    const added = [];
+    t.after(() => { for (const k of added) manualTesting.receipts.delete(k); });
+    while (manualTesting.receipts.size < manualTesting.MAX_DEFERRED_RECEIPTS) {
+      const id = `cap-${randomUUID()}`;
+      manualTesting.receipts.set(id, { attempt_id: id, inFlight: true, patch: {} });
+      added.push(id);
+    }
+    await assert.rejects(
+      manualSend(f.args, f.context),
+      error => error.reason === 'state_unavailable' && /unsaved manual delivery receipts/i.test(error.message),
+    );
+    assert.equal(userFrames(f.claude).length, 0);
+    assert.equal(f.notices.length, 0);
+  }
+});
+
+test('C2-P1#7: manualSend and retryManualNotice report true reserve and dispatch call phases instead of stale caller or settle', windowsOnly, async t => {
+  // 1. panel_send deadline during manual reservation lock reports "ledger reservation" (reserve), not "caller verification".
+  {
+    const f = await setup(t);
+    const held = blockManualLock(t, f);
+    const normal = performance.now.bind(performance);
+    let elapsed = 0;
+    t.mock.method(performance, 'now', () => normal() + elapsed);
+    const call = startCall({ deadlineMs: 15_000 });
+    t.after(() => call.dispose());
+    const pending = assert.rejects(
+      executeBridgeTool('panel_send', f.args, { ...f.context, signal: call.signal }),
+      error => error.code === 'BRIDGE_DEADLINE' && error.phase === 'reserve' && /during ledger reservation/.test(error.message),
+    );
+    await held.contended;
+    elapsed = 16_000;
+    await pending;
+    held.release();
+    performance.now.mock.restore();
+  }
+
+  // 2. panel_send beforeWrite exhaustion before submitNotice reports "message dispatch" (dispatch), not stale "receipt settlement".
+  {
+    const f = await setup(t);
+    const normal = performance.now.bind(performance);
+    let elapsed = 0;
+    t.mock.method(performance, 'now', () => normal() + elapsed);
+    const origRename = fs.renameSync;
+    let tripped = false;
+    t.mock.method(fs, 'renameSync', (src, dst) => {
+      const res = origRename(src, dst);
+      if (!tripped && dst === f.ledgerFile) {
+        const parsed = JSON.parse(fs.readFileSync(f.ledgerFile, 'utf8'));
+        if (parsed.records[recordKey(f.args)]?.notice_attempted) {
+          tripped = true;
+          // Leave exactly 2s (< 5s WRITE_RESERVE_MS) before deadline right before submitNotice calls beforeWrite!
+          elapsed = Math.max(0, deadlineOf(call.signal) - normal() - 2_000);
+        }
+      }
+      return res;
+    });
+    const call = startCall({ deadlineMs: CALL_DEADLINE_MS });
+    t.after(() => call.dispose());
+    const result = await executeBridgeTool('panel_send', f.args, { ...f.context, signal: call.signal });
+    assert.equal(tripped, true);
+    assert.equal(result.delivery.status, 'submitted');
+    assert.equal(result.notice_status, 'failed');
+    assert.equal(result.notice_outcome.reason, 'deadline');
+    assert.match(result.notice_error, /Phase: message dispatch/, 'notice beforeWrite must report dispatch phase, not stale settle');
+    assert.equal(f.notices.length, 0);
+    fs.renameSync.mock.restore();
+    performance.now.mock.restore();
+  }
+
+  // 3. panel_retry_notice deadline during manual lock reports "ledger reservation" (reserve), not "caller verification".
+  {
+    const f = await setup(t, { noticeFailure: 'schema' });
+    await manualSend(f.args, f.context);
+    f.failureMode.current = null;
+    const held = blockManualLock(t, f);
+    const normal = performance.now.bind(performance);
+    let elapsed = 0;
+    t.mock.method(performance, 'now', () => normal() + elapsed);
+    const call = startCall({ deadlineMs: 15_000 });
+    t.after(() => call.dispose());
+    const pending = assert.rejects(
+      executeBridgeTool('panel_retry_notice', { session_id: f.args.session_id, message_id: f.args.message_id }, { ...f.context, signal: call.signal }),
+      error => error.code === 'BRIDGE_DEADLINE' && error.phase === 'reserve' && /during ledger reservation/.test(error.message),
+    );
+    await held.contended;
+    elapsed = 16_000;
+    await pending;
+    held.release();
+    performance.now.mock.restore();
+  }
+});
+
+test('R2-C4-P1#1: transient missing manual ledger (!saved) retains in-memory receipt across settle and flushReceipt until file reappears', windowsOnly, async t => {
+  let fixture;
+  let movedAside = false;
+  const movedPath = () => `${fixture.ledgerFile}.gone`;
+  fixture = await setup(t, {
+    onNotice() {
+      if (!movedAside) {
+        movedAside = true;
+        fs.renameSync(fixture.ledgerFile, movedPath());
+      }
+    },
+  });
+  const beforeSize = manualTesting.receipts.size;
+  const result = await manualSend(fixture.args, fixture.context);
+  assert.equal(movedAside, true);
+  assert.equal(result.outcome.delivered, true);
+  assert.equal(result.notice_outcome.reason, 'settlement_failed');
+  // Receipt must remain retained even though settle() resolved with saved === undefined.
+  assert.equal(manualTesting.receipts.size, beforeSize + 1, 'settle must not delete receipt when !saved');
+  const shadowBefore = JSON.parse(fs.readFileSync(movedPath(), 'utf8')).records[recordKey(fixture.args)];
+  const attemptId = shadowBefore.attempt_id;
+  const receipt = manualTesting.receipts.get(attemptId);
+  assert.ok(receipt, 'retained receipt must remain keyed by the active attempt_id');
+
+  // flushReceipt via updateManualEntry with !saved must NOT delete receipt.
+  await manualTesting.flushReceipt(attemptId, receipt);
+  assert.equal(manualTesting.receipts.get(attemptId), receipt, 'flushReceipt update path must not wipe receipt on !saved');
+
+  // flushReceipt via read-only fallback with !saved must NOT delete receipt either.
+  const origLink = fs.linkSync;
+  t.mock.method(fs, 'linkSync', (src, dst) => {
+    if (path.dirname(dst) === path.dirname(fixture.ledgerFile)) throw fault('EIO');
+    return origLink(src, dst);
+  });
+  await manualTesting.flushReceipt(attemptId, receipt);
+  assert.equal(manualTesting.receipts.get(attemptId), receipt, 'flushReceipt read-only fallback must not wipe receipt on !saved');
+  fs.linkSync.mock.restore();
+
+  // Once the ledger file reappears, flushReceipt commits the patch and clears the receipt.
+  fs.renameSync(movedPath(), fixture.ledgerFile);
+  await manualTesting.flushReceipt(attemptId, receipt);
+  assert.equal(manualTesting.receipts.has(attemptId), false, 'committed receipt must be cleared once persisted');
+  assert.equal(readShadow(fixture).notice_status, 'submitted');
+  assert.equal(userFrames(fixture.claude).length, 1);
+  assert.equal(fixture.notices.length, 1);
+});
+
+test('R2-C4-P2#8: retryManualNotice recovers an in-memory submitted send receipt advertised as notice_retryable', windowsOnly, async t => {
+  const fixture = await setup(t);
+  let readOnly = true;
+  const origRename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (src, dst) => {
+    if (readOnly && dst === fixture.ledgerFile && JSON.parse(fs.readFileSync(src, 'utf8')).records[recordKey(fixture.args)].send_status === 'submitted') {
+      throw fault('EROFS');
+    }
+    return origRename(src, dst);
+  });
+  const first = await manualSend(fixture.args, fixture.context);
+  assert.equal(first.outcome.reason, 'settlement_failed');
+  assert.equal(first.outcome.delivered, true);
+  assert.equal(readShadow(fixture).send_status, 'sending');
+  const oldAttemptId = readShadow(fixture).attempt_id;
+  assert.ok(manualTesting.receipts.has(oldAttemptId), 'send receipt must be retained in memory');
+
+  // Projection advertises notice_retryable: true from the in-memory send receipt.
+  const [visible] = history(fixture);
+  assert.deepEqual([visible.send_status, visible.notice_status, visible.notice_retryable], ['submitted', 'pending', true]);
+
+  // While ledger write is still blocked, retryManualNotice preserves notice_retryable and the in-memory receipt.
+  const args = { session_id: fixture.args.session_id, message_id: fixture.args.message_id };
+  const blocked = await retryManualNotice(args, fixture.context);
+  assert.equal(blocked.notice_retryable, true);
+  assert.equal(blocked.notice_outcome.reason, 'state_unavailable');
+  assert.ok(manualTesting.receipts.has(oldAttemptId), 'failed claim write must preserve in-memory receipt');
+  assert.equal(fixture.notices.length, 0);
+
+  // Restore write access: retryManualNotice recovers the in-memory receipt, posts the notice once, and deletes the old receipt.
+  readOnly = false;
+  fs.renameSync.mock.restore();
+  const retried = await retryManualNotice(args, fixture.context);
+  assert.equal(retried.delivery.status, 'submitted');
+  assert.equal(retried.notice_status, 'submitted');
+  assert.equal(retried.notice_retryable, false);
+  assert.equal(readShadow(fixture).send_status, 'submitted');
+  assert.equal(readShadow(fixture).notice_status, 'submitted');
+  assert.equal(manualTesting.receipts.has(oldAttemptId), false, 'recovered send receipt must be deleted after commit');
+  assert.equal(userFrames(fixture.claude).length, 1);
+  assert.equal(fixture.notices.length, 1);
+});
+
+test('R3-C4-P2#2: retry_failed: true surfaces lock, storage, deadline, and cancel failures instead of returning a stale prior failure while preserving D04 read-only replays', windowsOnly, async t => {
+  async function failedRetryFixture(sub) {
+    const f = await setup(sub);
+    const savedKey = fs.readFileSync(f.keyPath);
+    fs.unlinkSync(f.keyPath);
+    const first = await manualSend(f.args, f.context);
+    assert.equal(first.delivery.status, 'failed');
+    assert.equal(first.outcome.delivered, false);
+    assert.ok(['after_fix', 'same_id'].includes(first.outcome.retry), `expected retryable prior failure, got ${first.outcome.retry}`);
+    assert.equal(first.notice_status, 'pending');
+    fs.writeFileSync(f.keyPath, savedKey);
+    return { f, first };
+  }
+
+  await t.test('storage failure surfaces state_unavailable on retry_failed: true while preserving read-only replay without retry_failed', async sub => {
+    const { f, first } = await failedRetryFixture(sub);
+    const origRename = fs.renameSync;
+    sub.mock.method(fs, 'renameSync', (src, dst) => {
+      if (dst === f.ledgerFile) throw fault('EROFS');
+      return origRename(src, dst);
+    });
+    await assert.rejects(
+      manualSend({ ...f.args, retry_failed: true }, f.context),
+      { reason: 'state_unavailable' },
+    );
+    // D04 read-only replay without retry_failed still returns the known recorded failure.
+    const replay = await manualSend(f.args, f.context);
+    assert.equal(replay.delivery.status, 'failed');
+    assert.equal(replay.outcome.reason, first.outcome.reason);
+    assert.equal(userFrames(f.claude).length, 0);
+  });
+
+  await t.test('lock contention surfaces state_busy on retry_failed: true', async sub => {
+    const { f } = await failedRetryFixture(sub);
+    const held = blockManualLock(sub, f);
+    const normal = performance.now.bind(performance);
+    let elapsed = 0;
+    sub.mock.method(performance, 'now', () => normal() + elapsed);
+    const call = startCall({ deadlineMs: 30_000 });
+    sub.after(() => call.dispose());
+    const pending = assert.rejects(
+      manualSend({ ...f.args, retry_failed: true }, { ...f.context, signal: call.signal }),
+      { reason: 'state_busy' },
+    );
+    await held.contended;
+    elapsed = 6_000;
+    await pending;
+    held.release();
+    assert.equal(userFrames(f.claude).length, 0);
+  });
+
+  await t.test('call deadline surfaces BRIDGE_DEADLINE on retry_failed: true', async sub => {
+    const { f } = await failedRetryFixture(sub);
+    const held = blockManualLock(sub, f);
+    const normal = performance.now.bind(performance);
+    let elapsed = 0;
+    sub.mock.method(performance, 'now', () => normal() + elapsed);
+    const call = startCall({ deadlineMs: 15_000 });
+    sub.after(() => call.dispose());
+    const pending = assert.rejects(
+      manualSend({ ...f.args, retry_failed: true }, { ...f.context, signal: call.signal }),
+      { code: 'BRIDGE_DEADLINE' },
+    );
+    await held.contended;
+    elapsed = 16_000;
+    await pending;
+    held.release();
+    assert.equal(userFrames(f.claude).length, 0);
+  });
+
+  await t.test('cancellation surfaces ABORT_ERR on retry_failed: true', async sub => {
+    const { f } = await failedRetryFixture(sub);
+    const held = blockManualLock(sub, f);
+    const controller = new AbortController();
+    const pending = assert.rejects(
+      manualSend({ ...f.args, retry_failed: true }, { ...f.context, signal: controller.signal }),
+      { code: 'ABORT_ERR' },
+    );
+    await held.contended;
+    await turn();
+    controller.abort();
+    await pending;
+    held.release();
+    assert.equal(userFrames(f.claude).length, 0);
+  });
+
+  await t.test('D04 read-only replay is preserved on retry_failed: true for submitted, uncertain, sending, and non-retryable failures', async sub => {
+    const blockLockWithErofs = (tCtx, f) => {
+      const lockDir = path.dirname(f.ledgerFile);
+      const origLink = fs.linkSync;
+      return tCtx.mock.method(fs, 'linkSync', (src, dst) => {
+        if (path.dirname(dst) === lockDir) throw fault('EROFS');
+        return origLink(src, dst);
+      });
+    };
+
+    // 1. Submitted delivery replays even with retry_failed: true when storage is read-only.
+    {
+      const f = await setup(sub);
+      const sent = await manualSend(f.args, f.context);
+      assert.equal(sent.delivery.status, 'submitted');
+      const mock = blockLockWithErofs(sub, f);
+      const replay = await manualSend({ ...f.args, retry_failed: true }, f.context);
+      mock.mock.restore();
+      assert.equal(replay.delivery.status, 'submitted');
+      assert.equal(replay.outcome.reason, 'already_submitted');
+      assert.equal(userFrames(f.claude).length, 1);
+    }
+
+    // 2. Non-retryable (legacy/reasonless) failure replays even with retry_failed: true when storage is read-only.
+    {
+      const { f } = await failedRetryFixture(sub);
+      const ledger = JSON.parse(fs.readFileSync(f.ledgerFile, 'utf8'));
+      delete ledger.records[recordKey(f.args)].send_reason;
+      fs.writeFileSync(f.ledgerFile, JSON.stringify(ledger, null, 2) + '\n');
+      const mock = blockLockWithErofs(sub, f);
+      const replay = await manualSend({ ...f.args, retry_failed: true }, f.context);
+      mock.mock.restore();
+      assert.equal(replay.delivery.status, 'failed');
+      assert.equal(replay.outcome.reason, 'prior_failed');
+      assert.equal(userFrames(f.claude).length, 0);
+    }
+
+    // 3. Uncertain (abandoned sending) replays even with retry_failed: true when storage is read-only.
+    {
+      const { f } = await failedRetryFixture(sub);
+      const ledger = JSON.parse(fs.readFileSync(f.ledgerFile, 'utf8'));
+      Object.assign(ledger.records[recordKey(f.args)], { send_status: 'sending', sender_pid: 2_147_483_647 });
+      delete ledger.records[recordKey(f.args)].send_reason;
+      fs.writeFileSync(f.ledgerFile, JSON.stringify(ledger, null, 2) + '\n');
+      const mock = blockLockWithErofs(sub, f);
+      const replay = await manualSend({ ...f.args, retry_failed: true }, f.context);
+      mock.mock.restore();
+      assert.equal(replay.delivery.status, 'uncertain');
+      assert.equal(replay.outcome.reason, 'prior_uncertain');
+    }
+
+    // 4. Live in-flight sending replays even with retry_failed: true when storage is read-only.
+    {
+      const { f } = await failedRetryFixture(sub);
+      const ledger = JSON.parse(fs.readFileSync(f.ledgerFile, 'utf8'));
+      Object.assign(ledger.records[recordKey(f.args)], {
+        send_status: 'sending',
+        sender_pid: process.pid,
+        writer_id: randomUUID(),
+        attempt_id: randomUUID(),
+      });
+      delete ledger.records[recordKey(f.args)].send_reason;
+      fs.writeFileSync(f.ledgerFile, JSON.stringify(ledger, null, 2) + '\n');
+      const mock = blockLockWithErofs(sub, f);
+      const replay = await manualSend({ ...f.args, retry_failed: true }, f.context);
+      mock.mock.restore();
+      assert.equal(replay.delivery.status, 'sending');
+      assert.equal(replay.outcome.reason, 'in_flight');
+    }
+  });
 });

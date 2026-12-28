@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createClaudeModInbox, sendToClaudeMod } from '../lib/providers/claude/mod-inbox.mjs';
+import { claudeModReceiver } from '../lib/providers/claude/mod-receiver.mjs';
 
 function fixture(t) {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-mod-'));
@@ -60,6 +61,28 @@ test('authenticated queue receipts precede polling and a renewing busy mod can o
   assert.equal(inbox.hasPending(), false);
   const record = fs.readFileSync(f.registration, 'utf8');
   assert.ok(!record.includes(f.endpoint.token) && !record.includes('A new message'));
+});
+
+test('repeated polls for a lost claim keep the same FIFO open past the initial lease', async t => {
+  const f = fixture(t), inbox = f.open();
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  const receiver = claudeModReceiver({ resolve: async () => ({ ...f.endpoint, entrypoint: 'cli' }), open: () => inbox });
+  const args = { action: 'take', instance: randomUUID(), session_id: f.endpoint.sessionId };
+  const context = { callerSessionId: args.session_id, metadata: { 'claudecode/toolUseId': 'toolu_plugin_test' } };
+  try {
+    await inbox.ready();
+    assert.equal((await f.send({ message: 'head' })).status, 'queued');
+    const first = await receiver.call(args, context);
+    assert.equal(first.text, 'head');
+    for (let retry = 0; retry < 3; retry++) {
+      now += 15_000;
+      assert.deepEqual(await receiver.call(args, context), first);
+    }
+    assert.equal((await f.send({ message: 'follower' }))?.status, 'queued');
+    await receiver.call({ ...args, action: 'settle', id: first.id, accepted: true }, context);
+    assert.equal((await receiver.call(args, context)).text, 'follower');
+  } finally { await receiver.close(); }
 });
 
 test('a later sender can finish uploading first while consumption stays in admission order', async t => {
@@ -350,4 +373,208 @@ test('an idle listener yields and a stale registration with a live owner PID can
   await third.ready();
   assert.equal((await f.send({ message: 'after reload' })).status, 'queued');
   assert.equal((await third.take()).text, 'after reload');
+});
+
+test('C5-P1#2: mod-inbox registration reader retries transient sharing violations, open/read sameFile races, and fresh-mtime truncated JSON', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+
+  // 1. Transient sharing violation (EPERM on win32, EBUSY cross-platform) on openSync retries and succeeds.
+  {
+    const transientCode = process.platform === 'win32' ? 'EPERM' : 'EBUSY';
+    const origOpen = fs.openSync;
+    let attempts = 0;
+    const mock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+      if (file === f.registration && attempts++ < 2) {
+        throw Object.assign(new Error('transient mod-inbox sharing violation'), { code: transientCode });
+      }
+      return origOpen.call(fs, file, ...rest);
+    });
+    try {
+      const res = await f.send({ message: 'after sharing retry' });
+      assert.equal(res.status, 'queued');
+      assert.ok(attempts >= 3);
+      const item = await inbox.take();
+      assert.equal(item.text, 'after sharing retry');
+      inbox.settle(item.id, true);
+    } finally { mock.mock.restore(); }
+  }
+
+  // 2. Transient open-phase sameFile mismatch retries and succeeds.
+  {
+    const origFstat = fs.fstatSync;
+    let mismatched = false;
+    const mock = t.mock.method(fs, 'fstatSync', (fd, ...rest) => {
+      const stat = origFstat.call(fs, fd, ...rest);
+      if (!mismatched) {
+        mismatched = true;
+        const badIno = typeof stat.ino === 'bigint' ? stat.ino + 1234n : stat.ino + 1234;
+        return { ...stat, ino: badIno, isFile: () => true, isSymbolicLink: () => false };
+      }
+      return stat;
+    });
+    try {
+      const res = await f.send({ message: 'after sameFile retry' });
+      assert.equal(res.status, 'queued');
+      assert.equal(mismatched, true);
+      const item = await inbox.take();
+      assert.equal(item.text, 'after sameFile retry');
+      inbox.settle(item.id, true);
+    } finally { mock.mock.restore(); }
+  }
+
+  // 3. Transient lstat -> open ENOENT race retries and succeeds.
+  {
+    const origOpen = fs.openSync;
+    let raced = false;
+    const mock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+      if (file === f.registration && !raced) {
+        raced = true;
+        throw Object.assign(new Error('renamed mid-open'), { code: 'ENOENT' });
+      }
+      return origOpen.call(fs, file, ...rest);
+    });
+    try {
+      const res = await f.send({ message: 'after enoent race' });
+      assert.equal(res.status, 'queued');
+      assert.equal(raced, true);
+      const item = await inbox.take();
+      assert.equal(item.text, 'after enoent race');
+      inbox.settle(item.id, true);
+    } finally { mock.mock.restore(); }
+  }
+
+  // 4. Fresh-mtime truncated JSON (reaches JSON.parse SyntaxError) retries and succeeds once the full JSON is written.
+  {
+    const fullText = fs.readFileSync(f.registration, 'utf8');
+    fs.writeFileSync(f.registration, '{"pid":');
+    const origLstat = fs.lstatSync;
+    let seenTruncated = 0;
+    const mock = t.mock.method(fs, 'lstatSync', (target, ...rest) => {
+      if (target === f.registration && seenTruncated === 3) {
+        seenTruncated++;
+        fs.writeFileSync(f.registration, fullText);
+      } else if (target === f.registration) {
+        seenTruncated++;
+      }
+      return origLstat.call(fs, target, ...rest);
+    });
+    try {
+      const res = await f.send({ message: 'after fresh-json retry' });
+      assert.equal(res.status, 'queued');
+      assert.ok(seenTruncated >= 4);
+      const item = await inbox.take();
+      assert.equal(item.text, 'after fresh-json retry');
+      inbox.settle(item.id, true);
+    } finally {
+      mock.mock.restore();
+      fs.writeFileSync(f.registration, fullText);
+    }
+  }
+});
+
+test('R2-C5#2 & #3: mod-inbox statSnapshot uses bigint lstat and publish() skips transient Atomics.wait retries under state.lock', async t => {
+  const f = fixture(t), inbox = f.open(), dir = path.dirname(f.registration);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const transientCode = process.platform === 'win32' ? 'EPERM' : 'EBUSY';
+
+  // 1. Seed 8 locked neighbor registrations; publish() must fail fast (1 openSync per neighbor, zero Atomics.wait starvation under state.lock).
+  const lockedNeighbors = new Map();
+  for (let i = 1; i <= 8; i++) {
+    const pid = f.endpoint.pid + 100 + i;
+    const neighborFile = path.join(dir, `${pid}.json`);
+    fs.writeFileSync(neighborFile, JSON.stringify({ pid, owner: pid, window: 'w', generation: randomUUID(), port: 12345 }));
+    lockedNeighbors.set(neighborFile, 0);
+  }
+  const origOpen = fs.openSync;
+  const openMock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+    if (lockedNeighbors.has(file)) {
+      lockedNeighbors.set(file, lockedNeighbors.get(file) + 1);
+      throw Object.assign(new Error('locked mod-inbox neighbor'), { code: transientCode });
+    }
+    return origOpen.call(fs, file, ...rest);
+  });
+  try {
+    const started = performance.now();
+    await inbox.ready();
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 500, `publish() under state.lock must not sleep 600ms per locked neighbor, took ${elapsed}ms`);
+    for (const [file, count] of lockedNeighbors) {
+      assert.equal(count, 1, `neighbor ${path.basename(file)} must be read once with retryTransient=false`);
+    }
+  } finally {
+    openMock.mock.restore();
+    for (const file of lockedNeighbors.keys()) fs.unlinkSync(file);
+  }
+
+  // 2. statSnapshot uses { bigint: true } and preserves 64-bit ino/mtimeNs/ctimeNs while recovering from fresh truncated JSON.
+  const fullText = fs.readFileSync(f.registration, 'utf8');
+  fs.writeFileSync(f.registration, '{"pid":');
+  const origLstat = fs.lstatSync;
+  const origFstat = fs.fstatSync;
+  const seenBigint = [];
+  let attempt = 0;
+  let lstatInAttempt = 0;
+  let restored = false;
+  let trackedFd = -1;
+  const baseIno = 9007199254740992n; // 2^53: baseIno vs baseIno + 1n lose precision as float64 Number.
+  const nowNs = BigInt(Date.now()) * 1_000_000n;
+  const synthStat = (stat, step) => ({
+    dev: stat.dev,
+    ino: baseIno + BigInt(step % 2),
+    size: stat.size,
+    mtimeNs: nowNs + BigInt(step),
+    ctimeNs: nowNs + BigInt(step),
+    mtimeMs: nowNs / 1_000_000n,
+    isFile: () => true,
+    isSymbolicLink: () => false,
+  });
+
+  const openTrackMock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+    const fd = origOpen.call(fs, file, ...rest);
+    if (file === f.registration && !restored) trackedFd = fd;
+    return fd;
+  });
+  const fstatMock = t.mock.method(fs, 'fstatSync', (fd, options, ...rest) => {
+    const stat = origFstat.call(fs, fd, options, ...rest);
+    if (!restored && fd === trackedFd && options?.bigint) {
+      return synthStat(stat, attempt);
+    }
+    return stat;
+  });
+  const lstatMock = t.mock.method(fs, 'lstatSync', (target, options, ...rest) => {
+    const stat = origLstat.call(fs, target, options, ...rest);
+    if (target === f.registration) {
+      seenBigint.push(Boolean(options?.bigint));
+      if (!restored && options?.bigint) {
+        lstatInAttempt++;
+        const currentStep = attempt;
+        if (lstatInAttempt === 3) {
+          // 3rd lstat is statSnapshot after JSON.parse fails; advance attempt for next loop.
+          lstatInAttempt = 0;
+          attempt++;
+          if (attempt >= 4) {
+            restored = true;
+            fs.writeFileSync(f.registration, fullText);
+          }
+        }
+        return synthStat(stat, currentStep);
+      }
+    }
+    return stat;
+  });
+  try {
+    const res = await f.send({ message: 'after bigint snapshot retry' });
+    assert.equal(res.status, 'queued');
+    assert.ok(attempt >= 4, 'must retry across multiple statSnapshot calls');
+    assert.ok(seenBigint.length >= 12 && seenBigint.every(Boolean), 'all lstatSync calls on mod-inbox registration must pass { bigint: true }');
+    const item = await inbox.take();
+    assert.equal(item.text, 'after bigint snapshot retry');
+    inbox.settle(item.id, true);
+  } finally {
+    lstatMock.mock.restore();
+    fstatMock.mock.restore();
+    openTrackMock.mock.restore();
+    fs.writeFileSync(f.registration, fullText);
+  }
 });

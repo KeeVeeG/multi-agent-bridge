@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import test from 'node:test';
+import { getBridgeConversation } from '../lib/bridge-history.mjs';
+import { listMessages, repairSettlement, retainSettlement, saveJson } from '../lib/call-store.mjs';
+import { defaultStateDir, ensureStateDirectory, legacyStatePaths } from '../lib/state-directory.mjs';
+import { allocateOrder, createSession, getSession, readSession, recordMessage, withStateLock } from '../lib/store.mjs';
+import { nativeFixture } from './native-helpers.mjs';
+
+const lock = (_, run) => run();
+async function setup(t) {
+  const owner = { ...await nativeFixture(t), threadId: randomUUID() };
+  const session = createSession(owner, { lock(s, run) {
+    fs.mkdirSync(s.dir, { recursive: true });
+    return run();
+  } });
+  const route = { from: { kind: 'codex', id: owner.threadId }, to: { kind: 'claude', id: randomUUID() } };
+  const add = id => recordMessage(session, { id, route, direction: 'to_claude', message: 'body-' + id }, { lock, order: 1 });
+  const page = cursor => getBridgeConversation({ stateDir: owner.stateDir, ownerThreadId: owner.threadId, sessionId: route.to.id, limit: 1, cursor });
+  return { owner, session, add, page };
+}
+
+test('a ledger or order clock that vanishes after observation cannot become fresh state', async t => {
+  const { owner, session } = await setup(t);
+  const clock = path.join(owner.stateDir, 'order', 'clock.json');
+  fs.mkdirSync(path.dirname(clock));
+  fs.writeFileSync(clock, '9000000000000000');
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    if (file === clock || file === session.stateFile) throw Object.assign(new Error(), { code: 'ENOENT' });
+    return open(file, ...args);
+  });
+  let now = 0;
+  t.mock.method(performance, 'now', () => now += 2000);
+  const outcome = fn => { try { fn(); } catch (error) { return error.reason; } };
+  assert.deepEqual([outcome(() => getSession(owner)), outcome(() => allocateOrder(session, { lock }))],
+    ['state_unavailable', 'state_unavailable']);
+  fs.openSync.mock.restore();
+  assert.equal(fs.readFileSync(clock, 'utf8'), '9000000000000000');
+});
+
+test('both writers preserve the readable ledger when the next snapshot would exceed its byte limit', async t => {
+  const { session, add } = await setup(t);
+  const before = fs.readFileSync(session.stateFile);
+  const state = readSession(session);
+  const byteLength = Buffer.byteLength;
+  // Model the serialized UTF-8 length without allocating a 32 MiB fixture.
+  t.mock.method(Buffer, 'byteLength', (value, ...args) => typeof value === 'string' && value.includes('"messages"')
+    ? 32 * 1024 * 1024 + 1 : byteLength(value, ...args));
+  assert.throws(() => add('oversize'), { reason: 'state_unavailable' });
+  await assert.rejects(saveJson(session.stateFile, state), { reason: 'state_unavailable' });
+  assert.deepEqual(fs.readFileSync(session.stateFile), before);
+});
+
+test('malformed UTF-8 never becomes replacement text in a receipt or a history page', async t => {
+  const { session, add, page } = await setup(t);
+  add('invalid');
+  const bytes = fs.readFileSync(session.stateFile);
+  bytes[bytes.indexOf('body-invalid')] = 0xff;
+  fs.writeFileSync(session.stateFile, bytes);
+  const result = await page();
+  assert.deepEqual([result.incomplete, result.messages.length], [true, 0]);
+  assert.throws(() => readSession(session), { reason: 'state_unavailable' });
+});
+
+test('a malformed local route cannot hide a receipt behind a new host field or advance its cursor', async t => {
+  const { session, add, page } = await setup(t);
+  add('a'); add('b');
+  const first = await page();
+  assert.ok(first.next_cursor);
+  const state = readSession(session);
+  const earlier = Object.values(state.messages).find(record => record.id !== first.messages[0].id);
+  earlier.route.from.host_id = 'ssh:remote';
+  fs.writeFileSync(session.stateFile, JSON.stringify(state));
+  const damaged = await page(first.next_cursor);
+  assert.equal(damaged.incomplete, true);
+  assert.equal(damaged.next_cursor, first.next_cursor);
+  assert.deepEqual(damaged.messages, []);
+});
+
+test('a waiter polls a held lock without repeatedly creating and deleting publication files', async t => {
+  const { root } = await nativeFixture(t);
+  const file = path.join(root, 'state.lock');
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, token: 'held' }));
+  const link = fs.linkSync, open = fs.openSync;
+  let publications = 0, reads = 0;
+  t.mock.method(fs, 'linkSync', (source, target) => {
+    if (target === file) publications++;
+    return link(source, target);
+  });
+  t.mock.method(fs, 'openSync', (target, ...args) => {
+    if (target === file && ++reads === 4) fs.unlinkSync(file);
+    return open(target, ...args);
+  });
+  assert.equal(withStateLock(root, () => 'done', { probe: () => null }), 'done');
+  assert.ok(publications <= 2);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('a pinned legacy root cannot be redirected through a new junction between calls', async t => {
+  const { root } = await nativeFixture(t);
+  const [legacy] = legacyStatePaths(root);
+  const alternate = path.join(root, 'alternate');
+  fs.mkdirSync(legacy, { recursive: true });
+  fs.mkdirSync(alternate);
+  const select = () => defaultStateDir({ homeDir: root, env: { MULTI_AGENT_BRIDGE_STATE_DIR: legacy } });
+  const selected = select();
+  fs.renameSync(legacy, path.join(root, 'original'));
+  fs.symlinkSync(alternate, legacy, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => ensureStateDirectory(path.join(selected, 'sender')), { reason: 'state_unavailable' });
+  assert.throws(select, { reason: 'state_unavailable' });
+  assert.deepEqual(fs.readdirSync(alternate), []);
+});
+
+test('a warm worker cannot follow a replaced session directory to an unchanged ledger', async t => {
+  const { owner, session, add } = await setup(t);
+  add('warm');
+  fs.appendFileSync(session.stateFile, ' '.repeat(512 * 1024));
+  assert.equal((await listMessages(session, 1)).rows.length, 1);
+  const moved = path.join(owner.root, 'moved');
+  fs.renameSync(session.dir, moved);
+  fs.symlinkSync(moved, session.dir, process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(async () => listMessages(session, 1), { reason: 'state_unavailable' });
+});
+
+test('a stale lookup cannot discard the retained outcome of a newer attempt', async t => {
+  const { session, add } = await setup(t);
+  const current = add('pending').message;
+  const stale = { ...current, attemptId: randomUUID(), status: 'failed' };
+  retainSettlement(session, current, { route: current.route, status: 'submitted' });
+  const saved = readSession(session);
+  fs.unlinkSync(session.stateFile);
+  try {
+    await assert.rejects(repairSettlement(session, stale), { reason: 'prior_uncertain' });
+  } finally {
+    const restored = Object.values(saved.messages)[0];
+    restored.status = 'submitted';
+    fs.writeFileSync(session.stateFile, JSON.stringify(saved));
+    await repairSettlement(session, restored);
+  }
+});

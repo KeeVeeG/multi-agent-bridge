@@ -13,12 +13,18 @@ const permanent = message => Object.assign(new Error(message), { permanent: true
 // Windows: one long-lived PowerShell answers creation-time queries over stdio. A shell per
 // query costs hundreds of milliseconds, seconds under load; a query to the running helper costs
 // about one. It reads one decimal PID per line and prints S:<FILETIME>, E:N (no such process or it
-// exited) or E:F (the OS refused the query). Only validated PIDs are written to it.
+// exited), E:A (access denied for that specific PID, e.g. elevated/SYSTEM recycled PID), or E:F
+// (the OS refused the query). Calling .get_StartTime() avoids PowerShell 5.1 property-getter
+// swallowing of Win32Exception into $null, a single untyped catch with explicit -is checks avoids
+// PS 5.1 typed-catch DLR/JIT misrouting after ~44-100 queries, and finally disposes $p. Only
+// validated PIDs are written to it.
 const HELPER_SCRIPT = "$ErrorActionPreference='Stop';[Console]::Out.WriteLine('R');" +
   "while($null -ne ($l=[Console]::In.ReadLine())){$n=0;if(-not [int]::TryParse($l,[ref]$n)){[Console]::Out.WriteLine('E:F');continue};" +
-  "try{[Console]::Out.WriteLine('S:'+[Diagnostics.Process]::GetProcessById($n).StartTime.ToFileTimeUtc().ToString())}" +
-  "catch [ArgumentException]{[Console]::Out.WriteLine('E:N')}catch [InvalidOperationException]{[Console]::Out.WriteLine('E:N')}" +
-  "catch{[Console]::Out.WriteLine('E:F')}}";
+  "try{$p=[Diagnostics.Process]::GetProcessById($n);try{[Console]::Out.WriteLine('S:'+$p.get_StartTime().ToFileTimeUtc().ToString())}finally{$p.Dispose()}}" +
+  "catch{$e=$_.Exception;while($e -is [Management.Automation.MethodInvocationException] -and $e.InnerException){$e=$e.InnerException};" +
+  "if($e -is [ArgumentException] -or $e -is [InvalidOperationException]){[Console]::Out.WriteLine('E:N')}" +
+  "elseif($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 5){[Console]::Out.WriteLine('E:A')}" +
+  "else{[Console]::Out.WriteLine('E:F')}}}";
 // The helper exits after this long without queries, so an idle bridge holds no extra process.
 const HELPER_IDLE_MS = 60_000;
 
@@ -73,13 +79,15 @@ class WindowsProcessHelper {
       this.failAll(error.code === 'ENOENT' ? permanent('PowerShell is unavailable.') : transient('PowerShell could not start.'));
       return;
     }
-    const helper = { child, ready: false, buffer: '' };
+    const helper = { child, ready: false, buffer: '',
+      pipeFailed: () => this.lost(helper, transient('The process check helper pipe failed.')) };
     this.child = helper;
     // Only active jobs keep the bridge alive; pump() releases the child as soon as the queue drains.
     child.stdin?.unref?.();
     child.stdout?.unref?.();
     child.stdout?.setEncoding('utf8');
-    child.stdin?.on('error', () => {});
+    child.stdin?.on('error', helper.pipeFailed);
+    child.stdout?.on('error', helper.pipeFailed);
     child.on('error', error => this.lost(helper, error.code === 'ENOENT'
       ? permanent('PowerShell is unavailable.') : transient('PowerShell could not start.')));
     child.on('exit', () => this.lost(helper, transient('The process check helper exited.')));
@@ -106,6 +114,7 @@ class WindowsProcessHelper {
     if (!job) { this.lost(helper, transient('The process check helper answered out of turn.')); return; }
     if (line.startsWith('S:') && FILETIME.test(line.slice(2))) this.settle(job, null, { start: line.slice(2) });
     else if (line === 'E:N') this.settle(job, null, { missing: true });
+    else if (line === 'E:A') this.settle(job, null, { accessDenied: true });
     else if (line === 'E:F') this.settle(job, permanent('Windows refused the process check.'));
     else this.lost(helper, transient('The process check helper returned malformed output.'), job);
     this.pump();
@@ -142,7 +151,9 @@ class WindowsProcessHelper {
     if (!this.child.ready) return;
     const job = this.queue.shift();
     this.active = job;
-    this.child.child.stdin.write(`${job.pid}\n`);
+    const helper = this.child;
+    try { helper.child.stdin.write(`${job.pid}\n`); }
+    catch { helper.pipeFailed(); }
   }
 
   stop() {
@@ -179,8 +190,8 @@ function macProcessStart(pid, signal) {
   });
 }
 
-/** Ask the OS for a process's creation token: { start } or { missing: true }. Throws an error marked
- * `transient` when another attempt may succeed, and `permanent` when the check cannot run here. */
+/** Ask the OS for a process's creation token: { start }, { missing: true } or { accessDenied: true }.
+ * Throws an error marked `transient` when another attempt may succeed, and `permanent` when the check cannot run here. */
 export function readProcessStart(pid, { platform = process.platform, signal } = {}) {
   if (platform === 'win32') {
     windowsHelper ??= new WindowsProcessHelper();
@@ -193,10 +204,11 @@ export function readProcessStart(pid, { platform = process.platform, signal } = 
 export const testing = { WindowsProcessHelper };
 
 /**
- * Verify the registry's creation token against the actual local process. A confirmed change or exit
- * fails at once; a check that cannot finish is retried within the call deadline and then reported as
- * unverified, never as a change. The injectable probe and platform keep policy tests independent of
- * the host. `kind` on the thrown error: invalid, changed, exited, unverified or unavailable.
+ * Verify the registry's creation token against the actual local process. A confirmed change, exit
+ * or per-PID access denial fails at once; a check that cannot finish is retried within the call
+ * deadline and then reported as unverified, never as a change. The injectable probe and platform
+ * keep policy tests independent of the host. `kind` on the thrown error: invalid, changed, exited,
+ * access_denied, unverified or unavailable.
  */
 export async function verifyClaudeProcess(record, { platform = process.platform, hostName = hostname(),
   probe = readProcessStart, signal } = {}) {
@@ -216,19 +228,25 @@ export async function verifyClaudeProcess(record, { platform = process.platform,
   try {
     result = await inquire(async ({ signal: attempt }) => {
       const answer = await probe(record.pid, { platform, signal: attempt });
-      if (answer?.missing === true) return answer;
+      if (answer?.missing === true || answer?.accessDenied === true) return answer;
       const start = typeof answer?.start === 'string' ? answer.start.trim() : '';
       if (!format.test(start)) throw transient('The process check returned malformed output.');
       return { start };
     }, { signal });
   } catch (error) {
     if (error.code === 'ABORT_ERR' || error.code === 'BRIDGE_OUTPUT_BUSY') throw error;
+    if (error.kind === 'access_denied' || error.code === 'PROCESS_ACCESS_DENIED') {
+      throw Object.assign(new Error('Access to inspect this Claude Code process was denied.'), { kind: 'access_denied' });
+    }
     if (error.code === 'BRIDGE_DEADLINE' || error.transient || error.inconclusive) {
       throw Object.assign(new Error('Could not verify the Claude Code process in time.'), { kind: 'unverified' });
     }
     throw Object.assign(new Error('The Claude Code process check cannot run on this computer.'), { kind: 'unavailable' });
   }
   if (result.missing) throw Object.assign(new Error('The Claude Code process has exited.'), { kind: 'exited' });
+  if (result.accessDenied) {
+    throw Object.assign(new Error('Access to inspect this Claude Code process was denied.'), { kind: 'access_denied' });
+  }
   if (result.start !== record.procStart) {
     throw Object.assign(new Error('The running process does not match the Claude Code registration.'), { kind: 'changed' });
   }

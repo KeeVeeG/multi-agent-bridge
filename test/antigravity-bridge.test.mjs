@@ -5,17 +5,18 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
-import { antigravityConversationId, CALLER_TTL_MS, hashAntigravityArgs, lookupAntigravityCaller, recordAntigravityCaller, resolveAntigravityCaller, TOOL_ARGS_TTL_MS } from '../lib/providers/antigravity/caller.mjs';
+import { antigravityConversationId, CALLER_TTL_MS, hasAntigravityCallerMetadata, hasAntigravitySubagentMetadata, hashAntigravityArgs, lookupAntigravityCaller, recordAntigravityCaller, resolveAntigravityCaller, TOOL_ARGS_TTL_MS } from '../lib/providers/antigravity/caller.mjs';
 import { ANTIGRAVITY_PARTIAL_LIST_WARNING, ANTIGRAVITY_STALE_LIST_WARNING } from '../lib/providers/antigravity/client.mjs';
-import { startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
+import { computeLsKey, listAntigravityConversations, probeAntigravityHost, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
+import { CallDeadlineError } from '../lib/call-time.mjs';
 import { readProcessStart, stopProcessProbe } from '../lib/providers/claude/process.mjs';
 import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
 import { publishCodexHost } from '../lib/providers/codex/host.mjs';
@@ -1860,8 +1861,7 @@ test('Wave 1B: deliver() avoids redundant GetConversation hops via resolveAntigr
           res.end(JSON.stringify({ conversation: found }));
           return;
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ conversations: [...convs.values()] }));
+        res.writeHead(404).end('{"code":"unimplemented"}');
       });
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -2038,4 +2038,1276 @@ test('Wave 1B: caller receivedAt preserves queued toolArgs match without extendi
   assert.equal(fs.existsSync(freshCorrupt), false);
   const recovered = lookupAntigravityCaller({ stateDir: pruneFixture.stateDir, now: baseNow, allowSessionFallback: true });
   assert.equal(recovered?.conversationId, 'conv-after-corrupt');
+});
+
+async function runHookRaw(payload, env, argv = [], extra = {}) {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  let output = '';
+  stdout.setEncoding('utf8');
+  stdout.on('data', chunk => { output += chunk; });
+  const run = runAntigravityCallerHook({ stdin, stdout, env, argv, ...extra });
+  stdin.end(typeof payload === 'string' ? payload : JSON.stringify(payload));
+  await run;
+  return output;
+}
+
+test('P0 regression: preferredHost CallDeadlineError after write records uncertain delivery and refuses retry_failed with prior_uncertain', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `csrf-p0-${crypto.randomUUID()}`;
+  const binary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+
+  let sendAttempts = 0;
+  let onSendReceived = null;
+  const heldSockets = new Set();
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (req.url === '/product.v1.ConversationService/GetConversation' && body.conversationId === 'ag-p0-target') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversation: {
+            conversationId: 'ag-p0-target',
+            annotations: { title: 'P0 Target', archived: false },
+            state: { runState: 'RUN_STATE_IDLE' },
+          },
+        }));
+        return;
+      }
+      if (req.url === '/exa.language_server_pb.LanguageServerService/SendAgentMessage') {
+        sendAttempts++;
+        heldSockets.add(req.socket);
+        req.socket.once('close', () => heldSockets.delete(req.socket));
+        onSendReceived?.();
+        return;
+      }
+      res.writeHead(404).end('{}');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const sock of heldSockets) sock.destroy();
+    return new Promise(resolve => server.close(resolve));
+  });
+  const lsAddress = `127.0.0.1:${server.address().port}`;
+
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress,
+    csrfToken,
+    binary,
+    env: {},
+  });
+  t.after(() => host.close());
+
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+  const claudeContext = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    parentPid: process.pid,
+    processProbe: claude.processProbe,
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: claude.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+
+  const ac = new AbortController();
+  const sendReachedLs = new Promise(resolve => { onSendReceived = resolve; });
+  const pendingSend = executeBridgeTool('send', {
+    app: 'antigravity',
+    target_id: 'ag-p0-target',
+    message: 'Must not double-deliver on deadline',
+    message_id: 'p0-preferred-host-deadline-1',
+  }, { ...claudeContext, signal: ac.signal });
+
+  await sendReachedLs;
+  ac.abort(new CallDeadlineError());
+
+  await assert.rejects(pendingSend, err => {
+    assert.equal(err.deliveryUnknown, true);
+    assert.equal(err.reason, 'delivery_unconfirmed');
+    assert.equal(err.code, 'BRIDGE_DEADLINE');
+    assert.equal(err.outcome?.reason, 'delivery_unconfirmed');
+    assert.equal(err.outcome?.delivered, 'unknown');
+    assert.equal(err.outcome?.retry, 'inspect');
+    assert.equal(err.outcome?.record?.status, 'uncertain');
+    return true;
+  });
+  assert.equal(sendAttempts, 1);
+
+  const ledger = await executeBridgeTool('list_deliveries', { message_id: 'p0-preferred-host-deadline-1' }, claudeContext);
+  assert.equal(ledger.deliveries.length, 1);
+  assert.equal(ledger.deliveries[0].status, 'uncertain');
+
+  // Subsequent retry_failed: true with the same message_id MUST be refused with prior_uncertain (0 duplicate sends)!
+  await assert.rejects(
+    executeBridgeTool('send', {
+      app: 'antigravity',
+      target_id: 'ag-p0-target',
+      message: 'Must not double-deliver on deadline',
+      message_id: 'p0-preferred-host-deadline-1',
+      retry_failed: true,
+    }, claudeContext),
+    err => err.reason === 'prior_uncertain' && err.outcome?.delivered === 'unknown' && err.outcome?.record?.status === 'uncertain',
+  );
+  assert.equal(sendAttempts, 1, 'prior_uncertain refusal must never dispatch a duplicate SendAgentMessage');
+});
+
+test('Native antigravity.google/* MCP _meta resolves caller without hooks and refuses subagents with access_denied', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+
+  // 1. _meta['antigravity.google/conversation_id'] resolves caller cleanly with NO hook files and NO ANTIGRAVITY_* env.
+  const mainId = 'ag-native-meta-main-1';
+  const resolved = await resolveAntigravityCaller({
+    stateDir: fixture.stateDir,
+    env: {},
+    metadata: {
+      'antigravity.google/conversation_id': mainId,
+      'antigravity.google/root_conversation_id': mainId,
+    },
+  });
+  assert.equal(resolved.conversationId, mainId);
+  assert.equal(resolved.source, 'meta');
+  assert.equal(fs.existsSync(path.join(fixture.stateDir, 'antigravity-callers')), false);
+
+  const baseCtx = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+  const sent = await executeBridgeTool('send', {
+    app: 'claude',
+    target_id: claude.sessionId,
+    message: 'From native antigravity.google _meta',
+    message_id: 'ag-native-meta-send-1',
+  }, {
+    ...baseCtx,
+    metadata: {
+      'antigravity.google/conversation_id': mainId,
+      'antigravity.google/root_conversation_id': mainId,
+    },
+  });
+  assert.deepEqual(sent.delivery.from, { app: 'antigravity', id: mainId });
+
+  const deliveries = await executeBridgeTool('list_deliveries', {}, {
+    ...baseCtx,
+    metadata: { 'antigravity.google/conversation_id': mainId },
+  });
+  assert.equal(deliveries.application, 'antigravity');
+  assert.equal(deliveries.sender_id, mainId);
+  assert.equal(deliveries.deliveries.length, 1);
+
+  // _meta['antigravity.google/tool_call_id'] matches PreToolUse hook records cleanly.
+  await invokeCallerHook({
+    hookEventName: 'PreToolUse',
+    conversationId: 'ag-native-tc-conv',
+    toolCallId: 'native-tc-42',
+    toolName: 'list_deliveries',
+    toolInput: {},
+  }, { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir });
+  const byToolCallId = await resolveAntigravityCaller({
+    stateDir: fixture.stateDir,
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+    metadata: { 'antigravity.google/tool_call_id': 'native-tc-42' },
+    toolName: 'list_deliveries',
+    args: {},
+  });
+  assert.equal(byToolCallId.conversationId, 'ag-native-tc-conv');
+
+  // 2. Non-empty antigravity.google/parent_conversation_id fails with access_denied (with or without conversation_id).
+  const msgCountBeforeSubagent = claude.pipe.messages.length;
+  for (const subMeta of [
+    { 'antigravity.google/conversation_id': 'ag-sub-1', 'antigravity.google/parent_conversation_id': mainId },
+    { 'antigravity.google/parent_conversation_id': mainId },
+  ]) {
+    assert.throws(() => antigravityConversationId(subMeta), err => err.reason === 'access_denied');
+    await assert.rejects(
+      executeBridgeTool('send', {
+        app: 'claude',
+        target_id: claude.sessionId,
+        message: 'blocked subagent send',
+        message_id: `sub-parent-${crypto.randomUUID()}`,
+      }, { ...baseCtx, metadata: subMeta }),
+      err => err.reason === 'access_denied',
+    );
+  }
+
+  // 3. Mismatched antigravity.google/root_conversation_id fails with access_denied (both _meta and env callers).
+  assert.throws(
+    () => antigravityConversationId({
+      'antigravity.google/conversation_id': 'ag-child-2',
+      'antigravity.google/root_conversation_id': mainId,
+    }),
+    err => err.reason === 'access_denied',
+  );
+  await assert.rejects(
+    executeBridgeTool('send', {
+      app: 'claude',
+      target_id: claude.sessionId,
+      message: 'blocked mismatched root send',
+      message_id: 'sub-root-mismatch-1',
+    }, {
+      ...baseCtx,
+      metadata: {
+        'antigravity.google/conversation_id': 'ag-child-2',
+        'antigravity.google/root_conversation_id': mainId,
+      },
+    }),
+    err => err.reason === 'access_denied',
+  );
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      env: { ANTIGRAVITY_CONVERSATION_ID: 'ag-child-env' },
+      metadata: { 'antigravity.google/root_conversation_id': mainId },
+    }),
+    err => err.reason === 'access_denied',
+  );
+  assert.equal(claude.pipe.messages.length, msgCountBeforeSubagent, 'refused subagent calls must deliver 0 messages');
+});
+
+test('Antigravity caller hook dead-host self-healing emits one-shot injectSteps on SessionStart/PreInvocation, never on PreToolUse, and stays silent when absent or live', async t => {
+  const fixture = await nativeFixture(t);
+  const hookEnv = { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir };
+  const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+  const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+
+  // 1. Absent antigravity-host.json -> SessionStart and PreInvocation emit "{}\n".
+  assert.equal(await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-heal-1' }, hookEnv), '{}\n');
+  assert.equal(await runHookRaw({ hookEventName: 'PreInvocation', conversationId: 'ag-heal-1' }, hookEnv), '{}\n');
+
+  // 2. Live PID in antigravity-host.json (even alongside a dead fallback entry) -> emits "{}\n".
+  const deadGen0 = crypto.randomUUID();
+  fs.writeFileSync(hostFile, JSON.stringify({
+    schemaVersion: 1,
+    pid: process.pid,
+    port: 49150,
+    generation: crypto.randomUUID(),
+    token: 'b'.repeat(32),
+    publishedAt: Date.now(),
+    hosts: [{
+      schemaVersion: 1,
+      pid: 2_147_483_647,
+      port: 49151,
+      generation: deadGen0,
+      token: 'c'.repeat(32),
+      publishedAt: Date.now() - 5000,
+    }],
+  }));
+  assert.equal(await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-heal-1' }, hookEnv), '{}\n');
+  assert.equal(await runHookRaw({ hookEventName: 'PreInvocation', conversationId: 'ag-heal-1' }, hookEnv), '{}\n');
+
+  // 3. Dead PID only in antigravity-host.json:
+  const deadGen1 = crypto.randomUUID();
+  fs.writeFileSync(hostFile, JSON.stringify({
+    schemaVersion: 1,
+    pid: 2_147_483_647,
+    port: 49152,
+    generation: deadGen1,
+    token: 'd'.repeat(32),
+    publishedAt: Date.now() - 2000,
+    hosts: [],
+  }));
+
+  // 3a. PreToolUse ALWAYS emits "" (both via --event=PreToolUse and payload event) and does NOT consume the dead-host marker!
+  assert.equal(
+    await runHookRaw({
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-heal-1',
+      toolCall: { id: 'tc-dead-1', name: 'call_mcp_tool', args: { ServerName: 'multi-agent-bridge', ToolName: 'bridge_doctor', Arguments: {} } },
+    }, hookEnv, ['--event=PreToolUse']),
+    '',
+  );
+  assert.equal(
+    await runHookRaw({
+      hookEventName: 'PreToolUse',
+      conversationId: 'ag-heal-1',
+      toolCall: { id: 'tc-dead-2', name: 'call_mcp_tool', args: { ServerName: 'multi-agent-bridge', ToolName: 'send', Arguments: {} } },
+    }, hookEnv),
+    '',
+  );
+  assert.equal(fs.existsSync(path.join(callersDir, `dead-host-${deadGen1}.notified`)), false, 'PreToolUse must never consume the dead-host notice marker');
+
+  // 3b. First SessionStart emits one-shot injectSteps systemMessage; second invocation (PreInvocation) emits "{}\n".
+  const firstNoticeRaw = await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-heal-1' }, hookEnv);
+  assert.equal(firstNoticeRaw.endsWith('\n'), true);
+  const firstNotice = JSON.parse(firstNoticeRaw);
+  assert.equal(Array.isArray(firstNotice.injectSteps), true);
+  assert.equal(firstNotice.injectSteps.length, 1);
+  assert.match(firstNotice.injectSteps[0]?.systemMessage?.systemMessage ?? '', /Antigravity bridge host exited/i);
+  assert.match(firstNotice.injectSteps[0]?.systemMessage?.systemMessage ?? '', /antigravity-host\.mjs/);
+  assert.equal(fs.existsSync(path.join(callersDir, `dead-host-${deadGen1}.notified`)), true);
+
+  assert.equal(await runHookRaw({ hookEventName: 'PreInvocation', conversationId: 'ag-heal-1' }, hookEnv), '{}\n');
+  assert.equal(await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-heal-1' }, hookEnv), '{}\n');
+
+  // 3c. A new dead generation triggers a fresh one-shot notice on PreInvocation and cleans up the old marker.
+  const deadGen2 = crypto.randomUUID();
+  fs.writeFileSync(hostFile, JSON.stringify({
+    schemaVersion: 1,
+    pid: 2_147_483_647,
+    port: 49153,
+    generation: deadGen2,
+    token: 'e'.repeat(32),
+    publishedAt: Date.now() - 1000,
+    hosts: [],
+  }));
+  const secondGenRaw = await runHookRaw({ hookEventName: 'PreInvocation', conversationId: 'ag-heal-1' }, hookEnv);
+  const secondGen = JSON.parse(secondGenRaw);
+  assert.match(secondGen.injectSteps?.[0]?.systemMessage?.systemMessage ?? '', /Antigravity bridge host exited/i);
+  assert.equal(fs.existsSync(path.join(callersDir, `dead-host-${deadGen2}.notified`)), true);
+  assert.equal(fs.existsSync(path.join(callersDir, `dead-host-${deadGen1}.notified`)), false, 'old dead-host marker should be cleaned up');
+  assert.equal(await runHookRaw({ hookEventName: 'PreInvocation', conversationId: 'ag-heal-1' }, hookEnv), '{}\n');
+  assert.equal(await runHookRaw({ hookEventName: 'PreToolUse', conversationId: 'ag-heal-1' }, hookEnv, ['--event=PreToolUse']), '');
+
+  // 4. Opportunistic auto-start spawns detached antigravity-host.mjs when LS env vars are present and no live matching lsKey exists.
+  const spawned = [];
+  const lsEnv = {
+    ...hookEnv,
+    ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49999',
+    ANTIGRAVITY_CSRF_TOKEN: 'csrf-autostart-test',
+  };
+  const autoStartOut = await runHookRaw(
+    { hookEventName: 'SessionStart', conversationId: 'ag-heal-1' },
+    lsEnv,
+    [],
+    {
+      spawnImpl(cmd, args, opts) {
+        spawned.push({ cmd, args, opts });
+        return { on() {}, unref() {} };
+      },
+    },
+  );
+  assert.equal(autoStartOut, '{}\n');
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].opts.detached, true);
+  assert.match(spawned[0].args[0], /antigravity-host\.mjs$/);
+
+  // When a live host already has that lsKey, auto-start does NOT spawn again.
+  fs.writeFileSync(hostFile, JSON.stringify({
+    schemaVersion: 1,
+    pid: process.pid,
+    port: 49154,
+    generation: crypto.randomUUID(),
+    token: 'f'.repeat(32),
+    publishedAt: Date.now(),
+    lsKey: computeLsKey(lsEnv.ANTIGRAVITY_LS_ADDRESS, lsEnv.ANTIGRAVITY_CSRF_TOKEN),
+    hosts: [],
+  }));
+  await runHookRaw(
+    { hookEventName: 'SessionStart', conversationId: 'ag-heal-1' },
+    lsEnv,
+    [],
+    {
+      spawnImpl(cmd, args, opts) {
+        spawned.push({ cmd, args, opts });
+        return { on() {}, unref() {} };
+      },
+    },
+  );
+  assert.equal(spawned.length, 1, 'auto-start must skip spawning when matching lsKey host is already live');
+});
+
+test('Actionable Antigravity diagnostics distinguish exited vs absent host and doctor() branches cleanly for ls_unreachable, route_unverified, exited, and absent', async t => {
+  const repairVerbRe = /\b(?:retry|restart|relaunch|open|run|install|start|stop|enable|check)\b/i;
+  const assertCleanChecks = (doc, forbiddenValues) => {
+    const agChecks = doc.checks.filter(c => c.name.startsWith('antigravity_'));
+    assert.ok(agChecks.length >= 1, 'expected antigravity_* checks');
+    for (const check of agChecks) {
+      assert.doesNotMatch(check.detail, repairVerbRe, `${check.name} check.detail must contain zero repair verbs: ${check.detail}`);
+      for (const secret of forbiddenValues) {
+        assert.equal(check.detail.includes(secret), false, `${check.name} check.detail must not leak ${secret}`);
+      }
+    }
+    const serialized = JSON.stringify(doc);
+    for (const secret of forbiddenValues) {
+      assert.equal(serialized.includes(secret), false, `doctor output must not leak ${secret}`);
+    }
+  };
+
+  // 1. Absent antigravity-host.json -> hostState: 'absent', unconfigured setup next_action.
+  {
+    const fixture = await nativeFixture(t);
+    const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+    const probe = await probeAntigravityHost({ stateDir: fixture.stateDir, env: {} });
+    assert.equal(probe.hostState, 'absent');
+    assert.equal(probe.deadHostCount, 0);
+    assert.match(probe.detail, /no host registration file found/i);
+
+    await assert.rejects(
+      listAntigravityConversations({ stateDir: fixture.stateDir, env: {} }),
+      err => err.reason === 'route_unavailable' && /no host registration file found/i.test(err.message),
+    );
+
+    const doc = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: claude.registryDir,
+      processProbe: claude.processProbe,
+      platform: 'win32',
+      metadata: { 'antigravity.google/conversation_id': 'ag-diag-absent' },
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    });
+    assert.equal(doc.diagnosis?.reason, 'route_unavailable');
+    assert.match(doc.diagnosis?.next_action ?? '', /^Start the Antigravity bridge host/);
+    assert.match(doc.diagnosis?.next_action ?? '', /"sidecars"/);
+    assertCleanChecks(doc, [fixture.root, fixture.stateDir]);
+  }
+
+  // 2. Exited/stale antigravity-host.json (dead PID) -> hostState: 'exited', exited-host next_action.
+  {
+    const fixture = await nativeFixture(t);
+    const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+    const deadToken = `deadbeef${crypto.randomBytes(12).toString('hex')}`;
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(fixture.stateDir, 'antigravity-host.json'), JSON.stringify({
+      schemaVersion: 1,
+      pid: 2_147_483_647,
+      port: 49155,
+      generation: crypto.randomUUID(),
+      token: deadToken,
+      publishedAt: Date.now() - 10_000,
+      hosts: [],
+    }));
+
+    const probe = await probeAntigravityHost({ stateDir: fixture.stateDir, env: {} });
+    assert.equal(probe.hostState, 'exited');
+    assert.equal(probe.deadHostCount, 1);
+    assert.match(probe.detail, /1 exited\/stale host registration found in state/i);
+
+    await assert.rejects(
+      listAntigravityConversations({ stateDir: fixture.stateDir, env: {} }),
+      err => err.reason === 'route_unavailable' && /1 exited\/stale host registration in state/i.test(err.message),
+    );
+
+    const doc = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: claude.registryDir,
+      processProbe: claude.processProbe,
+      platform: 'win32',
+      metadata: { 'antigravity.google/conversation_id': 'ag-diag-exited' },
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    });
+    assert.equal(doc.diagnosis?.reason, 'route_unavailable');
+    assert.match(doc.diagnosis?.next_action ?? '', /previously registered Antigravity bridge host exited/i);
+    assert.match(doc.diagnosis?.next_action ?? '', /Relaunch/i);
+    assertCleanChecks(doc, [fixture.root, fixture.stateDir, deadToken]);
+  }
+
+  // 3. ls_unreachable: live host running whose Language Server exited -> hostState: 'ls_unreachable', stale-LS next_action.
+  {
+    const fixture = await nativeFixture(t);
+    const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+    const csrfToken = `csrf-ls-dead-${crypto.randomUUID()}`;
+    const ls = await mockLsServer(t, { csrfToken, conversations: new Map() });
+    const lsAddress = ls.lsAddress;
+    const host = await startAntigravityHostServer({
+      stateDir: fixture.stateDir,
+      lsAddress,
+      csrfToken,
+      binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+      env: {},
+    });
+    t.after(() => host.close());
+    await ls.close();
+
+    const probe = await probeAntigravityHost({ stateDir: fixture.stateDir, env: {} });
+    assert.equal(probe.hostState, 'ls_unreachable');
+    assert.equal(probe.hostAlive, true);
+    assert.match(probe.detail, /host is alive, but its Language Server is not reachable/i);
+
+    const doc = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: claude.registryDir,
+      processProbe: claude.processProbe,
+      platform: 'win32',
+      metadata: { 'antigravity.google/conversation_id': 'ag-diag-ls-dead' },
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    });
+    assert.equal(doc.diagnosis?.reason, 'route_unavailable');
+    assert.match(doc.diagnosis?.next_action ?? '', /still alive.*Language Server connection or CSRF token is stale/i);
+    assert.match(doc.diagnosis?.next_action ?? '', /Stop the stale host process/i);
+    assertCleanChecks(doc, [fixture.root, fixture.stateDir, csrfToken, lsAddress]);
+  }
+
+  // 4. route_unverified (timeout under load) -> warning status and wait/retry next_action (no host restart).
+  {
+    const fixture = await nativeFixture(t);
+    const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+    const doc = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: claude.registryDir,
+      processProbe: claude.processProbe,
+      platform: 'win32',
+      metadata: { 'antigravity.google/conversation_id': 'ag-diag-timeout' },
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+      antigravity: {
+        probe: async () => ({
+          configured: true,
+          reachable: false,
+          mode: 'host',
+          hostState: 'timeout',
+          binaryAvailable: true,
+          detail: 'Antigravity host did not answer /health within 3.0 s.',
+          reason: 'route_unverified',
+        }),
+      },
+    });
+    assert.equal(doc.checks.find(c => c.name === 'antigravity_host')?.status, 'warning');
+    assert.equal(doc.diagnosis?.reason, 'route_unverified');
+    assert.match(doc.diagnosis?.next_action ?? '', /busy under load/i);
+    assert.match(doc.diagnosis?.next_action ?? '', /no host restart is needed/i);
+    assertCleanChecks(doc, [fixture.root, fixture.stateDir]);
+  }
+});
+
+test('R1-1: subagent guard checks all namespace/casing/turn-metadata variants and fails closed on non-string/whitespace values while permitting proto3 empty string', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+  const mainId = 'ag-main-r1';
+  const baseCtx = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+
+  // 1. All supported parent_conversation_id / parentConversationId variants (including nested x-antigravity-turn-metadata) are rejected!
+  const parentVariants = [
+    { 'antigravity.google/parent_conversation_id': mainId },
+    { 'antigravity.google/parentConversationId': mainId },
+    { 'com.google.antigravity/parent_conversation_id': mainId },
+    { 'com.google.antigravity/parentConversationId': mainId },
+    { 'antigravity/parent_conversation_id': mainId },
+    { 'antigravity/parentConversationId': mainId },
+    { parent_conversation_id: mainId },
+    { parentConversationId: mainId },
+    { 'x-antigravity-turn-metadata': { conversation_id: 'sub-1', parent_conversation_id: mainId } },
+    { 'x-antigravity-turn-metadata': JSON.stringify({ conversationId: 'sub-1', parentConversationId: mainId }) },
+  ];
+  for (const meta of parentVariants) {
+    assert.equal(hasAntigravitySubagentMetadata(meta), true, `hasAntigravitySubagentMetadata must detect ${JSON.stringify(meta)}`);
+    assert.equal(hasAntigravityCallerMetadata(meta), true, `hasAntigravityCallerMetadata must detect ${JSON.stringify(meta)}`);
+    assert.throws(() => antigravityConversationId(meta), err => err.reason === 'access_denied', JSON.stringify(meta));
+    await assert.rejects(
+      executeBridgeTool('list_conversations', { app: 'claude' }, { ...baseCtx, metadata: meta }),
+      err => err.reason === 'access_denied',
+      `list_conversations must refuse subagent ${JSON.stringify(meta)}`,
+    );
+  }
+
+  // 2. All supported root_conversation_id / rootConversationId mismatch variants (including nested turn metadata) are rejected!
+  const rootMismatchVariants = [
+    { 'antigravity.google/conversation_id': 'sub-1', 'antigravity.google/rootConversationId': mainId },
+    { 'com.google.antigravity/conversationId': 'sub-1', 'com.google.antigravity/root_conversation_id': mainId },
+    { 'com.google.antigravity/conversationId': 'sub-1', 'com.google.antigravity/rootConversationId': mainId },
+    { 'antigravity/conversationId': 'sub-1', 'antigravity/root_conversation_id': mainId },
+    { 'antigravity/conversationId': 'sub-1', 'antigravity/rootConversationId': mainId },
+    { conversationId: 'sub-1', root_conversation_id: mainId },
+    { conversationId: 'sub-1', rootConversationId: mainId },
+    { 'x-antigravity-turn-metadata': { conversation_id: 'sub-1', root_conversation_id: mainId } },
+    { 'x-antigravity-turn-metadata': JSON.stringify({ conversationId: 'sub-1', rootConversationId: mainId }) },
+  ];
+  for (const meta of rootMismatchVariants) {
+    assert.equal(hasAntigravitySubagentMetadata(meta), true);
+    assert.throws(() => antigravityConversationId(meta), err => err.reason === 'access_denied', JSON.stringify(meta));
+    await assert.rejects(
+      executeBridgeTool('list_conversations', { app: 'claude' }, { ...baseCtx, metadata: meta }),
+      err => err.reason === 'access_denied',
+    );
+  }
+
+  // 3. Non-nullish non-string values (array/number/boolean/object) and whitespace-only strings MUST fail closed!
+  const invalidValues = [['parent-1'], 0, 123, false, true, {}, '   ', '\t\n'];
+  for (const badVal of invalidValues) {
+    for (const key of ['antigravity.google/parent_conversation_id', 'com.google.antigravity/parentConversationId', 'parentConversationId', 'rootConversationId']) {
+      const meta = { 'antigravity.google/conversation_id': mainId, [key]: badVal };
+      assert.equal(hasAntigravitySubagentMetadata(meta), true, `expected true for ${key}=${JSON.stringify(badVal)}`);
+      assert.throws(
+        () => antigravityConversationId(meta),
+        err => err.reason === 'access_denied' || err.reason === 'caller_invalid',
+        `expected rejection for ${key}=${JSON.stringify(badVal)}`,
+      );
+      await assert.rejects(
+        executeBridgeTool('list_conversations', { app: 'claude' }, { ...baseCtx, metadata: meta }),
+        err => err.reason === 'access_denied',
+        `list_conversations must fail closed for ${key}=${JSON.stringify(badVal)}`,
+      );
+    }
+    const nestedMeta = { 'x-antigravity-turn-metadata': { conversation_id: mainId, parent_conversation_id: badVal } };
+    assert.equal(hasAntigravitySubagentMetadata(nestedMeta), true);
+    assert.throws(() => antigravityConversationId(nestedMeta), err => err.reason === 'access_denied');
+  }
+
+  // 4. Permitted proto3 zero-values: absent, undefined, null, or exact "" for parent_conversation_id, and matching root_conversation_id.
+  for (const zeroVal of [undefined, null, '']) {
+    const meta = {
+      'antigravity.google/conversation_id': mainId,
+      'antigravity.google/parent_conversation_id': zeroVal,
+      parentConversationId: zeroVal,
+      'x-antigravity-turn-metadata': { conversation_id: mainId, parent_conversation_id: zeroVal, rootConversationId: mainId },
+    };
+    assert.equal(antigravityConversationId(meta), mainId);
+  }
+  assert.equal(hasAntigravitySubagentMetadata({ 'antigravity.google/parent_conversation_id': '' }), false);
+  assert.equal(hasAntigravitySubagentMetadata({ 'antigravity.google/parent_conversation_id': null }), false);
+  assert.equal(hasAntigravitySubagentMetadata({ 'antigravity.google/parent_conversation_id': undefined }), false);
+});
+
+test('R1-4: maybeAutoStartHost validates lsAddress/csrfToken, scrubs env, enforces 30s per-lsKey cooldown, fails open on missing stateDir, and cleans expired markers', async t => {
+  const fixture = await nativeFixture(t);
+  const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+  const spawned = [];
+  const spySpawn = (cmd, args, opts) => {
+    spawned.push({ cmd, args, opts });
+    return { on() {}, unref() {} };
+  };
+  const baseNow = 1_750_000_000_000;
+
+  // 1. Missing stateDir (when no caller record is written) fails open without spawning!
+  const missingStateDir = path.join(fixture.root, 'does-not-exist-state');
+  await runHookRaw(
+    { hookEventName: 'SessionStart' },
+    {
+      MULTI_AGENT_BRIDGE_STATE_DIR: missingStateDir,
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49991',
+      ANTIGRAVITY_CSRF_TOKEN: 'csrf-missing-dir',
+    },
+    [],
+    { spawnImpl: spySpawn, now: baseNow },
+  );
+  assert.equal(spawned.length, 0, 'must fail open without spawning when stateDir does not exist');
+  assert.equal(fs.existsSync(missingStateDir), false);
+
+  // 2. Rejects invalid lsAddress and [\r\n\0] in csrfToken (even trailing \r\n!).
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  for (const [badAddr, badTok] of [
+    ['evil.example.com:8080', 'good-token'],
+    ['127.0.0.1:99999', 'good-token'],
+    ['127.0.0.1:49991\n', 'good-token'],
+    ['127.0.0.1:49991', 'bad-tok\ninjected'],
+    ['127.0.0.1:49991', 'bad-tok\r\n'],
+    ['127.0.0.1:49991', 'bad-tok\0nul'],
+  ]) {
+    await runHookRaw(
+      { hookEventName: 'SessionStart', conversationId: 'ag-r1-4' },
+      {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        ANTIGRAVITY_LS_ADDRESS: badAddr,
+        ANTIGRAVITY_CSRF_TOKEN: badTok,
+      },
+      [],
+      { spawnImpl: spySpawn, now: baseNow },
+    );
+  }
+  assert.equal(spawned.length, 0, 'invalid lsAddress or CRLF/NUL csrfToken must never spawn host');
+
+  // 3. Valid spawn scrubs secrets, strips case-variant MULTI_AGENT_BRIDGE_STATE_DIR, trims vars, and creates autostart-<lsKey>.lock!
+  const staleOtherKey = '0123456789abcdef';
+  const staleMarker = path.join(callersDir, `autostart-${staleOtherKey}.lock`);
+  fs.mkdirSync(callersDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(staleMarker, `${baseNow - 60_000}\n`);
+
+  const validAppData = path.join(fixture.root, 'app-data');
+  const validEnv = {
+    multi_agent_bridge_state_dir: path.join(fixture.root, 'wrong-lower-state'),
+    MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+    ANTIGRAVITY_LS_ADDRESS: '  127.0.0.1:49992  ',
+    ANTIGRAVITY_CSRF_TOKEN: '  csrf-valid-r1-4  ',
+    ANTIGRAVITY_APP_DATA_DIR: `  ${validAppData}  `,
+    ANTIGRAVITY_CONVERSATION_ID: 'secret-conv-must-strip',
+    ANTIGRAVITY_PROJECT_ID: 'secret-proj-must-strip',
+    OPENCODE_SERVER_PASSWORD: 'secret-oc-password',
+    CLAUDE_CODE_OAUTH_TOKEN: 'secret-claude-token',
+    CODEX_THREAD_ID: 'secret-codex-thread',
+    SAFE_KEEP: 'yes',
+  };
+  await runHookRaw(
+    { hookEventName: 'SessionStart', conversationId: 'ag-r1-4' },
+    validEnv,
+    [],
+    { spawnImpl: spySpawn, now: baseNow },
+  );
+  assert.equal(spawned.length, 1);
+  const childEnv = spawned[0].opts.env;
+  assert.equal(childEnv.ANTIGRAVITY_LS_ADDRESS, '127.0.0.1:49992');
+  assert.equal(childEnv.ANTIGRAVITY_CSRF_TOKEN, 'csrf-valid-r1-4');
+  assert.equal(childEnv.ANTIGRAVITY_APP_DATA_DIR, validAppData);
+  assert.equal(childEnv.MULTI_AGENT_BRIDGE_STATE_DIR, fixture.stateDir);
+  assert.equal(childEnv.multi_agent_bridge_state_dir, undefined, 'case-variant state dir key must be removed');
+  assert.equal(childEnv.ANTIGRAVITY_CONVERSATION_ID, undefined);
+  assert.equal(childEnv.ANTIGRAVITY_PROJECT_ID, undefined);
+  assert.equal(childEnv.OPENCODE_SERVER_PASSWORD, undefined);
+  assert.equal(childEnv.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+  assert.equal(childEnv.CODEX_THREAD_ID, undefined);
+  assert.equal(childEnv.SAFE_KEEP, 'yes');
+  assert.equal(fs.existsSync(staleMarker), false, 'expired autostart marker for another lsKey must be cleaned up');
+
+  const lsKey = computeLsKey('127.0.0.1:49992', 'csrf-valid-r1-4');
+  const markerPath = path.join(callersDir, `autostart-${lsKey}.lock`);
+  assert.equal(fs.existsSync(markerPath), true);
+
+  // 4. Within 30s cooldown, repeated hook invocations do NOT respawn!
+  await runHookRaw(
+    { hookEventName: 'PreInvocation', conversationId: 'ag-r1-4' },
+    validEnv,
+    [],
+    { spawnImpl: spySpawn, now: baseNow + 10_000 },
+  );
+  assert.equal(spawned.length, 1, 'spawn must be throttled within 30s cooldown');
+
+  // 5. After 30s cooldown expires, auto-start is permitted again!
+  await runHookRaw(
+    { hookEventName: 'PreInvocation', conversationId: 'ag-r1-4' },
+    validEnv,
+    [],
+    { spawnImpl: spySpawn, now: baseNow + 31_000 },
+  );
+  assert.equal(spawned.length, 2, 'spawn must be allowed again after 30s cooldown expires');
+});
+
+test('R1-6: _meta Priority 1 rejects conflicting exact toolCallId hook records and consumes matching ptu-*.json for conversationId', async t => {
+  const fixture = await nativeFixture(t);
+  const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+  const now = Date.now();
+  const sharedArgs = { app: 'claude', target_id: 'c-1', message: 'identical body' };
+  const argsHash = hashAntigravityArgs(sharedArgs);
+
+  // 1. Exact toolCallId conflict: hook recorded conv-B for tc-conflict, _meta claims conv-A -> reject caller_unverified
+  //    WITHOUT consuming conv-B's ptu-*.json!
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-B',
+    toolCallId: 'tc-conflict',
+    toolName: 'send',
+    argsHash,
+    event: 'PreToolUse',
+    now,
+  });
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: {
+        'antigravity.google/conversation_id': 'conv-A',
+        'antigravity.google/tool_call_id': 'tc-conflict',
+      },
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      toolName: 'send',
+      args: sharedArgs,
+      now: now + 10,
+    }),
+    err => err.reason === 'caller_unverified' && err.application === 'antigravity',
+  );
+  const ptuAfterConflict = fs.readdirSync(callersDir).filter(name => name.startsWith('ptu-') && name.endsWith('.json'));
+  assert.equal(ptuAfterConflict.length, 1, 'conflicting toolCallId must not consume the other conversation ptu file');
+
+  // 2. Same conversationId with exact toolCallId consumes its ptu-*.json entry!
+  const matchedTc = await resolveAntigravityCaller({
+    stateDir: fixture.stateDir,
+    metadata: {
+      'antigravity.google/conversation_id': 'conv-B',
+      'antigravity.google/tool_call_id': 'tc-conflict',
+    },
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+    toolName: 'send',
+    args: sharedArgs,
+    now: now + 20,
+  });
+  assert.equal(matchedTc.conversationId, 'conv-B');
+  assert.equal(matchedTc.source, 'meta');
+  assert.equal(
+    fs.readdirSync(callersDir).filter(name => name.startsWith('ptu-') && name.endsWith('.json')).length,
+    0,
+    'matching toolCallId ptu-*.json must be consumed under _meta Priority 1',
+  );
+
+  // 3. Sibling surface isolation via (toolName, argsHash): both conv-A (has _meta) and conv-B (hook-only) write ptu-*
+  //    for identical args. conv-A resolves via _meta and consumes ONLY conv-A's ptu-*, so conv-B then resolves cleanly!
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-A',
+    toolName: 'send',
+    argsHash,
+    event: 'PreToolUse',
+    now: now + 30,
+  });
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-B',
+    toolName: 'send',
+    argsHash,
+    event: 'PreToolUse',
+    now: now + 31,
+  });
+
+  const resolvedA = await resolveAntigravityCaller({
+    stateDir: fixture.stateDir,
+    metadata: { 'antigravity.google/conversation_id': 'conv-A' },
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+    toolName: 'send',
+    args: sharedArgs,
+    now: now + 35,
+  });
+  assert.equal(resolvedA.conversationId, 'conv-A');
+  assert.equal(resolvedA.source, 'meta');
+
+  const resolvedB = await resolveAntigravityCaller({
+    stateDir: fixture.stateDir,
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+    toolName: 'send',
+    args: sharedArgs,
+    now: now + 40,
+  });
+  assert.equal(resolvedB.conversationId, 'conv-B');
+  assert.equal(resolvedB.source, 'hook');
+  assert.equal(fs.readdirSync(callersDir).filter(name => name.startsWith('ptu-') && name.endsWith('.json')).length, 0);
+
+  // 4. Best-effort behavior: corrupted caller store does NOT break authoritative Priority 1 _meta!
+  fs.writeFileSync(path.join(callersDir, 'ses-deadbeefdeadbeef.json'), '{corrupt');
+  const resilientMeta = await resolveAntigravityCaller({
+    stateDir: fixture.stateDir,
+    metadata: { 'antigravity.google/conversation_id': 'conv-resilient' },
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+    toolName: 'send',
+    args: sharedArgs,
+    now: now + 50,
+  });
+  assert.equal(resilientMeta.conversationId, 'conv-resilient');
+  assert.equal(resilientMeta.source, 'meta');
+});
+
+test('R2-2/R2-4/R2-5: live verify:true subagent refusal, hook subagent skip, root_conversation_id-only list_conversations refusal, and malformed turn-metadata precedence', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+  const csrfToken = `csrf-r2-bridge-${crypto.randomUUID()}`;
+  const mainId = 'ag-r2-main-1';
+  const subId = 'ag-r2-sub-live-1';
+  const ls = await mockLsServer(t, {
+    csrfToken,
+    conversations: new Map([
+      [mainId, { id: mainId, annotations: { title: 'Main Conv' }, state: { runState: 'RUN_STATE_IDLE' } }],
+      [subId, { id: subId, metadata: { parentConversationId: mainId }, annotations: { title: 'Sub Conv' }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ]),
+  });
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls.lsAddress,
+    csrfToken,
+    env: {},
+  });
+  t.after(() => host.close());
+
+  const baseCtx = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+
+  // 1. R2-2: Live verify: true refuses subagent callers (with NO subagent fields in _meta!) via BOTH direct LS and host proxy!
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: { 'antigravity.google/conversation_id': subId },
+      env: { ANTIGRAVITY_LS_ADDRESS: ls.lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken },
+      verify: true,
+    }),
+    err => err.reason === 'access_denied',
+    'direct LS verify:true must refuse live subagent conversation with access_denied',
+  );
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: { 'antigravity.google/conversation_id': subId },
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      verify: true,
+    }),
+    err => err.reason === 'access_denied',
+    'host proxy verify:true must refuse live subagent conversation with access_denied',
+  );
+  // End-to-end send (which enables verify: true) delivers 0 messages and throws access_denied!
+  const beforeSubSendCount = claude.pipe.messages.length;
+  await assert.rejects(
+    executeBridgeTool('send', {
+      app: 'claude',
+      target_id: claude.sessionId,
+      message: 'must be blocked by live verify:true',
+      message_id: 'r2-2-sub-live-send',
+    }, {
+      ...baseCtx,
+      metadata: { 'antigravity.google/conversation_id': subId },
+    }),
+    err => err.reason === 'access_denied',
+  );
+  assert.equal(claude.pipe.messages.length, beforeSubSendCount);
+
+  // Main conversation still verifies cleanly under verify: true!
+  const verifiedMain = await resolveAntigravityCaller({
+    stateDir: fixture.stateDir,
+    metadata: { 'antigravity.google/conversation_id': mainId },
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+    verify: true,
+  });
+  assert.equal(verifiedMain.conversationId, mainId);
+
+  // Live verify: true with stale CSRF (401 -> access_denied) on isolated stateDir (no fallback host) preserves access_denied!
+  const staleCsrfDir = path.join(fixture.root, 'stale-csrf-state');
+  fs.mkdirSync(staleCsrfDir, { recursive: true, mode: 0o700 });
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: staleCsrfDir,
+      metadata: { 'antigravity.google/conversation_id': mainId },
+      env: { ANTIGRAVITY_LS_ADDRESS: ls.lsAddress, ANTIGRAVITY_CSRF_TOKEN: 'wrong-csrf-r2' },
+      verify: true,
+    }),
+    err => err.reason === 'access_denied',
+  );
+
+  // 2. R2-2 (hook): hooks/antigravity-caller.mjs skips recording subagent payloads while preserving exact stdout contract!
+  const hookFixture = await nativeFixture(t);
+  const hookEnv = { MULTI_AGENT_BRIDGE_STATE_DIR: hookFixture.stateDir };
+  const callersDir = path.join(hookFixture.stateDir, 'antigravity-callers');
+
+  const subHookPayloads = [
+    { hookEventName: 'PreToolUse', conversationId: 'sub-hook-1', parentConversationId: mainId, toolName: 'send', toolInput: { app: 'claude', target_id: 'c1', message: 'hi' } },
+    { hookEventName: 'PreToolUse', conversationId: 'sub-hook-2', parent_conversation_id: mainId, toolName: 'send', toolInput: { app: 'claude', target_id: 'c1', message: 'hi' } },
+    { hookEventName: 'PreToolUse', conversationId: 'sub-hook-3', rootConversationId: mainId, toolName: 'send', toolInput: { app: 'claude', target_id: 'c1', message: 'hi' } },
+    { hookEventName: 'SessionStart', conversationId: 'sub-hook-4', parentConversationId: mainId },
+    { hookEventName: 'PreInvocation', conversationId: 'sub-hook-5', root_conversation_id: mainId },
+    { hookEventName: 'SessionStart', conversationId: 'sub-hook-6', metadata: { parentConversationId: mainId } },
+  ];
+  for (const payload of subHookPayloads) {
+    const argv = payload.hookEventName === 'PreToolUse' ? ['--event=PreToolUse'] : [];
+    const out = await runHookRaw(payload, hookEnv, argv);
+    assert.equal(
+      out,
+      payload.hookEventName === 'PreToolUse' ? '' : '{}\n',
+      `stdout contract must be preserved for subagent ${payload.hookEventName}`,
+    );
+  }
+  assert.equal(fs.existsSync(callersDir), false, 'subagent hook payloads must write zero caller files');
+
+  // Main conversation with matching rootConversationId still records normally!
+  assert.equal(
+    await runHookRaw({ hookEventName: 'SessionStart', conversationId: mainId, rootConversationId: mainId }, hookEnv),
+    '{}\n',
+  );
+  assert.equal(fs.existsSync(callersDir), true);
+  assert.equal(lookupAntigravityCaller({ stateDir: hookFixture.stateDir, allowSessionFallback: true })?.conversationId, mainId);
+
+  // 3. R2-4: root_conversation_id-only _meta (no conversation_id) fails closed with access_denied on list_conversations!
+  const rootOnlyVariants = [
+    { 'antigravity.google/root_conversation_id': mainId },
+    { root_conversation_id: mainId },
+    { rootConversationId: mainId },
+    { 'com.google.antigravity/rootConversationId': mainId },
+  ];
+  for (const meta of rootOnlyVariants) {
+    assert.throws(() => antigravityConversationId(meta), err => err.reason === 'access_denied', JSON.stringify(meta));
+    await assert.rejects(
+      resolveAntigravityCaller({ stateDir: fixture.stateDir, metadata: meta, env: {} }),
+      err => err.reason === 'access_denied',
+      JSON.stringify(meta),
+    );
+    await assert.rejects(
+      executeBridgeTool('list_conversations', { app: 'claude' }, { ...baseCtx, metadata: meta }),
+      err => err.reason === 'access_denied',
+      `list_conversations must refuse root_conversation_id-only _meta: ${JSON.stringify(meta)}`,
+    );
+  }
+
+  // 4. R2-5: Malformed x-antigravity-turn-metadata alongside top-level subagent keys throws access_denied (NEVER caller_invalid)!
+  const malformedTurnWithSubagent = [
+    { 'x-antigravity-turn-metadata': '{broken-json', 'antigravity.google/parent_conversation_id': mainId },
+    { 'x-antigravity-turn-metadata': '{broken-json', parentConversationId: mainId },
+    { 'x-antigravity-turn-metadata': null, parent_conversation_id: mainId },
+    { 'x-antigravity-turn-metadata': 42, 'antigravity.google/root_conversation_id': mainId },
+    { 'x-antigravity-turn-metadata': '{broken-json', rootConversationId: mainId, 'antigravity.google/conversation_id': 'sub-x' },
+  ];
+  for (const meta of malformedTurnWithSubagent) {
+    assert.throws(() => antigravityConversationId(meta), err => err.reason === 'access_denied', JSON.stringify(meta));
+    await assert.rejects(
+      resolveAntigravityCaller({ stateDir: fixture.stateDir, metadata: meta, env: {} }),
+      err => err.reason === 'access_denied',
+      JSON.stringify(meta),
+    );
+    await assert.rejects(
+      executeBridgeTool('list_conversations', { app: 'claude' }, { ...baseCtx, metadata: meta }),
+      err => err.reason === 'access_denied',
+      `list_conversations must throw access_denied on malformed turn metadata + top-level subagent keys: ${JSON.stringify(meta)}`,
+    );
+  }
+
+  // Malformed x-antigravity-turn-metadata WITHOUT any top-level subagent keys still throws caller_invalid!
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: { 'x-antigravity-turn-metadata': '{broken-json' },
+      env: {},
+    }),
+    err => err.reason === 'caller_invalid',
+  );
+});
+
+test('R3-1: live-LS Antigravity subagent enforcement rejects subagents across send, list_deliveries, list_conversations, and bridge_doctor (direct & host) while failing open on non-subagent errors when verify=false', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+  const csrfToken = `csrf-r3-sub-${crypto.randomUUID()}`;
+  const mainId = 'ag-r3-main';
+  const subId = 'ag-r3-sub';
+  const ls = await mockLsServer(t, {
+    csrfToken,
+    conversations: new Map([
+      [mainId, {
+        conversationId: mainId,
+        annotations: { title: 'Main R3 Root', archived: false },
+        state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-28T06:00:00Z' },
+      }],
+      [subId, {
+        conversationId: subId,
+        parentConversationId: mainId,
+        annotations: { title: 'Subagent R3 Child', archived: false },
+        state: { runState: 'RUN_STATE_RUNNING', updateTime: '2026-12-28T06:01:00Z' },
+      }],
+    ]),
+  });
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress: ls.lsAddress,
+    csrfToken,
+    binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+    env: {},
+  });
+  t.after(() => host.close());
+
+  const modes = [
+    {
+      label: 'direct-ls',
+      env: {
+        MULTI_AGENT_BRIDGE_DAEMON: 'off',
+        ANTIGRAVITY_LS_ADDRESS: ls.lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+      },
+    },
+    {
+      label: 'host-proxy',
+      env: {
+        MULTI_AGENT_BRIDGE_DAEMON: 'off',
+      },
+    },
+  ];
+
+  for (const mode of modes) {
+    const baseCtx = {
+      stateDir: fixture.stateDir,
+      registryDir: claude.registryDir,
+      processProbe: claude.processProbe,
+      platform: 'win32',
+      env: mode.env,
+    };
+    // Subagent caller with ONLY conversation_id in _meta (no parent/root keys) MUST be refused on ALL 4 tools!
+    const subMeta = { 'antigravity.google/conversation_id': subId };
+    const sentBefore = claude.pipe.messages.length;
+    await assert.rejects(
+      executeBridgeTool('send', {
+        app: 'claude',
+        target_id: claude.sessionId,
+        message: `blocked subagent send (${mode.label})`,
+        message_id: `r3-sub-send-${mode.label}`,
+      }, { ...baseCtx, metadata: subMeta }),
+      err => err.reason === 'access_denied',
+      `${mode.label}: send must reject live-LS subagent`,
+    );
+    assert.equal(claude.pipe.messages.length, sentBefore, `${mode.label}: subagent send must deliver 0 messages`);
+
+    await assert.rejects(
+      executeBridgeTool('list_deliveries', {}, { ...baseCtx, metadata: subMeta }),
+      err => err.reason === 'access_denied',
+      `${mode.label}: list_deliveries must reject live-LS subagent`,
+    );
+    await assert.rejects(
+      executeBridgeTool('list_conversations', { app: 'claude' }, { ...baseCtx, metadata: subMeta }),
+      err => err.reason === 'access_denied',
+      `${mode.label}: list_conversations must reject live-LS subagent`,
+    );
+    const subDoc = await executeBridgeTool('bridge_doctor', {}, { ...baseCtx, metadata: subMeta });
+    assert.equal(subDoc.ready, false, `${mode.label}: bridge_doctor must report ready=false for live-LS subagent`);
+    const subCallerCheck = subDoc.checks.find(c => c.name === 'caller');
+    assert.equal(subCallerCheck?.status, 'fail', `${mode.label}: caller check must fail for live-LS subagent`);
+    assert.match(subCallerCheck?.detail ?? '', /subagent calls are refused/i);
+    assert.ok(subDoc.issues.some(issue => issue.reason === 'access_denied'), `${mode.label}: issues must carry access_denied`);
+
+    // Also via env.ANTIGRAVITY_CONVERSATION_ID (no _meta at all) on list_conversations, list_deliveries, bridge_doctor:
+    const envSubCtx = { ...baseCtx, env: { ...mode.env, ANTIGRAVITY_CONVERSATION_ID: subId } };
+    await assert.rejects(
+      executeBridgeTool('list_conversations', { app: 'claude' }, envSubCtx),
+      err => err.reason === 'access_denied',
+      `${mode.label}: list_conversations via env must reject live-LS subagent`,
+    );
+    await assert.rejects(
+      executeBridgeTool('list_deliveries', {}, envSubCtx),
+      err => err.reason === 'access_denied',
+      `${mode.label}: list_deliveries via env must reject live-LS subagent`,
+    );
+    const envSubDoc = await executeBridgeTool('bridge_doctor', {}, envSubCtx);
+    assert.equal(envSubDoc.ready, false);
+    assert.equal(envSubDoc.checks.find(c => c.name === 'caller')?.status, 'fail');
+    assert.ok(envSubDoc.issues.some(issue => issue.reason === 'access_denied'));
+
+    // Main root conversation succeeds cleanly across all 4 tools!
+    const mainMeta = { 'antigravity.google/conversation_id': mainId };
+    const listed = await executeBridgeTool('list_conversations', { app: 'claude' }, { ...baseCtx, metadata: mainMeta });
+    assert.equal(listed.app, 'claude');
+    const deliveries = await executeBridgeTool('list_deliveries', {}, { ...baseCtx, metadata: mainMeta });
+    assert.equal(deliveries.sender_id, mainId);
+    const mainDoc = await executeBridgeTool('bridge_doctor', {}, { ...baseCtx, metadata: mainMeta });
+    assert.equal(mainDoc.checks.find(c => c.name === 'caller')?.status, 'pass');
+
+    // Synthetic caller ID (404 not_found on mock LS) still works cleanly when verify=false!
+    const syntheticMeta = { 'antigravity.google/conversation_id': 'ag-r3-synthetic-unlisted' };
+    const synthListed = await executeBridgeTool('list_conversations', { app: 'claude' }, { ...baseCtx, metadata: syntheticMeta });
+    assert.equal(synthListed.app, 'claude');
+    const synthDeliveries = await executeBridgeTool('list_deliveries', {}, { ...baseCtx, metadata: syntheticMeta });
+    assert.equal(synthDeliveries.sender_id, 'ag-r3-synthetic-unlisted');
+  }
+
+  // Non-subagent LS 401/access_denied MUST still fail open when verify=false so bridge_doctor diagnoses the 401 host cleanly!
+  const authFixture = await nativeFixture(t);
+  const authHost = await startAntigravityHostServer({
+    stateDir: authFixture.stateDir,
+    lsAddress: ls.lsAddress,
+    csrfToken: 'wrong-csrf-token-r3',
+    binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+    env: {},
+  });
+  t.after(() => authHost.close());
+  const authDoc = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: authFixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    platform: 'win32',
+    metadata: { 'antigravity.google/conversation_id': mainId },
+    env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  });
+  assert.equal(authDoc.checks.find(c => c.name === 'caller')?.status, 'pass', 'non-subagent LS 401 must not fail caller check in bridge_doctor');
+  assert.equal(authDoc.checks.find(c => c.name === 'antigravity_host')?.status, 'fail');
+  assert.equal(authDoc.diagnosis?.reason, 'access_denied');
+});
+
+test('Antigravity archived subagents remain denied to read-only callers through direct and shared hosts', async t => {
+  const { stateDir } = await nativeFixture(t);
+  const csrfToken = 'test';
+  const conversationId = 'archived-child';
+  const { lsAddress } = await mockLsServer(t, {
+    csrfToken,
+    conversations: new Map([[conversationId, { conversationId, archived: true, parentConversationId: 'main' }]]),
+  });
+  const host = await startAntigravityHostServer({ stateDir, lsAddress, csrfToken, env: {} });
+  t.after(() => host.close());
+  for (const env of [{ ANTIGRAVITY_LS_ADDRESS: lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken }, {}]) {
+    await assert.rejects(resolveAntigravityCaller({
+      stateDir, metadata: { conversationId }, env, toolName: 'list_deliveries', args: {}, verify: false,
+    }), error => error.reason === 'access_denied' && error.subagent === true);
+  }
+});
+
+test('Antigravity caller correlation cannot consume a later conversation’s hook while queued', async t => {
+  const { stateDir } = await nativeFixture(t);
+  const now = Date.now();
+  const args = {};
+  const options = { stateDir, env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' }, toolName: 'list_deliveries', args, now };
+  recordAntigravityCaller({
+    stateDir, event: 'PreToolUse', conversationId: 'later', toolName: options.toolName,
+    argsHash: hashAntigravityArgs(args), now: now - 1000,
+  });
+  await assert.rejects(resolveAntigravityCaller({ ...options, receivedAt: now - 2000 }),
+    error => error.reason === 'caller_unverified');
+  const later = await resolveAntigravityCaller({ ...options, receivedAt: now });
+  assert.equal(later.conversationId, 'later');
+});
+
+test('Antigravity caller correlation binds exact call IDs to the recorded tool', async t => {
+  const { stateDir } = await nativeFixture(t);
+  recordAntigravityCaller({
+    stateDir, event: 'PreToolUse', conversationId: 'main', toolCallId: 'unique', toolName: 'bridge_doctor',
+  });
+  const options = { stateDir, toolCallId: 'unique' };
+  assert.throws(() => lookupAntigravityCaller({ ...options, toolName: 'send' }),
+    error => error.reason === 'caller_unverified');
+  assert.equal(lookupAntigravityCaller({ ...options, toolName: 'bridge_doctor' }).conversationId, 'main');
+});
+
+test('Antigravity caller hook rejects nested turn subagents', async t => {
+  const { stateDir } = await nativeFixture(t);
+  await runHookRaw({
+    hookEventName: 'SessionStart', conversationId: 'nested',
+    metadata: { 'x-antigravity-turn-metadata': '{"rootConversationId":"main"}' },
+  }, { MULTI_AGENT_BRIDGE_STATE_DIR: stateDir });
+  assert.equal(lookupAntigravityCaller({ stateDir }), null);
+});
+
+test('Antigravity caller hook honors ambient or staged host opt-out', async t => {
+  const { stateDir, root } = await nativeFixture(t);
+  const configUrl = path.join(root, 'mcp-source.json');
+  const run = async env => {
+    let spawned = false;
+    await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'main' },
+      { MULTI_AGENT_BRIDGE_STATE_DIR: stateDir, ...env }, [], { configUrl, spawnImpl() { spawned = true; } });
+    return spawned;
+  };
+  const lsEnv = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:23456', ANTIGRAVITY_CSRF_TOKEN: 'test' };
+  const off = { MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST: 'off' };
+  assert.equal(await run({ ...lsEnv, ...off }), false);
+  fs.writeFileSync(configUrl, JSON.stringify({ mcpServers: { 'multi-agent-bridge': { env: off } } }));
+  assert.equal(await run(lsEnv), false);
+  assert.equal(lookupAntigravityCaller({ stateDir }).conversationId, 'main');
+  fs.unlinkSync(configUrl);
+  assert.equal(await run(lsEnv), true);
+});
+
+test('R3-5: runAntigravityCallerHook swallows async stdout EPIPE errors and detaches its error listener cleanly', async t => {
+  const fixture = await nativeFixture(t);
+  const hookEnv = { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir };
+
+  // 1. Async EPIPE emitted via Writable callback (Node invokes cb before nextTick 'error') must not escape or leak listeners.
+  const epipeStdout = new Writable({
+    write(_chunk, _enc, cb) {
+      process.nextTick(() => cb(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })));
+    },
+  });
+  const stdin1 = new PassThrough();
+  const run1 = runAntigravityCallerHook({ stdin: stdin1, stdout: epipeStdout, env: hookEnv, argv: [] });
+  stdin1.end(JSON.stringify({ hookEventName: 'SessionStart', conversationId: 'ag-r3-epipe-1' }));
+  await run1;
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(epipeStdout.listenerCount('error'), 0, 'async EPIPE error listener must detach after setImmediate');
+
+  // 2. Synchronous write throw followed by async 'error' must also be swallowed and cleaned up.
+  const syncThrowStdout = new PassThrough();
+  syncThrowStdout.write = () => {
+    process.nextTick(() => syncThrowStdout.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })));
+    throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+  };
+  const stdin2 = new PassThrough();
+  const run2 = runAntigravityCallerHook({ stdin: stdin2, stdout: syncThrowStdout, env: hookEnv, argv: [] });
+  stdin2.end(JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'ag-r3-epipe-2' }));
+  await run2;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(syncThrowStdout.listenerCount('error'), 0, 'sync-throw stdout error listener must detach after setImmediate');
+
+  // 3. Normal healthy PassThrough emits '{}\\n' and detaches its temporary error listener cleanly.
+  const healthyStdout = new PassThrough();
+  let captured = '';
+  healthyStdout.setEncoding('utf8').on('data', chunk => { captured += chunk; });
+  const stdin3 = new PassThrough();
+  const run3 = runAntigravityCallerHook({ stdin: stdin3, stdout: healthyStdout, env: hookEnv, argv: [] });
+  stdin3.end(JSON.stringify({ hookEventName: 'SessionStart', conversationId: 'ag-r3-epipe-3' }));
+  await run3;
+  // PassThrough invokes the write callback on nextTick, which then schedules setImmediate detachment.
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(captured, '{}\n');
+  assert.equal(healthyStdout.listenerCount('error'), 0, 'healthy stdout error listener must detach after setImmediate');
 });

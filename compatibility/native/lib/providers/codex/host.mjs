@@ -72,19 +72,26 @@ function checkDirectory(directory) {
  * Records whose endpoint no longer exists are dropped: Desktop names its pipe
  * per launch, so such a record can only fail and would bury the live ones.
  */
-export function publishCodexHost({ stateDir, pipePath, threadId, pid = process.pid, signal } = {}) {
+export function publishCodexHost({ stateDir, pipePath, threadId, pid = process.pid, signal, skipIfFreshMs = 0 } = {}) {
   throwIfStopped(signal);
-  const record = validateHost({ schemaVersion: 1, pipePath, threadId, pid, publishedAt: Date.now() });
+  const now = Date.now();
+  const record = validateHost({ schemaVersion: 1, pipePath, threadId, pid, publishedAt: now });
   const { directory, file } = registryPaths(stateDir);
-  ensureStateDirectory(directory);
-  checkDirectory(directory);
+  const canonicalPipe = value => canonicalLocalSocket(value) ?? value;
+  const key = host => `${canonicalPipe(host.pipePath)}\0${host.threadId}`;
+  const freshMatch = existing => {
+    const primary = existing?.[0];
+    if (!primary) return null;
+    if (canonicalPipe(primary.pipePath) !== canonicalPipe(record.pipePath) || primary.threadId !== record.threadId) return null;
+    if (now < primary.publishedAt || (now - primary.publishedAt) >= skipIfFreshMs) return null;
+    return primary;
+  };
   const persist = prior => {
     throwIfStopped(signal);
     if (fs.existsSync(file)) {
       const stat = fs.lstatSync(file);
       if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Codex host registry entry must be a regular file.');
     }
-    const key = host => `${host.pipePath}\0${host.threadId}`;
     const present = localSocketPresence();
     const candidates = [record, ...prior.filter(host => key(host) !== key(record) && present(host.pipePath) !== false)]
       .slice(0, MAX_HOSTS);
@@ -99,6 +106,32 @@ export function publishCodexHost({ stateDir, pipePath, threadId, pid = process.p
     replaceTextSync(file, serialized);
     return record;
   };
+  if (Number.isFinite(skipIfFreshMs) && skipIfFreshMs > 0) {
+    if (signal) {
+      return (async () => {
+        let primary = null;
+        try {
+          primary = freshMatch(await getCodexHosts({ stateDir: directory, signal }));
+        } catch (error) {
+          throwIfStopped(signal);
+          // Missing, changed, or unreadable host file falls through to the locked write path.
+        }
+        if (primary) return { skipped: true, record: primary };
+        ensureStateDirectory(directory);
+        checkDirectory(directory);
+        return withStateLockAsync(directory, async () => persist(await getCodexHosts({ stateDir: directory, signal })), { signal });
+      })();
+    }
+    let primary = null;
+    try {
+      primary = freshMatch(getCodexHosts({ stateDir: directory }));
+    } catch {
+      // Fall through to the locked write path.
+    }
+    if (primary) return { skipped: true, record: primary };
+  }
+  ensureStateDirectory(directory);
+  checkDirectory(directory);
   return signal ? withStateLockAsync(directory, async () => persist(await getCodexHosts({ stateDir: directory, signal })), { signal })
     : withStateLock(directory, () => persist(getCodexHosts({ stateDir: directory })));
 }

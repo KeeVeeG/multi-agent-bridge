@@ -56,6 +56,14 @@ export function validateHistoryId(sessionId) {
   return validateOpenCodeSessionId(sessionId, { reason: 'invalid_argument' });
 }
 
+function doctorFact(detail) {
+  if (typeof detail !== 'string') return detail;
+  let fact = detail.trim();
+  fact = fact.replace(/\.\s+(?:Start\b|Upgrade\b|Unset\b|disable\b|Restart\b|Retry\b|Check\b|Run\b|Set\b|Update\b)[\s\S]*$/i, '.');
+  fact = fact.replace(/;\s*retry\b[^.]*\.?$/i, '.');
+  return fact;
+}
+
 export async function isRelevant(config, { who, application, signal, platform = config?.platform ?? process.platform } = {}) {
   throwIfStopped(signal);
   const env = config.env || {};
@@ -146,7 +154,7 @@ export async function listPanelCatalog({ config, exchange, cursor, signal }) {
         try { validateHistoryId(conv.id); } catch { continue; }
         const projectId = sanitizeSingleLine(conv.project_id, 512, '').toWellFormed();
         const status = sanitizeSingleLine(conv.status, 64, '').toWellFormed();
-        const cwd = sanitizeSingleLine(conv.cwd, 4096, '').toWellFormed();
+        const cwd = sanitizeSingleLine(conv.cwd, 4096, '', { collapseSpaces: false }).toWellFormed();
         conversations.set(conv.id, {
           app: id,
           session_id: conv.id,
@@ -255,6 +263,7 @@ export async function deliver({ route, messageId, message, who, context, config,
     beforeWrite(signal);
     return sendOpenCodePrompt({
       sessionId: route.to.id,
+      expectedService: target.serviceIdentity,
       messageId,
       fromKind: route.from.kind,
       fromId: route.from.id,
@@ -293,7 +302,7 @@ export async function doctor(context, config, state = {}) {
     serviceStatus,
     probe.reachable
       ? (probe.detail || `OpenCode v2 local service (v${probe.version ?? 'unknown'}) is reachable and verified.`)
-      : (probe.detail || 'OpenCode local service is unavailable.'),
+      : (doctorFact(probe.detail) || 'OpenCode local service is unavailable.'),
     serviceReason,
   );
 

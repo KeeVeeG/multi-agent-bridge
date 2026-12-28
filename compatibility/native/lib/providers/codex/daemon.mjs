@@ -7,8 +7,8 @@ import { execFile, spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { FrameDecoder, encodeClose, encodePong, encodeText, upgradeRequest } from './ws-jsonrpc.mjs';
-import { resolveCodexExecutable } from './binary.mjs';
-import { beforeWrite, cancelledError, isCancelledError, monotonicNow, stopError, throwIfAborted } from '../../call-time.mjs';
+import { readEnv, resolveCodexExecutable } from './binary.mjs';
+import { beforeWrite, isCancelledError, monotonicNow, stopError, throwIfStopped } from '../../call-time.mjs';
 import { scrubChildEnv } from '../../child-env.mjs';
 import { classifyStderr, diagSpan, hashRef } from '../../diagnostics.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../../node-debug.mjs';
@@ -57,7 +57,7 @@ const isDirectExecutable = executable => /\.exe$/i.test(executable);
 // Accept the usual spellings of "off", so an opt-out is never silently ignored.
 const DISABLED = /^(off|0|false|no|disabled?)$/i;
 const disabledValue = env => {
-  const value = String(env.MULTI_AGENT_BRIDGE_DAEMON ?? '').trim();
+  const value = String(readEnv(env, 'MULTI_AGENT_BRIDGE_DAEMON') ?? '').trim();
   return DISABLED.test(value) ? value : null;
 };
 
@@ -73,7 +73,7 @@ function resolveExecutable({ effective, command }) {
   }
   const executable = resolveCodexExecutable({ env: effective });
   if (!executable) {
-    if (effective.MULTI_AGENT_BRIDGE_CODEX_BIN) throw new DaemonUnavailableError('The configured Codex executable was not found. Correct or unset MULTI_AGENT_BRIDGE_CODEX_BIN.', { terminalUnavailable: true });
+    if (readEnv(effective, 'MULTI_AGENT_BRIDGE_CODEX_BIN')) throw new DaemonUnavailableError('The configured Codex executable was not found. Correct or unset MULTI_AGENT_BRIDGE_CODEX_BIN.', { terminalUnavailable: true });
     throw new DaemonUnavailableError('The Codex executable was not found. Install the Codex CLI, or set MULTI_AGENT_BRIDGE_CODEX_BIN to the path of codex.exe.', { terminalUnavailable: true });
   }
   if (!isDirectExecutable(executable)) throw new DaemonUnavailableError(CMD_SHIM_MESSAGE, { terminalUnavailable: true });
@@ -86,7 +86,7 @@ const THREAD_NOT_FOUND = Symbol('daemonThreadNotFound');
 // Class (b) default: one proxy start and handshake for a send; routing and listing pass their inquiry
 // attempt's limit instead, and the call deadline bounds both.
 export async function openDaemon({ env = process.env, command, args, signal, timeoutMs = 10000, optional = false } = {}) {
-  throwIfAborted(signal);
+  throwIfStopped(signal);
   const opened = await diagSpan({
     comp: 'codex',
     phase: 'daemon_open',
@@ -149,7 +149,17 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
         signal?.removeEventListener('abort', onAbort);
         child.kill();
         for (const entry of waiting.values()) {
-          const copy = Object.assign(error instanceof DaemonUnavailableError ? new DaemonUnavailableError(error.message) : new Error(error.message), { name: error.name, code: error.code, reason: error.reason });
+          const copy = Object.assign(
+            error instanceof DaemonUnavailableError ? new DaemonUnavailableError(error.message) : new Error(error.message),
+            {
+              name: error.name,
+              code: error.code,
+              reason: error.reason,
+              ...(error.phase !== undefined ? { phase: error.phase } : {}),
+              ...(error.elapsedMs !== undefined ? { elapsedMs: error.elapsedMs } : {}),
+              ...(error.deadlineMs !== undefined ? { deadlineMs: error.deadlineMs } : {}),
+            },
+          );
           if (entry.mutating && entry.written) {
             if (error.reason === 'protocol_incompatible') unconfirmedReply('Codex daemon', 'malformed response', copy);
             else markDeliveryUnknown(copy);
@@ -177,9 +187,10 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
           fail(stopError(signal));
           return;
         }
-        fail(cancelledError());
+        fail(stopError(signal));
       }
       signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) onAbort();
 
       function write(buffer) {
         child.stdin.write(buffer);
@@ -215,7 +226,7 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
             });
             throw err;
           }
-          throwIfAborted(requestSignal);
+          throwIfStopped(requestSignal);
           const id = nextId++;
           return new Promise((resolve, reject) => {
             const entry = {
@@ -290,7 +301,7 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
                 fail(stopError(requestSignal));
                 return;
               }
-              fail(cancelledError());
+              fail(stopError(requestSignal));
             };
             const done = () => { clearTimeout(timer); requestSignal?.removeEventListener('abort', onRequestAbort); };
             entry.resolve = value => { done(); rpcSpan.annotate({ wrote: entry.written }); resolve(value); };
@@ -633,7 +644,7 @@ export function queueRefusal(text, limit = QUEUE_TEXT_LIMIT) {
 /** Deliver through `codex queue`, for terminal sessions the daemon does not hold. Never retried.
  * Class (b): one queue run that may already have queued the message, so it is never repeated. */
 export function queueToTerminalThread({ threadId, text, env = process.env, signal, timeoutMs = 30000, command, args } = {}) {
-  try { throwIfAborted(signal); } catch (error) { return Promise.reject(error); }
+  try { throwIfStopped(signal); } catch (error) { return Promise.reject(error); }
   const target = queueTargetRefusal(threadId);
   const refusal = target ? failure(target, 'invalid_argument') : queueRefusal(text);
   if (refusal) return Promise.reject(refusal);

@@ -6,7 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_NAMESPACES } from './node-debug.mjs';
+import { hasUnsafeNodeDebug } from './node-debug.mjs';
 import { REASONS, reasonOf } from './outcome.mjs';
 import { resolveStateDirectory } from './state-directory.mjs';
 import { defaultStateDir } from './store.mjs';
@@ -57,7 +57,7 @@ export const ALLOWED_STDERR_CLASSES = Object.freeze([
   'empty', 'pre_delivery_reject', 'auth', 'not_found', 'host_key', 'missing_bin', 'timeout', 'other',
 ]);
 const COUNT_INT_KEYS = Object.freeze([
-  'returned', 'scanned', 'skipped', 'hosts', 'groups', 'live', 'gone', 'stalled',
+  'returned', 'scanned', 'skipped', 'hosts', 'groups', 'live', 'contexts', 'gone', 'stalled',
   'unchecked', 'incompatible', 'waiters', 'warnings', 'issues', 'consecutive_failures', 'consecutive_timeouts',
 ]);
 const COUNT_BOOL_KEYS = Object.freeze(['cache_hit', 'coalesced', 'partial']);
@@ -175,17 +175,7 @@ function compareSegments(a, b) {
 
 function isUnsafeDebug(env) {
   try {
-    if (hasUnsafeNodeDebug(env)) return true;
-    const raw = env?.NODE_DEBUG;
-    if (typeof raw !== 'string' || !raw.trim()) return false;
-    for (const part of raw.split(',')) {
-      const token = part.trim().toLowerCase();
-      if (!token) continue;
-      const escaped = token.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-      const re = new RegExp(`^${escaped}$`);
-      if (UNSAFE_NODE_DEBUG_NAMESPACES.some(ns => re.test(ns))) return true;
-    }
-    return false;
+    return hasUnsafeNodeDebug(env);
   } catch {
     return true;
   }
@@ -514,7 +504,7 @@ function pruneSegments(realDiag, nowMs, maxSegments, retentionDays, activeName) 
 function verifySegmentBeforeOpen(filePath) {
   try {
     const st = fs.lstatSync(filePath);
-    if (!st.isFile() || st.isSymbolicLink()) return false;
+    if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) return false;
     return true;
   } catch (error) {
     return error?.code === 'ENOENT';
@@ -522,7 +512,7 @@ function verifySegmentBeforeOpen(filePath) {
 }
 
 function isSafeOpenSegmentStat(fdStat) {
-  if (!fdStat.isFile()) return false;
+  if (!fdStat.isFile() || fdStat.nlink !== 1) return false;
   if (process.platform !== 'win32' && typeof process.getuid === 'function') {
     if (fdStat.uid !== process.getuid() || (fdStat.mode & 0o077) !== 0) return false;
   }
@@ -1260,7 +1250,7 @@ function readSegmentBounded(filePath, maxBytes = MAX_READ_SEGMENT_BYTES) {
   } catch {
     return null;
   }
-  if (!before.isFile() || before.isSymbolicLink()) return null;
+  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n) return null;
 
   let fd;
   try {
@@ -1270,7 +1260,7 @@ function readSegmentBounded(filePath, maxBytes = MAX_READ_SEGMENT_BYTES) {
   }
   try {
     const opened = fs.fstatSync(fd, { bigint: true });
-    if (!opened.isFile()) return null;
+    if (!opened.isFile() || opened.nlink !== 1n) return null;
     if (before.ino !== 0n && (before.dev !== opened.dev || before.ino !== opened.ino)) return null;
 
     const toRead = Number(opened.size > BigInt(maxBytes) ? BigInt(maxBytes) : opened.size);
@@ -1309,8 +1299,11 @@ function scanDiagnosticEvents({
       ? allSegments.slice(-MAX_READ_SEGMENTS)
       : allSegments;
 
+    // Work back from the tail so a short doctor report does not collect every
+    // matching event across all retained segments before dropping most of them.
     const matched = [];
-    for (const seg of segments) {
+    for (let index = segments.length - 1; index >= 0; index--) {
+      const seg = segments[index];
       const filePath = path.join(realDiag, seg.name);
       const read = readSegmentBounded(filePath, MAX_READ_SEGMENT_BYTES);
       if (!read || !read.text) continue;
@@ -1321,7 +1314,7 @@ function scanDiagnosticEvents({
         ? rawLines.length - 1
         : rawLines.length;
 
-      for (let i = 0; i < lineCount; i++) {
+      for (let i = lineCount - 1; i >= 0; i--) {
         const line = rawLines[i].endsWith('\r') ? rawLines[i].slice(0, -1) : rawLines[i];
         if (!line) continue;
         if (Buffer.byteLength(line, 'utf8') + 1 > MAX_LINE_BYTES) continue;
@@ -1342,10 +1335,11 @@ function scanDiagnosticEvents({
         if (!Object.hasOwn(parsed, 'pid')) delete clean.pid;
         if (predicate && !predicate(clean)) continue;
         matched.push(clean);
+        if (matched.length === effectiveLimit) return matched.reverse();
       }
     }
 
-    return matched.length > effectiveLimit ? matched.slice(-effectiveLimit) : matched;
+    return matched.reverse();
   } catch {
     return [];
   }
@@ -1441,7 +1435,7 @@ export function diagnosticStorageSummary({ stateDir, env = process.env } = {}) {
       const filePath = path.join(realDiag, seg.name);
       try {
         const st = fs.lstatSync(filePath);
-        if (!st.isFile() || st.isSymbolicLink()) continue;
+        if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) continue;
         totalBytes += st.size;
         details.push({ name: seg.name, bytes: st.size });
       } catch {

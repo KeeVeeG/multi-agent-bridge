@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { main, PLUGIN_NAME, prepareInstallation } from '../scripts/install.mjs';
+import { main, opencodeStageKind, PLUGIN_NAME, prepareInstallation } from '../scripts/install.mjs';
 import { opencodeMcpServerEntry, PORTABLE_RUNTIME_FILES } from '../scripts/manifests.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -984,5 +985,636 @@ test('Wave 2 JSONC & dual-config handling: commented opencode.json skips cleanly
     assert.equal(updated.mcp.servers[PLUGIN_NAME].disabled, true, `${label}: must preserve disabled: true on reinstall`);
     assert.equal(Object.hasOwn(updated.mcp.servers[PLUGIN_NAME], 'enabled'), false);
     assert.equal(Object.hasOwn(updated.mcp, PLUGIN_NAME), false);
+  }
+});
+
+test('OpenCode Windows live-upgrade fallback syncs in place under directory EBUSY and rolls back cleanly on late failure', async t => {
+  const { homeDir } = installerFixture(t);
+  const first = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+  const ocDestination = first.opencodeDestination;
+  const configDir = first.opencodeConfigDir;
+  const currentVersion = readJson(path.join(repoRoot, 'package.json')).version;
+  const currentMcp = fs.readFileSync(path.join(ocDestination, 'scripts', 'mcp.mjs'), 'utf8');
+
+  const rewriteOcMarker = dir => {
+    const lines = [];
+    const walk = (folder, prefix) => {
+      for (const name of fs.readdirSync(folder).sort()) {
+        const full = path.join(folder, name);
+        const rel = prefix ? `${prefix}/${name}` : name;
+        const stat = fs.lstatSync(full);
+        if (stat.isDirectory()) walk(full, rel);
+        else if (stat.isFile() && rel !== '.bridge-installed') {
+          const digest = createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+          lines.push(`sha256 ${digest} ${rel}`);
+        }
+      }
+    };
+    walk(dir, '');
+    fs.writeFileSync(path.join(dir, '.bridge-installed'), `multi-agent-bridge installer v2\n${lines.join('\n')}\n`);
+  };
+
+  const seedPriorOc = (version, priorMcp) => {
+    for (const rel of ['config/plugin-source.json', 'package.json']) {
+      const file = path.join(ocDestination, rel);
+      const doc = readJson(file);
+      doc.version = version;
+      fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+    }
+    fs.writeFileSync(path.join(ocDestination, 'scripts', 'mcp.mjs'), priorMcp);
+    fs.mkdirSync(path.join(ocDestination, 'lib', 'obsolete-oc'), { recursive: true });
+    fs.writeFileSync(path.join(ocDestination, 'lib', 'obsolete-oc', 'stale.mjs'), 'export const stale = 1;\n');
+    fs.rmSync(path.join(ocDestination, 'lib', 'diagnostics.mjs'), { force: true });
+    rewriteOcMarker(ocDestination);
+    assert.equal(opencodeStageKind(ocDestination), 'owned');
+  };
+
+  const originalRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (path.resolve(String(from)) === path.resolve(ocDestination)) {
+      throw Object.assign(new Error('simulated OpenCode dir EBUSY'), { code: 'EBUSY' });
+    }
+    return originalRename(from, to);
+  };
+  t.after(() => { fs.renameSync = originalRename; });
+
+  // 1. Live in-place upgrade succeeds while ocDestination directory rename is persistently locked.
+  const priorMcp = `${currentMcp}\n// prior opencode v1.0.0\n`;
+  seedPriorOc('1.0.0', priorMcp);
+  const logs = [];
+  const upgraded = await main(['--opencode'], {
+    homeDir,
+    env: {},
+    log: line => logs.push(line),
+    execute() { assert.fail('must not run CLIs'); },
+    liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
+  });
+  assert.equal(upgraded.opencodeInPlaceReplaced, true);
+  assert.equal(opencodeStageKind(ocDestination), 'owned');
+  assert.equal(readJson(path.join(ocDestination, 'package.json')).version, currentVersion);
+  assert.equal(fs.readFileSync(path.join(ocDestination, 'scripts', 'mcp.mjs'), 'utf8'), currentMcp);
+  assert.equal(fs.existsSync(path.join(ocDestination, 'lib', 'diagnostics.mjs')), true);
+  assert.equal(fs.existsSync(path.join(ocDestination, 'lib', 'obsolete-oc')), false);
+  assert.match(logs.join('\n'), /updated in place while OpenCode was running/i);
+  assert.deepEqual(fs.readdirSync(configDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), []);
+
+  // 2. Late --claude --opencode failure rolls back OpenCode in place when directory rename stays locked.
+  const priorMcp2 = `${currentMcp}\n// prior opencode rollback\n`;
+  seedPriorOc('1.0.1', priorMcp2);
+  await assert.rejects(
+    main(['--claude', '--opencode'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute(app, args) {
+        if (app === 'claude' && args[1] === 'install') throw new Error('simulated claude failure');
+        return '[]';
+      },
+      liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
+    }),
+    error => /simulated claude failure/.test(error.message) && !/Rollback could not finish/.test(error.message),
+  );
+  assert.equal(opencodeStageKind(ocDestination), 'owned');
+  assert.equal(readJson(path.join(ocDestination, 'package.json')).version, '1.0.1');
+  assert.equal(fs.readFileSync(path.join(ocDestination, 'scripts', 'mcp.mjs'), 'utf8'), priorMcp2);
+  assert.equal(fs.existsSync(path.join(ocDestination, 'lib', 'obsolete-oc', 'stale.mjs')), true);
+  assert.equal(fs.existsSync(path.join(ocDestination, 'lib', 'diagnostics.mjs')), false);
+  assert.deepEqual(fs.readdirSync(configDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), []);
+});
+
+test('OpenCode R1 fixes: truncated backup rejection, locked empty subdirs & empty root recovery, case-only renames, and resilient undo/pruning', async t => {
+  const rewriteOcMarker = dir => {
+    const lines = [];
+    const walk = (folder, prefix) => {
+      for (const name of fs.readdirSync(folder).sort()) {
+        const full = path.join(folder, name);
+        const rel = prefix ? `${prefix}/${name}` : name;
+        const stat = fs.lstatSync(full);
+        if (stat.isDirectory()) walk(full, rel);
+        else if (stat.isFile() && rel !== '.bridge-installed') {
+          const digest = createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+          lines.push(`sha256 ${digest} ${rel}`);
+        }
+      }
+    };
+    walk(dir, '');
+    fs.writeFileSync(path.join(dir, '.bridge-installed'), `multi-agent-bridge installer v2\n${lines.join('\n')}\n`);
+  };
+
+  const setOcVersion = (dir, version) => {
+    for (const rel of ['config/plugin-source.json', 'package.json']) {
+      const file = path.join(dir, rel);
+      const doc = readJson(file);
+      doc.version = version;
+      fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+    }
+  };
+
+  const hookFs = (methodName, wrap) => {
+    const original = fs[methodName];
+    fs[methodName] = wrap(original);
+    const restore = () => { fs[methodName] = original; };
+    t.after(restore);
+    return restore;
+  };
+
+  // 1. P1-1: snapshotDirectory copies .bridge-installed last, and opencodeStageKind rejects truncated backups.
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const ocDestination = first.opencodeDestination;
+    setOcVersion(ocDestination, '1.0.0');
+    rewriteOcMarker(ocDestination);
+
+    const copiedIntoBackup = [];
+    let capturedBackupDir = null;
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        capturedBackupDir = path.resolve(String(to));
+        throw Object.assign(new Error('persistent oc dir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookCopy = hookFs('copyFileSync', original => (src, dst, mode) => {
+      const resolvedDst = path.resolve(String(dst));
+      if (capturedBackupDir && resolvedDst.startsWith(capturedBackupDir + path.sep)) {
+        copiedIntoBackup.push(path.relative(capturedBackupDir, resolvedDst).split(path.sep).join('/'));
+      }
+      return original(src, dst, mode);
+    });
+
+    const upgraded = await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+      liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
+    });
+    unhookCopy();
+    unhookRename();
+
+    assert.equal(copiedIntoBackup.at(-1), '.bridge-installed');
+    const noMarker = path.join(homeDir, 'oc-truncated-no-marker');
+    fs.cpSync(upgraded.opencodeBackupDirectory, noMarker, { recursive: true });
+    fs.unlinkSync(path.join(noMarker, '.bridge-installed'));
+    assert.equal(opencodeStageKind(noMarker), null);
+
+    const missingListed = path.join(homeDir, 'oc-truncated-missing-file');
+    fs.cpSync(upgraded.opencodeBackupDirectory, missingListed, { recursive: true });
+    fs.unlinkSync(path.join(missingListed, 'scripts', 'mcp.mjs'));
+    assert.equal(opencodeStageKind(missingListed), null);
+  }
+
+  // 2. P1-2: Locked empty obsolete subdir survives rollback & upgrade, backup empty dir stays unpruned, and locked empty root recovers.
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const ocDestination = first.opencodeDestination;
+    const lockedSubdir = path.join(ocDestination, 'lib', 'obsolete-oc-locked');
+    fs.mkdirSync(lockedSubdir, { recursive: true });
+    fs.writeFileSync(path.join(lockedSubdir, 'old.mjs'), 'export const old = 1;\n');
+    setOcVersion(ocDestination, '1.0.0');
+    rewriteOcMarker(ocDestination);
+
+    let blockSubdirRmdir = true;
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination)) {
+        throw Object.assign(new Error('persistent oc dir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRmdir = hookFs('rmdirSync', original => (target, opts) => {
+      if (blockSubdirRmdir && path.resolve(String(target)) === path.resolve(lockedSubdir)) {
+        throw Object.assign(new Error('locked oc subdir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+
+    await assert.rejects(
+      main(['--claude', '--opencode'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute(app, args) {
+          if (app === 'claude' && args[1] === 'install') throw new Error('simulated claude failure');
+          return '[]';
+        },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
+      }),
+      error => /simulated claude failure/.test(error.message) && !/Rollback could not finish/.test(error.message),
+    );
+    assert.equal(fs.existsSync(path.join(lockedSubdir, 'old.mjs')), true);
+
+    const upgraded = await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+      liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
+    });
+    assert.equal(fs.existsSync(lockedSubdir), true);
+    assert.equal(opencodeStageKind(ocDestination), 'owned');
+    assert.equal(opencodeStageKind(ocDestination, { allowEmptySubdirs: false }), null);
+
+    // Backup with user-created empty subdir must not be pruned.
+    const backupWithEmpty = upgraded.opencodeBackupDirectory;
+    fs.mkdirSync(path.join(backupWithEmpty, 'user-empty-dir'));
+    blockSubdirRmdir = false;
+    unhookRmdir();
+    unhookRename();
+
+    await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    assert.equal(fs.existsSync(backupWithEmpty), true, 'OpenCode backup containing user empty dir must stay unpruned');
+  }
+
+  // 2b. Locked empty root ocDestination left after fresh-install rollback recovers cleanly on next install.
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const ocDestination = path.join(configDir, PLUGIN_NAME);
+
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination)) {
+        throw Object.assign(new Error('root ocDestination rename EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRmdir = hookFs('rmdirSync', original => (target, opts) => {
+      if (path.resolve(String(target)) === path.resolve(ocDestination)) {
+        throw Object.assign(new Error('root ocDestination rmdir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+
+    await assert.rejects(
+      main(['--claude', '--opencode'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute(app, args) {
+          if (app === 'claude' && args[1] === 'install') throw new Error('simulated fresh oc rollback');
+          return '[]';
+        },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
+      }),
+      error => /simulated fresh oc rollback/.test(error.message) && !/Rollback could not finish/.test(error.message),
+    );
+    assert.equal(fs.existsSync(ocDestination), true);
+    assert.deepEqual(fs.readdirSync(ocDestination), []);
+
+    const retried = await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+      liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
+    });
+    unhookRmdir();
+    unhookRename();
+
+    assert.equal(retried.opencodeInPlaceReplaced, true);
+    assert.equal(retried.opencodeBackupDirectory, null);
+    assert.equal(opencodeStageKind(ocDestination), 'owned');
+    assert.equal(fs.existsSync(path.join(ocDestination, 'scripts', 'mcp.mjs')), true);
+  }
+
+  // 3. P1-3 & P2-2: Case-only rename through syncStageInPlace & restoreStageInPlace, plus locked backupDirectory in undoInPlace.
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const ocDestination = first.opencodeDestination;
+    const expectedDiag = fs.readFileSync(path.join(ocDestination, 'lib', 'diagnostics.mjs'), 'utf8');
+
+    fs.renameSync(path.join(ocDestination, 'lib', 'diagnostics.mjs'), path.join(ocDestination, 'lib', 'Diagnostics.mjs'));
+    fs.renameSync(path.join(ocDestination, 'lib', 'providers', 'opencode'), path.join(ocDestination, 'lib', 'providers', 'OpenCode'));
+    setOcVersion(ocDestination, '1.0.0');
+    rewriteOcMarker(ocDestination);
+
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination)) {
+        throw Object.assign(new Error('persistent oc dir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRm = hookFs('rmSync', original => (target, opts) => {
+      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('locked oc backup EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+
+    // Rollback must restore original casing AND ignore post-restore backupDirectory lock without failing rollback.
+    await assert.rejects(
+      main(['--claude', '--opencode'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute(app, args) {
+          if (app === 'claude' && args[1] === 'install') throw new Error('simulated oc case rollback');
+          return '[]';
+        },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
+      }),
+      error => /simulated oc case rollback/.test(error.message) && !/Rollback could not finish/.test(error.message),
+    );
+    unhookRm();
+
+    assert.equal(fs.readdirSync(path.join(ocDestination, 'lib')).includes('Diagnostics.mjs'), true);
+    assert.equal(fs.readdirSync(path.join(ocDestination, 'lib', 'providers')).includes('OpenCode'), true);
+    assert.equal(opencodeStageKind(ocDestination), 'owned');
+
+    // Forward upgrade updates casing to lowercase cleanly.
+    const upgraded = await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+      liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
+    });
+    unhookRename();
+
+    assert.equal(upgraded.opencodeInPlaceReplaced, true);
+    assert.equal(fs.readdirSync(path.join(ocDestination, 'lib')).includes('diagnostics.mjs'), true);
+    assert.equal(fs.readdirSync(path.join(ocDestination, 'lib')).includes('Diagnostics.mjs'), false);
+    assert.equal(fs.readdirSync(path.join(ocDestination, 'lib', 'providers')).includes('opencode'), true);
+    assert.equal(fs.readdirSync(path.join(ocDestination, 'lib', 'providers')).includes('OpenCode'), false);
+    assert.equal(fs.readFileSync(path.join(ocDestination, 'lib', 'diagnostics.mjs'), 'utf8'), expectedDiag);
+    assert.equal(opencodeStageKind(ocDestination), 'owned');
+  }
+});
+
+test('OpenCode R2 fixes: case-renamed dir remapping on case-sensitive FS, retried ocTemporary rmSync, and removeStageInPlace unlink order', async t => {
+  const rewriteOcMarker = dir => {
+    const lines = [];
+    const walk = (folder, prefix) => {
+      for (const name of fs.readdirSync(folder).sort()) {
+        const full = path.join(folder, name);
+        const rel = prefix ? `${prefix}/${name}` : name;
+        const stat = fs.lstatSync(full);
+        if (stat.isDirectory()) walk(full, rel);
+        else if (stat.isFile() && rel !== '.bridge-installed') {
+          const digest = createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+          lines.push(`sha256 ${digest} ${rel}`);
+        }
+      }
+    };
+    walk(dir, '');
+    fs.writeFileSync(path.join(dir, '.bridge-installed'), `multi-agent-bridge installer v2\n${lines.join('\n')}\n`);
+  };
+
+  const setOcVersion = (dir, version) => {
+    for (const rel of ['config/plugin-source.json', 'package.json']) {
+      const file = path.join(dir, rel);
+      const doc = readJson(file);
+      doc.version = version;
+      fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+    }
+  };
+
+  const hookFs = (methodName, wrap) => {
+    const original = fs[methodName];
+    fs[methodName] = wrap(original);
+    const restore = () => { fs[methodName] = original; };
+    t.after(restore);
+    return restore;
+  };
+
+  // 1. R2 P1-1: renameCaseChangedDirs remaps destTree.files & destTree.dirs on case-sensitive filesystems.
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const ocDestination = first.opencodeDestination;
+
+    fs.renameSync(path.join(ocDestination, 'lib', 'providers', 'opencode'), path.join(ocDestination, 'lib', 'providers', 'OpenCode'));
+    fs.writeFileSync(path.join(ocDestination, 'lib', 'providers', 'OpenCode', 'stale-oc.mjs'), 'export const stale = 1;\n');
+    fs.mkdirSync(path.join(ocDestination, 'lib', 'providers', 'OpenCode', 'obsolete-nested'), { recursive: true });
+    fs.writeFileSync(path.join(ocDestination, 'lib', 'providers', 'OpenCode', 'obsolete-nested', 'old.mjs'), 'export const old = 1;\n');
+    fs.rmSync(path.join(ocDestination, 'lib', 'providers', 'OpenCode', 'binary.mjs'), { force: true });
+    setOcVersion(ocDestination, '1.0.0');
+    rewriteOcMarker(ocDestination);
+
+    const resolvedRoot = path.resolve(ocDestination);
+    const origReaddir = fs.readdirSync.bind(fs);
+    const verifyCase = (targetPath, { throwIfNoEntry = true } = {}) => {
+      const resolved = path.resolve(String(targetPath));
+      const rel = path.relative(resolvedRoot, resolved);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return true;
+      let dir = resolvedRoot;
+      for (const part of rel.split(path.sep)) {
+        let entries;
+        try { entries = origReaddir(dir); } catch { return true; }
+        if (!entries.includes(part)) {
+          if (!throwIfNoEntry) return false;
+          throw Object.assign(new Error(`ENOENT: simulated case-sensitive miss for ${resolved}`), { code: 'ENOENT' });
+        }
+        dir = path.join(dir, part);
+      }
+      return true;
+    };
+
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === resolvedRoot) {
+        throw Object.assign(new Error('persistent oc dir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookLstat = hookFs('lstatSync', original => (targetPath, opts) => {
+      if (!verifyCase(targetPath, { throwIfNoEntry: opts?.throwIfNoEntry !== false })) return undefined;
+      return original(targetPath, opts);
+    });
+    const unhookUnlink = hookFs('unlinkSync', original => targetPath => {
+      verifyCase(targetPath);
+      return original(targetPath);
+    });
+    const unhookRmdir = hookFs('rmdirSync', original => (targetPath, opts) => {
+      verifyCase(targetPath);
+      return original(targetPath, opts);
+    });
+
+    await assert.rejects(
+      main(['--claude', '--opencode'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute(app, args) {
+          if (app === 'claude' && args[1] === 'install') throw new Error('simulated claude failure for oc case remap');
+          return '[]';
+        },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
+      }),
+      error => /simulated claude failure for oc case remap/.test(error.message) && !/Rollback could not finish/.test(error.message),
+    );
+    assert.equal(fs.readdirSync(path.join(ocDestination, 'lib', 'providers')).includes('OpenCode'), true);
+    assert.equal(fs.existsSync(path.join(ocDestination, 'lib', 'providers', 'OpenCode', 'stale-oc.mjs')), true);
+    assert.equal(fs.existsSync(path.join(ocDestination, 'lib', 'providers', 'OpenCode', 'obsolete-nested', 'old.mjs')), true);
+    assert.equal(fs.existsSync(path.join(ocDestination, 'lib', 'providers', 'OpenCode', 'binary.mjs')), false);
+
+    const upgraded = await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+      liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
+    });
+    unhookRmdir();
+    unhookUnlink();
+    unhookLstat();
+    unhookRename();
+
+    assert.equal(upgraded.opencodeInPlaceReplaced, true);
+    assert.equal(fs.readdirSync(path.join(ocDestination, 'lib', 'providers')).includes('opencode'), true);
+    assert.equal(fs.existsSync(path.join(ocDestination, 'lib', 'providers', 'opencode', 'stale-oc.mjs')), false);
+    assert.equal(fs.existsSync(path.join(ocDestination, 'lib', 'providers', 'opencode', 'obsolete-nested')), false);
+    assert.equal(fs.existsSync(path.join(ocDestination, 'lib', 'providers', 'opencode', 'binary.mjs')), true);
+    assert.equal(opencodeStageKind(ocDestination), 'owned');
+  }
+
+  // 2. R2 P1-2: transient sharing errors on ocTemporary rmSync are retried in staging finally, undoInPlace finally, and atomic rollback.
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const ocDestination = first.opencodeDestination;
+    const configDir = first.opencodeConfigDir;
+    setOcVersion(ocDestination, '1.0.0');
+    rewriteOcMarker(ocDestination);
+
+    let blockDirRename = true;
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (blockDirRename && path.resolve(String(from)) === path.resolve(ocDestination)) {
+        throw Object.assign(new Error('persistent oc dir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+
+    // 2a. Forward live-upgrade staging finally retry.
+    let forwardStageRmFailures = 0;
+    const unhookRmForward = hookFs('rmSync', original => (target, opts) => {
+      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`) && forwardStageRmFailures < 2) {
+        forwardStageRmFailures++;
+        throw Object.assign(new Error('transient Defender lock on ocTemporary'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+    const upgraded = await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+      liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 500 },
+    });
+    unhookRmForward();
+    assert.equal(forwardStageRmFailures, 2);
+    assert.equal(upgraded.opencodeInPlaceReplaced, true);
+    assert.deepEqual(fs.readdirSync(configDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), []);
+
+    // 2b. undoInPlace finally retry.
+    setOcVersion(ocDestination, '1.0.1');
+    rewriteOcMarker(ocDestination);
+    let inRollback = false;
+    let undoInPlaceRmFailures = 0;
+    const unhookRmUndoInPlace = hookFs('rmSync', original => (target, opts) => {
+      if (inRollback && path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`) && undoInPlaceRmFailures < 2) {
+        undoInPlaceRmFailures++;
+        throw Object.assign(new Error('transient lock on undoInPlace ocTemporary'), { code: 'EPERM' });
+      }
+      return original(target, opts);
+    });
+    await assert.rejects(
+      main(['--claude', '--opencode'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute(app, args) {
+          if (app === 'claude' && args[1] === 'install') {
+            inRollback = true;
+            throw new Error('simulated claude failure for oc undoInPlace rmSync retry');
+          }
+          return '[]';
+        },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 500 },
+      }),
+      error => /simulated claude failure for oc undoInPlace rmSync retry/.test(error.message) && !/Rollback could not finish/.test(error.message),
+    );
+    unhookRmUndoInPlace();
+    assert.equal(undoInPlaceRmFailures, 2);
+    assert.equal(readJson(path.join(ocDestination, 'package.json')).version, '1.0.1');
+    assert.deepEqual(fs.readdirSync(configDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), []);
+
+    // 2c. Atomic undoOcStage retry.
+    blockDirRename = false;
+    unhookRename();
+    inRollback = false;
+    let atomicUndoRmFailures = 0;
+    const unhookRmAtomic = hookFs('rmSync', original => (target, opts) => {
+      if (inRollback && path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`) && atomicUndoRmFailures < 2) {
+        atomicUndoRmFailures++;
+        throw Object.assign(new Error('transient lock on atomic undo ocTemporary'), { code: 'EACCES' });
+      }
+      return original(target, opts);
+    });
+    await assert.rejects(
+      main(['--claude', '--opencode'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute(app, args) {
+          if (app === 'claude' && args[1] === 'install') {
+            inRollback = true;
+            throw new Error('simulated claude failure for oc atomic undo rmSync retry');
+          }
+          return '[]';
+        },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 500 },
+      }),
+      error => /simulated claude failure for oc atomic undo rmSync retry/.test(error.message) && !/Rollback could not finish/.test(error.message),
+    );
+    unhookRmAtomic();
+    assert.equal(atomicUndoRmFailures, 2);
+    assert.equal(readJson(path.join(ocDestination, 'package.json')).version, '1.0.1');
+    assert.deepEqual(fs.readdirSync(configDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), []);
+  }
+
+  // 3. R2 P2-4: removeStageInPlace unlinks OpenCode manifests first (reverse order), then regular files, then .bridge-installed strictly last.
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.config', 'opencode');
+    const ocDestination = path.join(configDir, PLUGIN_NAME);
+    const unlinkedRelPaths = [];
+
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination)) {
+        throw Object.assign(new Error('root ocDestination rename EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookUnlink = hookFs('unlinkSync', original => targetPath => {
+      const resolved = path.resolve(String(targetPath));
+      if (resolved.startsWith(path.resolve(ocDestination) + path.sep)) {
+        unlinkedRelPaths.push(path.relative(ocDestination, resolved).split(path.sep).join('/'));
+      }
+      return original(targetPath);
+    });
+
+    await assert.rejects(
+      main(['--claude', '--opencode'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute(app, args) {
+          if (app === 'claude' && args[1] === 'install') throw new Error('simulated fresh oc unlink order rollback');
+          return '[]';
+        },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 30 },
+      }),
+      error => /simulated fresh oc unlink order rollback/.test(error.message) && !/Rollback could not finish/.test(error.message),
+    );
+    unhookUnlink();
+    unhookRename();
+
+    const expectedManifestPrefix = ['package.json', 'config/mcp-source.json', 'config/plugin-source.json'];
+    assert.deepEqual(unlinkedRelPaths.slice(0, expectedManifestPrefix.length), expectedManifestPrefix);
+    assert.ok(unlinkedRelPaths.length > expectedManifestPrefix.length + 1);
+    assert.equal(unlinkedRelPaths.at(-1), '.bridge-installed', '.bridge-installed must be unlinked strictly last');
   }
 });

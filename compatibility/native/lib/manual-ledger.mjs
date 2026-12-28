@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { beforeWrite, monotonicNow, throwIfStopped } from './call-time.mjs';
 import { ensureStateDirectory } from './state-directory.mjs';
 import { defaultStateDir, withStateLockAsync } from './store.mjs';
-import { isWindowsSharingError } from './state-files.mjs';
+import { isWindowsSharingError, waitForSharingRetry } from './state-files.mjs';
 
 const MAX_LEDGER_BYTES = 4 * 1024 * 1024;
 // A single body can take six JSON bytes per UTF-8 byte (escaped control characters).
@@ -22,6 +22,12 @@ const sameVersion = (a, b) => sameNode(a, b) && a.size === b.size && a.mtimeNs =
 const readFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 const cacheKey = (paths, file) => `${paths.threadId}\0${paths.app}\0${file}`;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
+const READ_RETRY_MS = 1000;
+
+function parseLedger(bytes) {
+  try { return JSON.parse(utf8.decode(bytes)); }
+  catch { throw new Error('Manual bridge ledger contains invalid JSON.'); }
+}
 
 export function manualRecordKey(app, sessionId, messageId) {
   return app === 'claude'
@@ -91,40 +97,76 @@ function assertDirectories(paths, before) {
   }
 }
 
-function fileStat(file, maxBytes) {
+function fileStat(file, maxBytes, until) {
   let stat;
-  try { stat = fs.lstatSync(file, statOptions); }
-  catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
+  for (;;) {
+    try { stat = fs.lstatSync(file, statOptions); break; }
+    catch (error) {
+      if (error.code === 'ENOENT') return undefined;
+      if (!waitForSharingRetry(error, until ??= monotonicNow() + READ_RETRY_MS)) throw error;
+    }
+  }
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > BigInt(maxBytes)) {
     throw new Error('Manual bridge ledger must be a bounded regular file.');
   }
   return stat;
 }
 
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+function retryChanged(until) {
+  const remaining = until - monotonicNow();
+  if (remaining <= 0) return false;
+  Atomics.wait(sleepBuffer, 0, 0, Math.min(10, remaining));
+  return true;
+}
+
 function readJson(paths, directories, file, maxBytes, before) {
-  const fd = fs.openSync(file, readFlags);
-  try {
-    const opened = fs.fstatSync(fd, statOptions);
-    if (!opened.isFile() || !sameVersion(opened, before)) {
-      throw new Error('Manual bridge ledger changed while it was opened.');
+  const until = monotonicNow() + READ_RETRY_MS;
+  let expected = before;
+  let sawReadChange = false;
+  for (;;) {
+    try {
+      if (!expected) {
+        expected = fileStat(file, maxBytes, until);
+        if (!expected) {
+          throw Object.assign(new Error('Manual bridge ledger changed while it was read.'), { code: 'STATE_CHANGED', readPhase: true });
+        }
+      }
+      const fd = fs.openSync(file, readFlags);
+      try {
+        const opened = fs.fstatSync(fd, statOptions);
+        if (!opened.isFile() || !sameVersion(opened, expected)) {
+          throw Object.assign(new Error('Manual bridge ledger changed while it was opened.'), { code: 'STATE_CHANGED' });
+        }
+        // Read exactly the opened snapshot, with a bounded guard byte for in-place writers.
+        const buffer = Buffer.alloc(Number(opened.size) + 1);
+        let size = 0;
+        while (size < buffer.length) {
+          const count = fs.readSync(fd, buffer, size, buffer.length - size, size);
+          if (!count) break;
+          size += count;
+        }
+        const after = fileStat(file, maxBytes, until);
+        if (size !== Number(opened.size) || !after || !sameVersion(after, opened) ||
+            !sameVersion(fs.fstatSync(fd, statOptions), opened)) {
+          throw Object.assign(new Error('Manual bridge ledger changed while it was read.'), { code: 'STATE_CHANGED', readPhase: true });
+        }
+        assertDirectories(paths, directories);
+        return parseLedger(buffer.subarray(0, size));
+      } finally { fs.closeSync(fd); }
+    } catch (error) {
+      if (error?.readPhase) sawReadChange = true;
+      const changed = error?.code === 'STATE_CHANGED' || error?.code === 'ENOENT';
+      if ((changed && retryChanged(until)) || waitForSharingRetry(error, until)) {
+        expected = undefined;
+        continue;
+      }
+      if (sawReadChange && error?.code === 'STATE_CHANGED') {
+        throw new Error('Manual bridge ledger changed while it was read.');
+      }
+      throw error;
     }
-    // Read exactly the opened snapshot, with a bounded guard byte for in-place writers.
-    const buffer = Buffer.alloc(Number(opened.size) + 1);
-    let size = 0;
-    while (size < buffer.length) {
-      const count = fs.readSync(fd, buffer, size, buffer.length - size, size);
-      if (!count) break;
-      size += count;
-    }
-    const after = fileStat(file, maxBytes);
-    if (size !== Number(opened.size) || !after || !sameVersion(after, opened) ||
-        !sameVersion(fs.fstatSync(fd, statOptions), opened)) {
-      throw new Error('Manual bridge ledger changed while it was read.');
-    }
-    assertDirectories(paths, directories);
-    try { return JSON.parse(utf8.decode(buffer.subarray(0, size))); }
-    catch { throw new Error('Manual bridge ledger contains invalid JSON.'); }
-  } finally { fs.closeSync(fd); }
+  }
 }
 
 function readLedger(paths, directories, cached = false) {
@@ -235,6 +277,34 @@ export function readManualEntry(paths, key) {
   return { record, ...(overflow ? { legacy } : {}) };
 }
 
+// Reopen and verify the whole entry after a transient sharing violation. Keep
+// the cold index scan asynchronous so cancellation can interrupt a blocked read.
+async function readIndexEntry(file, signal) {
+  const until = monotonicNow() + READ_RETRY_MS;
+  for (;;) {
+    throwIfStopped(signal);
+    try {
+      const stat = await fs.promises.lstat(file, statOptions);
+      if (!stat.isFile() || stat.size > BigInt(MAX_OVERFLOW_BYTES)) throw new Error('Invalid overflow file.');
+      const handle = await fs.promises.open(file, readFlags);
+      try {
+        if (!sameVersion(stat, await handle.stat(statOptions))) throw new Error('Overflow file changed.');
+        const buffer = Buffer.alloc(Number(stat.size) + 1); let used = 0;
+        while (used < buffer.length) {
+          const { bytesRead } = await handle.read(buffer, used, buffer.length - used, used); if (!bytesRead) break; used += bytesRead;
+        }
+        if (used !== Number(stat.size) || !sameVersion(stat, await handle.stat(statOptions))) throw new Error('Overflow file changed.');
+        return parseLedger(buffer.subarray(0, used));
+      } finally { await handle.close(); }
+    } catch (error) {
+      const remaining = until - monotonicNow();
+      if (!isWindowsSharingError(error) || remaining <= 0) throw error;
+      try { await wait(Math.min(25, remaining), undefined, { signal }); }
+      catch (error) { throwIfStopped(signal); throw error; }
+    }
+  }
+}
+
 // The key binds peer + message ID. A change to mutable receipt fields cannot move a
 // valid file to another peer. Cache only that membership, not its status or body.
 const peerIndexes = new Map();
@@ -254,19 +324,7 @@ export async function selectedOverflow(paths, sessionId, signal) {
       const key = overflowName.exec(entry.name)?.[1]; if (!key) continue;
       throwIfStopped(signal);
       if (++count > 100000) throw new Error('Manual history index exceeds the safe read limit.');
-      const file = path.join(paths.directory, entry.name), stat = await fs.promises.lstat(file, statOptions);
-      if (!stat.isFile() || stat.size > BigInt(MAX_OVERFLOW_BYTES)) throw new Error('Invalid overflow file.');
-      const handle = await fs.promises.open(file, readFlags);
-      let value;
-      try {
-        if (!sameVersion(stat, await handle.stat(statOptions))) throw new Error('Overflow file changed.');
-        const buffer = Buffer.alloc(Number(stat.size) + 1); let used = 0;
-        while (used < buffer.length) {
-          const { bytesRead } = await handle.read(buffer, used, buffer.length - used, used); if (!bytesRead) break; used += bytesRead;
-        }
-        if (used !== Number(stat.size) || !sameVersion(stat, await handle.stat(statOptions))) throw new Error('Overflow file changed.');
-        value = JSON.parse(utf8.decode(buffer.subarray(0, used)));
-      } finally { await handle.close(); }
+      const value = await readIndexEntry(path.join(paths.directory, entry.name), signal);
       const peer = value?.record?.session_id, id = value?.record?.message_id;
       if (value?.schemaVersion !== 1 || value.owner_thread_id !== paths.threadId ||
           (value.app ?? 'claude') !== paths.app || (value?.record?.app ?? 'claude') !== paths.app ||
@@ -320,7 +378,7 @@ export function* readManualEntries(paths, sessionId, names) {
 /** Old writers synchronize on this same owner directory. Never move an existing v1
  * key out of state.json: it may contain an old writer's notice claim. A body by
  * itself represents no attempt. Only the v1 representation can authorize a notice. */
-export async function updateManualEntry(paths, key, edit, { signal, create = true, onOverflow } = {}) {
+export async function updateManualEntry(paths, key, edit, { signal, create = true, onOverflow, settle = false } = {}) {
   throwIfStopped(signal);
   if (!keyPattern.test(key)) throw new Error('Invalid manual bridge record key.');
   const directories = checkDirectories(paths, create);
@@ -373,5 +431,5 @@ export async function updateManualEntry(paths, key, edit, { signal, create = tru
     if (Buffer.byteLength(text) > MAX_OVERFLOW_BYTES) throw new Error('Manual receipt exceeds its size limit.');
     await replaceJson(paths, directories, file, text, signal);
     return record;
-  }, { signal });
+  }, { signal, settle });
 }

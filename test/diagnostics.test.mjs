@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
@@ -7,7 +8,7 @@ import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { diagEvent, readDiagnosticEvents, resetDiagnosticsCache, runWithDiagContext } from '../lib/diagnostics.mjs';
-import { inquire, startCall } from '../lib/call-time.mjs';
+import { CallDeadlineError, callPhaseOf, inquire, startCall } from '../lib/call-time.mjs';
 import { sendErrorText } from '../lib/outcome.mjs';
 import { withStateLockAsync } from '../lib/state-lock.mjs';
 import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
@@ -16,7 +17,7 @@ import { listCodexTools, sendToCodex } from '../lib/providers/codex/desktop.mjs'
 import { openDaemon } from '../lib/providers/codex/daemon.mjs';
 import { getMessages, getSession } from '../lib/store.mjs';
 import { getCodexHosts, publishCodexHost } from '../lib/providers/codex/host.mjs';
-import { fakeDaemon } from './codex-daemon-helpers.mjs';
+import { fakeDaemon, fakeQueue } from './codex-daemon-helpers.mjs';
 import { encodeFrame, mockPipe, nativeFixture, messageTool } from './native-helpers.mjs';
 
 const windowsOnly = { skip: process.platform !== 'win32' && 'Claude registry fixtures require Windows named pipes.' };
@@ -412,9 +413,9 @@ test('a stalled Desktop is reported as stalled, not hidden behind endpoints of e
     assert.doesNotMatch(error.message, /ENOENT|Last error|Open a Codex Desktop task|restart/);
     return true;
   });
-  // Retry the repeatable read three times on the same pipe, not three times for each stale context.
+  // A post-write reply timeout waits cleanly once on the pipe instead of firing a 3x retry storm.
   const calls = () => codex.messages.filter(entry => entry.message.method === 'tools/call').length;
-  assert.equal(calls(), 3);
+  assert.equal(calls(), 1);
   const doctor = await executeBridgeTool('bridge_doctor', {}, context);
   const check = name => doctor.checks.find(entry => entry.name === name);
   assert.equal(check('codex_registry').status, 'pass');
@@ -423,7 +424,7 @@ test('a stalled Desktop is reported as stalled, not hidden behind endpoints of e
   assert.equal(check('codex_context').status, 'warning');
   assert.match(check('codex_context').detail, /did not answer in time; 1 endpoint is not present/);
   assert.equal(Object.hasOwn(doctor, 'diagnosis'), false);
-  assert.equal(calls(), 6);
+  assert.equal(calls(), 2);
 });
 
 test('bridge_doctor from a Codex Desktop task registers its endpoint, as the recovery advice says', async t => {
@@ -534,10 +535,10 @@ test('a send reuses the context Desktop accepted earlier even while chat discove
     message: 'Arrives while discovery stalls.' }, context);
   assert.equal(sent.delivery.status, 'submitted');
   const calls = codex.messages.filter(entry => entry.message.method === 'tools/call').map(entry => entry.message.params);
-  assert.deepEqual(calls.map(call => call.tool), [...Array(7).fill('list_threads'), 'send_message_to_thread']);
+  assert.deepEqual(calls.map(call => call.tool), [...Array(3).fill('list_threads'), 'send_message_to_thread']);
   assert.equal(calls.at(-1).threadId, 'host-context');
-  assert.equal(codex.messages.filter(entry => entry.message.method === 'tools/list').length, 4,
-    'each call reads the catalog once and hands it to the tool call');
+  assert.equal(codex.messages.filter(entry => entry.message.method === 'tools/list').length, 2,
+    'compatible catalog is cached on subsequent list/send and refreshed on bridge_doctor');
 });
 
 test('a Desktop that fails discovery without naming a cause is not reported as a refused saved context (E06)', windowsOnly, async t => {
@@ -1040,4 +1041,1498 @@ test('v2.1.1: Desktop pipe ATTEMPT_TIMEOUT/BRIDGE_DEADLINE classification, pre-w
   );
   assert.equal(withoutPrefix.match(/may (?:already )?have arrived/gi)?.length, 1);
   assert.match(withoutPrefix, /The message may have arrived; check the receiving conversation and list_deliveries before sending again\.$/);
+});
+
+test('Codex Desktop slow reply succeeds on attempt 1 with 0 duplicate retries, and post-write reply timeout fails after 1 attempt', windowsOnly, async t => {
+  const fixture = await claudeFixture(t);
+  const timers = new Set();
+  t.after(() => { for (const timer of timers) clearTimeout(timer); });
+
+  // 1. Slow reply exceeding connectMs (250 ms) but within catalogMs/listMs succeeds on attempt 1 with 0 duplicate retries.
+  const slowCodex = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      const delayMs = message.method === 'tools/list' ? 350 : 380;
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        if (socket.destroyed) return;
+        if (message.method === 'tools/list') {
+          answer(socket, message.id, { tools: [messageTool, listTool] });
+        } else {
+          answer(socket, message.id, {
+            success: true,
+            contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'slow-ok-chat', kind: 'codex', title: 'Slow OK' }] }) }],
+          });
+        }
+      }, delayMs);
+      timers.add(timer);
+    },
+  });
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: slowCodex.pipePath, threadId: 'slow-ctx' });
+  const slowCtx = {
+    ...claudeCaller(fixture),
+    desktop: { connectMs: 250, catalogMs: 2_000, listMs: 2_000, budgetMs: 5_000 },
+  };
+  const listed = await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, slowCtx);
+  assert.deepEqual(listed.conversations.map(c => c.id), ['slow-ok-chat']);
+  assert.equal(slowCodex.messages.filter(m => m.message.method === 'tools/list').length, 1);
+  assert.equal(slowCodex.messages.filter(m => m.message.method === 'tools/call').length, 1);
+
+  // 2. When reply DOES exceed listMs cap after writing (wrote: true), fail after exactly 1 attempt (no 3x retry storm).
+  const fixture2 = await claudeFixture(t);
+  const stallCodex = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') answer(socket, message.id, { tools: [messageTool, listTool] });
+      // list_threads intentionally never replies
+    },
+  });
+  publishCodexHost({ stateDir: fixture2.stateDir, pipePath: stallCodex.pipePath, threadId: 'stall-ctx' });
+  const stallCtx = {
+    ...claudeCaller(fixture2),
+    desktop: { connectMs: 250, catalogMs: 1_500, listMs: 300, budgetMs: 2_500 },
+  };
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, stallCtx),
+    err => err.reason === 'route_unverified' && /Phase: list_threads reply timeout/.test(err.message),
+  );
+  assert.equal(stallCodex.messages.filter(m => m.message.method === 'tools/call').length, 1, 'post-write reply timeout must not fire duplicate retries');
+});
+
+test('Codex Desktop compatible-only catalog cache skips on list/send, refreshes on doctor, never caches incompatible catalogs, and evicts on close/ENDPOINT_GONE/protocol_incompatible', windowsOnly, async t => {
+  // 1. Compatible catalog cached per canonical pipePath: list -> list -> send skip tools/list; doctor refreshes; next list uses refreshed cache.
+  {
+    const fixture = await claudeFixture(t);
+    const codex = await mockPipe(t, {
+      framed: true,
+      onMessage(message, socket) {
+        if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+        if (message.params.tool === 'list_threads') {
+          return answer(socket, message.id, {
+            success: true,
+            contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'cache-chat', kind: 'codex', title: 'Cached' }] }) }],
+          });
+        }
+        answer(socket, message.id, { success: true, contentItems: [] });
+      },
+    });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'cache-ctx' });
+    const ctx = claudeCaller(fixture);
+    const toolListCount = () => codex.messages.filter(m => m.message.method === 'tools/list').length;
+
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+    assert.equal(toolListCount(), 1);
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+    assert.equal(toolListCount(), 1, 'second list_conversations must reuse cached compatible catalog');
+    await executeBridgeTool('send', { app: 'codex', target_id: 'cache-chat', transport: 'desktop', message: 'cached send', message_id: 'cache-send-1' }, ctx);
+    assert.equal(toolListCount(), 1, 'send must reuse cached compatible catalog');
+    await executeBridgeTool('bridge_doctor', {}, ctx);
+    assert.equal(toolListCount(), 2, 'bridge_doctor must bypass and refresh catalog cache');
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+    assert.equal(toolListCount(), 2, 'post-doctor list_conversations must reuse refreshed catalog');
+  }
+
+  // 2. Incompatible catalog ([listTool] only) is NEVER cached.
+  {
+    const fixture = await claudeFixture(t);
+    const incompat = await mockPipe(t, {
+      framed: true,
+      onMessage(message, socket) {
+        if (message.method === 'tools/list') return answer(socket, message.id, { tools: [listTool] });
+        answer(socket, message.id, {
+          success: true,
+          contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'incompat-chat', kind: 'codex' }] }) }],
+        });
+      },
+    });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: incompat.pipePath, threadId: 'incompat-ctx' });
+    const ctx = claudeCaller(fixture);
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+    assert.equal(incompat.messages.filter(m => m.message.method === 'tools/list').length, 2, 'incompatible catalog must never be cached');
+  }
+
+  // 3. Eviction on protocol_incompatible and socket close.
+  for (const mode of ['protocol_incompatible', 'socket_close']) {
+    const fixture = await claudeFixture(t);
+    let injectFault = false;
+    const codex = await mockPipe(t, {
+      framed: true,
+      onMessage(message, socket) {
+        if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+        if (injectFault) {
+          if (mode === 'protocol_incompatible') answer(socket, message.id, { malformed: true });
+          else socket.destroy();
+          return;
+        }
+        answer(socket, message.id, {
+          success: true,
+          contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: `evict-${mode}`, kind: 'codex' }] }) }],
+        });
+      },
+    });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'evict-ctx' });
+    const ctx = claudeCaller(fixture);
+    const toolListCount = () => codex.messages.filter(m => m.message.method === 'tools/list').length;
+
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+    assert.equal(toolListCount(), 1, `${mode}: initial warm`);
+    injectFault = true;
+    await assert.rejects(executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx));
+    injectFault = false;
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+    assert.equal(toolListCount(), 2, `${mode}: must evict cached catalog and re-fetch tools/list`);
+  }
+
+  // 4. Eviction on ENDPOINT_GONE (pipe disappears, then same pipe path re-binds).
+  {
+    const fixture = await claudeFixture(t);
+    const first = await mockPipe(t, {
+      framed: true,
+      onMessage(message, socket) {
+        if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+        answer(socket, message.id, {
+          success: true,
+          contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'gone-chat-1', kind: 'codex' }] }) }],
+        });
+      },
+    });
+    const reusedPath = first.pipePath;
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: reusedPath, threadId: 'gone-ctx' });
+    const ctx = claudeCaller(fixture);
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+    assert.equal(first.messages.filter(m => m.message.method === 'tools/list').length, 1);
+
+    await first.close();
+    await assert.rejects(executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx), { reason: 'route_unavailable' });
+
+    // Re-bind a new server on the exact same named pipe path -> proves catalog cache was evicted on ENDPOINT_GONE!
+    let reboundToolsListCalls = 0;
+    const reboundSockets = new Set();
+    const rebound = net.createServer(socket => {
+      reboundSockets.add(socket);
+      socket.on('close', () => reboundSockets.delete(socket));
+      let pending = Buffer.alloc(0);
+      socket.on('data', chunk => {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 4) {
+          const len = pending.readUInt32LE(0);
+          if (pending.length < len + 4) return;
+          const msg = JSON.parse(pending.subarray(4, len + 4).toString('utf8'));
+          pending = pending.subarray(len + 4);
+          if (msg.method === 'tools/list') {
+            reboundToolsListCalls++;
+            answer(socket, msg.id, { tools: [messageTool, listTool] });
+          } else {
+            answer(socket, msg.id, {
+              success: true,
+              contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'gone-chat-2', kind: 'codex' }] }) }],
+            });
+          }
+        }
+      });
+    });
+    await new Promise(resolve => rebound.listen(reusedPath, resolve));
+    t.after(async () => {
+      for (const s of reboundSockets) s.destroy();
+      await new Promise(resolve => rebound.close(resolve));
+    });
+
+    const listedAfterRebind = await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+    assert.deepEqual(listedAfterRebind.conversations.map(c => c.id), ['gone-chat-2']);
+    assert.equal(reboundToolsListCalls, 1, 'ENDPOINT_GONE must evict cached catalog so rebound pipe re-fetches tools/list');
+  }
+});
+
+test('Dead pipe + live pipe (livePipes.size === 1) probes list_threads with limit: 1 on cold send and 0 probes on warm send', windowsOnly, async t => {
+  const fixture = await claudeFixture(t);
+  const listLimits = [];
+  const live = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+      if (message.params.tool === 'list_threads') {
+        listLimits.push(message.params.arguments?.limit);
+        return answer(socket, message.id, {
+          success: true,
+          contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'target-live', kind: 'codex', title: 'Live' }] }) }],
+        });
+      }
+      answer(socket, message.id, { success: true, contentItems: [] });
+    },
+  });
+  const dead = await mockPipe(t);
+  // Publish both while alive so codex-host.json retains both records, then close the dead pipe.
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: live.pipePath, threadId: 'live-ctx' });
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: dead.pipePath, threadId: 'dead-ctx' });
+  await dead.close();
+
+  const ctx = claudeCaller(fixture);
+  // 1. Cold send: livePipes.size === 1 -> probes list_threads with limit: 1 (NOT 50) and delivers send_message_to_thread.
+  const cold = await executeBridgeTool('send', {
+    app: 'codex',
+    target_id: 'target-live',
+    transport: 'desktop',
+    message: 'Cold send with dead + live pipe',
+    message_id: 'dead-live-cold-1',
+  }, ctx);
+  assert.equal(cold.delivery.status, 'submitted');
+  assert.deepEqual(listLimits, [1], 'cold send with 1 live pipe must probe list_threads with limit: 1, not 50');
+  assert.equal(live.messages.filter(m => m.message.method === 'tools/list').length, 1);
+  assert.equal(live.messages.filter(m => m.message.params?.tool === 'send_message_to_thread').length, 1);
+
+  // 2. Warm send (acceptedContexts + cached catalog): reaches send_message_to_thread with 0 tools/list and 0 list_threads!
+  const warm = await executeBridgeTool('send', {
+    app: 'codex',
+    target_id: 'target-live',
+    transport: 'desktop',
+    message: 'Warm send reusing acceptedContext + cached catalog',
+    message_id: 'dead-live-warm-2',
+  }, ctx);
+  assert.equal(warm.delivery.status, 'submitted');
+  assert.equal(live.messages.filter(m => m.message.method === 'tools/list').length, 1, 'warm send must make 0 additional tools/list calls');
+  assert.equal(live.messages.filter(m => m.message.params?.tool === 'list_threads').length, 1, 'warm send must make 0 additional list_threads calls');
+  assert.equal(live.messages.filter(m => m.message.params?.tool === 'send_message_to_thread').length, 2);
+});
+
+test('Codex Desktop -32000 handler stall surfaces specific factual diagnostics in list_conversations and bridge_doctor with zero repair verbs or leaks', windowsOnly, async t => {
+  const fixture = await claudeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  const rawUpstream = `RAW_UPSTREAM_STALL_${randomUUID()} C:\\Users\\secret\\private\\path`;
+  const codex = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+      socket.write(encodeFrame({
+        jsonrpc: '2.0',
+        id: message.id,
+        error: { code: -32000, message: rawUpstream },
+      }));
+    },
+  });
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'stall-32000-ctx' });
+  const ctx = claudeCaller(fixture);
+
+  // 1. list_conversations surfaces specific -32000 handler-stall diagnostic with zero raw upstream leaks.
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx),
+    err => {
+      assert.equal(err.reason, 'internal_error');
+      assert.match(err.message, /RPC error -32000/);
+      assert.match(err.message, /Codex Desktop app-tools handler stalled/);
+      assert.doesNotMatch(err.message, /did not accept the saved task context|app tool request failed|Last error|ENOENT/);
+      assert.equal(err.message.includes(rawUpstream), false);
+      assert.equal(err.message.includes('C:\\Users\\secret'), false);
+      assert.equal(err.message.includes(fixture.root), false);
+      return true;
+    },
+  );
+
+  // 2. bridge_doctor surfaces factual -32000 handler-stall detail with zero repair verbs, forbidden phrases, or leaked paths.
+  const doctor = await executeBridgeTool('bridge_doctor', {}, ctx);
+  const contextCheck = doctor.checks.find(c => c.name === 'codex_context');
+  assert.equal(contextCheck.status, 'fail');
+  assert.match(contextCheck.detail, /RPC error -32000/);
+  assert.match(contextCheck.detail, /Codex Desktop app-tools handler stalled/);
+  assert.doesNotMatch(contextCheck.detail, /\b(?:retry|restart|relaunch|open|run|install|start|stop|enable|check)\b/i,
+    `doctor check.detail must contain zero repair verbs: ${contextCheck.detail}`);
+  assert.doesNotMatch(contextCheck.detail, /did not accept the saved task context|app tool request failed|Last error|ENOENT/);
+  const serializedDoctor = JSON.stringify(doctor);
+  for (const secret of [rawUpstream, 'C:\\Users\\secret', fixture.root, codex.pipePath]) {
+    assert.equal(serializedDoctor.includes(secret), false, `bridge_doctor must not leak ${secret}`);
+  }
+
+  // 3. Diagnostic JSONL records desktop_rpc_handler_stalled and rpc_code: -32000.
+  const events = readDiagnosticEvents({ stateDir: fixture.stateDir, limit: 100 });
+  assert.ok(events.some(ev => ev.comp === 'codex' && ev.detail === 'desktop_rpc_handler_stalled' && ev.rpc_code === -32000));
+});
+
+test('Codex Desktop fallback context clears prior pipe-local errors so list_conversations emits zero incomplete-list warnings', windowsOnly, async t => {
+  const fixture = await claudeFixture(t);
+  const codex = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+      if (message.params.threadId === 'removed-newest-ctx') {
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'Codex app tool request failed' } }));
+        return;
+      }
+      answer(socket, message.id, {
+        success: true,
+        contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'recovered-chat', kind: 'codex', title: 'Recovered' }] }) }],
+      });
+    },
+  });
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'valid-older-ctx' });
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'removed-newest-ctx' });
+
+  const listed = await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, claudeCaller(fixture));
+  assert.deepEqual(listed.conversations.map(c => c.id), ['recovered-chat']);
+  assert.deepEqual(
+    listed.warnings.filter(w => /Desktop|incomplete/i.test(w)),
+    [],
+    'fallback context success on the same pipe must clear pipe-local errors (zero Desktop incomplete-list warnings)',
+  );
+  assert.equal((listed.issues ?? []).some(issue => issue.source === 'desktop'), false);
+
+  // Also verify with a live daemon so total warnings array is completely empty [].
+  const liveDaemon = await fakeDaemon(t, { threads: [] });
+  const listedClean = await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, {
+    ...claudeCaller(fixture),
+    env: { CLAUDE_CODE_MESSAGING_SOCKET: fixture.inbox.pipePath },
+    daemon: liveDaemon.daemon,
+  });
+  assert.deepEqual(listedClean.conversations.map(c => c.id), ['recovered-chat']);
+  assert.deepEqual(listedClean.warnings, []);
+  assert.equal(listedClean.issues, undefined);
+});
+
+test('publishCodexHost({ skipIfFreshMs }) skips lock/disk write when primary is fresh and deduplicates Windows pipe casing', async t => {
+  const fixture = await nativeFixture(t);
+  const pipePath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\Codex-FreshCase-${randomUUID()}`
+    : path.join(fixture.root, 'codex-fresh.sock');
+
+  const initial = publishCodexHost({ stateDir: fixture.stateDir, pipePath, threadId: 'fresh-thread-1' });
+  assert.equal(initial.threadId, 'fresh-thread-1');
+
+  // Hold a live state.lock owned by process.pid: any lock acquisition would block/throw state_busy!
+  const lockPath = path.join(fixture.stateDir, 'state.lock');
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'skip-fresh-lock', createdAt: Date.now() }));
+  t.after(() => { try { fs.unlinkSync(lockPath); } catch {} });
+
+  const syncSkipped = publishCodexHost({ stateDir: fixture.stateDir, pipePath, threadId: 'fresh-thread-1', skipIfFreshMs: 60_000 });
+  assert.equal(syncSkipped.skipped, true);
+  assert.equal(syncSkipped.record.publishedAt, initial.publishedAt);
+
+  const asyncSkipped = await publishCodexHost({
+    stateDir: fixture.stateDir,
+    pipePath,
+    threadId: 'fresh-thread-1',
+    skipIfFreshMs: 60_000,
+    signal: new AbortController().signal,
+  });
+  assert.equal(asyncSkipped.skipped, true);
+  assert.equal(asyncSkipped.record.publishedAt, initial.publishedAt);
+
+  if (process.platform === 'win32') {
+    // Different casing on Windows pipe path still matches skipIfFreshMs without touching lock/disk!
+    const caseSkipped = publishCodexHost({
+      stateDir: fixture.stateDir,
+      pipePath: pipePath.toUpperCase(),
+      threadId: 'fresh-thread-1',
+      skipIfFreshMs: 60_000,
+    });
+    assert.equal(caseSkipped.skipped, true);
+  }
+
+  fs.unlinkSync(lockPath);
+
+  if (process.platform === 'win32') {
+    // Forced write with different casing deduplicates case-insensitively to 1 host record.
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: pipePath.toLowerCase(), threadId: 'fresh-thread-1' });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: pipePath.toUpperCase(), threadId: 'fresh-thread-1' });
+    const hosts = getCodexHosts({ stateDir: fixture.stateDir });
+    assert.equal(hosts.length, 1, 'Windows pipe path casing must deduplicate case-insensitively');
+  }
+
+  // Aged primary record is NOT skipped and updates publishedAt.
+  const hostFile = path.join(fixture.stateDir, 'codex-host.json');
+  const staleDoc = JSON.parse(fs.readFileSync(hostFile, 'utf8'));
+  staleDoc.publishedAt = Date.now() - 120_000;
+  fs.writeFileSync(hostFile, JSON.stringify(staleDoc));
+  const refreshed = publishCodexHost({ stateDir: fixture.stateDir, pipePath, threadId: 'fresh-thread-1', skipIfFreshMs: 60_000 });
+  assert.notEqual(refreshed.skipped, true);
+  assert.ok(refreshed.publishedAt > staleDoc.publishedAt);
+});
+
+test('R1-3: multi-context -32000 stall breaks immediately per pipe and is never hidden behind secondary unchecked cutoff', windowsOnly, async t => {
+  const fixture = await claudeFixture(t);
+  let listCallsPipe1 = 0;
+  const pipe1 = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+      listCallsPipe1++;
+      socket.write(encodeFrame({
+        jsonrpc: '2.0',
+        id: message.id,
+        error: { code: -32000, message: 'Handler stalled' },
+      }));
+    },
+  });
+  for (const threadId of ['ctx-a', 'ctx-b', 'ctx-c']) {
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: pipe1.pipePath, threadId });
+  }
+  const ctx = claudeCaller(fixture);
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx),
+    err => /RPC error -32000/.test(err.message) && /Codex Desktop app-tools handler stalled/.test(err.message),
+  );
+  assert.equal(listCallsPipe1, 1, 'a -32000 handler stall must break out of the per-pipe context loop immediately');
+
+  // Pipe 1 returns -32000 after 180 ms, Pipe 2 hangs until the 350 ms budget cuts it off (report.unchecked > 0 + lastTimeout).
+  // Both list_conversations and bridge_doctor must STILL report the observed -32000 stall (not erase it with unchecked timeout).
+  const fixture2 = await claudeFixture(t);
+  const timers = new Set();
+  t.after(() => { for (const timer of timers) clearTimeout(timer); });
+  const stall32000Pipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        if (!socket.destroyed) {
+          socket.write(encodeFrame({
+            jsonrpc: '2.0',
+            id: message.id,
+            error: { code: -32000, message: 'Stalled handler' },
+          }));
+        }
+      }, 160);
+      timers.add(timer);
+    },
+  });
+  const slowSecondPipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+      // list_threads hangs past budgetMs so report.unchecked increments + lastTimeout is populated
+    },
+  });
+  // Publish slowSecondPipe first, stall32000Pipe second -> getCodexHosts returns newest (stall32000Pipe) first!
+  publishCodexHost({ stateDir: fixture2.stateDir, pipePath: slowSecondPipe.pipePath, threadId: 'ctx-slow-2' });
+  publishCodexHost({ stateDir: fixture2.stateDir, pipePath: stall32000Pipe.pipePath, threadId: 'ctx-32000-1' });
+  const budgetCtx = {
+    ...claudeCaller(fixture2),
+    desktop: { connectMs: 300, catalogMs: 500, listMs: 400, budgetMs: 320 },
+  };
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, budgetCtx),
+    err => /RPC error -32000/.test(err.message) && /Codex Desktop app-tools handler stalled/.test(err.message),
+  );
+  const doc = await executeBridgeTool('bridge_doctor', {}, budgetCtx);
+  const docCtx = doc.checks.find(c => c.name === 'codex_context');
+  assert.match(docCtx.detail, /RPC error -32000/);
+  assert.match(docCtx.detail, /Codex Desktop app-tools handler stalled/);
+});
+
+test('R1-4: cache-hit dead/broken pipes never inflate report.compatible, and unverified-presence dead pipes never block delivery to sole live Desktop pipe', windowsOnly, async t => {
+  // 1a. Cache-hit pipe that later fails with route_unavailable (socket close) + second failing pipe
+  //     must NOT inflate report.compatible into a fake "Could not verify which Desktop instance" (route_unverified)!
+  {
+    const fixture = await claudeFixture(t);
+    let dropPipe1 = false;
+    const pipe1 = await mockPipe(t, {
+      framed: true,
+      onMessage(message, socket) {
+        if (dropPipe1) { socket.destroy(); return; }
+        if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+        answer(socket, message.id, {
+          success: true,
+          contentItems: [{ type: 'inputText', text: '{"threads":[{"id":"t1","kind":"codex"}]}' }],
+        });
+      },
+    });
+    const pipe2 = await mockPipe(t, {
+      framed: true,
+      onMessage(_message, socket) { socket.destroy(); },
+    });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: pipe1.pipePath, threadId: 'ctx-cache-1' });
+    const ctx = claudeCaller(fixture);
+    // Warm compatible catalog cache for pipe1
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+    // Now pipe1 starts closing sockets AND pipe2 is registered (livePipes.size === 2, survivingPipes === 2)
+    dropPipe1 = true;
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: pipe2.pipePath, threadId: 'ctx-cache-2' });
+
+    await assert.rejects(
+      executeBridgeTool('send', {
+        app: 'codex',
+        target_id: 'target-x',
+        transport: 'desktop',
+        message: 'both pipes broken',
+        message_id: 'r1-4-cache-broken',
+      }, ctx),
+      err => {
+        assert.equal(err.reason, 'route_unavailable', `expected route_unavailable, got ${err.reason}: ${err.message}`);
+        assert.doesNotMatch(err.message, /Could not verify which Desktop instance/);
+        return true;
+      },
+    );
+  }
+
+  // 1b. Two dead unverified-presence LOCAL\\ pipes (one warmed in catalog cache, then closed)
+  //     must report route_unavailable (never fake route_unverified).
+  {
+    const fixture = await claudeFixture(t);
+    const localPipePath = `\\\\.\\pipe\\LOCAL\\r1-4-cache-dead-${randomUUID()}`;
+    const deadLocalPipe2 = `\\\\.\\pipe\\LOCAL\\r1-4-dead-2-${randomUUID()}`;
+    const sockets = new Set();
+    const server = net.createServer(socket => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      let pending = Buffer.alloc(0);
+      socket.on('data', chunk => {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 4) {
+          const len = pending.readUInt32LE(0);
+          if (pending.length < len + 4) return;
+          const msg = JSON.parse(pending.subarray(4, len + 4).toString('utf8'));
+          pending = pending.subarray(len + 4);
+          if (msg.method === 'tools/list') answer(socket, msg.id, { tools: [messageTool, listTool] });
+          else answer(socket, msg.id, { success: true, contentItems: [{ type: 'inputText', text: '{"threads":[{"id":"t1","kind":"codex"}]}' }] });
+        }
+      });
+    });
+    await new Promise(resolve => server.listen(localPipePath, resolve));
+    t.after(async () => {
+      for (const s of sockets) s.destroy();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+    });
+    // Publish deadLocalPipe2 first, then localPipePath so localPipePath is checked first (non-fast-path with livePipes.size === 2)
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: localPipePath, threadId: 'ctx-local-1' });
+    const ctx = claudeCaller(fixture);
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+    for (const s of sockets) s.destroy();
+    await new Promise(resolve => server.close(resolve));
+    // Re-publish so localPipePath (with un-accepted context) is checked before deadLocalPipe2
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: deadLocalPipe2, threadId: 'ctx-local-2' });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: localPipePath, threadId: 'ctx-local-other' });
+
+    await assert.rejects(
+      executeBridgeTool('send', {
+        app: 'codex',
+        target_id: 'target-x',
+        transport: 'desktop',
+        message: 'both pipes dead',
+        message_id: 'r1-4-all-dead',
+      }, ctx),
+      err => {
+        const reason = err.reason ?? err.outcome?.reason;
+        assert.equal(reason, 'route_unavailable', `expected route_unavailable, got ${reason}: ${err.message}`);
+        assert.doesNotMatch(err.message, /Could not verify which Desktop instance/);
+        return true;
+      },
+    );
+  }
+
+  // 2. Sole live Desktop pipe + unverified-presence dead LOCAL\\ pipe in BOTH orders (live-first AND dead-first)
+  //    delivers to a target_id outside list_threads without throwing route_unverified!
+  for (const order of ['live-first', 'dead-first']) {
+    await t.test(order, async sub => {
+      const fixture = await claudeFixture(sub);
+      const sentTargets = [];
+      const live = await mockPipe(sub, {
+        framed: true,
+        onMessage(message, socket) {
+          if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+          if (message.params.tool === 'list_threads') {
+            return answer(socket, message.id, {
+              success: true,
+              contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'some-other-thread', kind: 'codex' }] }) }],
+            });
+          }
+          sentTargets.push(message.params.arguments.threadId);
+          answer(socket, message.id, { success: true, contentItems: [] });
+        },
+      });
+      const unverifiedDead = `\\\\.\\pipe\\LOCAL\\r1-4-unverified-dead-${randomUUID()}`;
+      if (order === 'live-first') {
+        // getCodexHosts returns most-recently-published first -> publish dead first, live second!
+        publishCodexHost({ stateDir: fixture.stateDir, pipePath: unverifiedDead, threadId: 'dead-ctx' });
+        publishCodexHost({ stateDir: fixture.stateDir, pipePath: live.pipePath, threadId: 'live-ctx' });
+      } else {
+        publishCodexHost({ stateDir: fixture.stateDir, pipePath: live.pipePath, threadId: 'live-ctx' });
+        publishCodexHost({ stateDir: fixture.stateDir, pipePath: unverifiedDead, threadId: 'dead-ctx' });
+      }
+
+      const sent = await executeBridgeTool('send', {
+        app: 'codex',
+        target_id: 'older-unlisted-target',
+        transport: 'desktop',
+        message: `deliver ${order}`,
+        message_id: `r1-4-${order}`,
+      }, claudeCaller(fixture));
+      assert.equal(sent.delivery.status, 'submitted');
+      assert.deepEqual(sentTargets, ['older-unlisted-target']);
+    });
+  }
+});
+
+test('R1-5: shouldEvictCatalog evicts on request_rejected and post-write transport/protocol failures, while deliver() preserves acceptedContexts on deadline/cancel', windowsOnly, async t => {
+  // 1. Evict on request_rejected (-32602 Invalid app tool request) and post-write socket close / invalid tool result.
+  for (const mode of ['request_rejected', 'post_write_close', 'invalid_tool_result']) {
+    await t.test(`evict on ${mode}`, async sub => {
+      const fixture = await claudeFixture(sub);
+      let injectFault = false;
+      const codex = await mockPipe(sub, {
+        framed: true,
+        onMessage(message, socket) {
+          if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+          if (message.params.tool === 'list_threads') {
+            return answer(socket, message.id, {
+              success: true,
+              contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'evict-target', kind: 'codex' }] }) }],
+            });
+          }
+          if (injectFault) {
+            if (mode === 'request_rejected') {
+              socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'Invalid app tool request' } }));
+            } else if (mode === 'post_write_close') {
+              socket.destroy();
+            } else {
+              answer(socket, message.id, { invalidResult: true });
+            }
+            return;
+          }
+          answer(socket, message.id, { success: true, contentItems: [] });
+        },
+      });
+      publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'ctx-evict' });
+      const ctx = claudeCaller(fixture);
+      const toolLists = () => codex.messages.filter(m => m.message.method === 'tools/list').length;
+
+      await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+      assert.equal(toolLists(), 1);
+      injectFault = true;
+      await assert.rejects(executeBridgeTool('send', {
+        app: 'codex', target_id: 'evict-target', transport: 'desktop', message: 'fail once', message_id: `evict-${mode}-1`,
+      }, ctx));
+      injectFault = false;
+      await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+      assert.equal(toolLists(), 2, `${mode} must evict cached catalog so next call re-fetches tools/list`);
+    });
+  }
+
+  // 2. deliver() preserves acceptedContexts AND cached catalog on BRIDGE_DEADLINE and AbortError cancellation.
+  for (const mode of ['deadline', 'cancel']) {
+    await t.test(`preserve acceptedContexts on ${mode}`, async sub => {
+      const fixture = await claudeFixture(sub);
+      let stallDiscovery = false;
+      let abortSend = null;
+      const codex = await mockPipe(sub, {
+        framed: true,
+        onMessage(message, socket) {
+          if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+          if (message.params.tool === 'list_threads') {
+            if (stallDiscovery) return; // intentionally stall discovery
+            return answer(socket, message.id, {
+              success: true,
+              contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'keep-ctx-target', kind: 'codex' }] }) }],
+            });
+          }
+          if (abortSend) {
+            const trigger = abortSend;
+            abortSend = null;
+            trigger();
+            return;
+          }
+          answer(socket, message.id, { success: true, contentItems: [] });
+        },
+      });
+      publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'ctx-keep' });
+      const ctx = claudeCaller(fixture);
+      await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+      assert.equal(codex.messages.filter(m => m.message.method === 'tools/list').length, 1);
+
+      const ac = new AbortController();
+      abortSend = () => {
+        if (mode === 'deadline') ac.abort(new CallDeadlineError({ phase: 'dispatch', elapsedMs: 500, deadlineMs: 55_000 }));
+        else ac.abort();
+      };
+      await assert.rejects(executeBridgeTool('send', {
+        app: 'codex', target_id: 'keep-ctx-target', transport: 'desktop', message: 'aborted send', message_id: `keep-${mode}-1`,
+      }, { ...ctx, signal: ac.signal }));
+
+      // Now stall list_threads: next send must STILL skip list_threads and reuse both acceptedContexts & cached catalog!
+      stallDiscovery = true;
+      const next = await executeBridgeTool('send', {
+        app: 'codex', target_id: 'keep-ctx-target', transport: 'desktop', message: 'reuses context', message_id: `keep-${mode}-2`,
+      }, ctx);
+      assert.equal(next.delivery.status, 'submitted');
+      assert.equal(codex.messages.filter(m => m.message.method === 'tools/list').length, 1, `${mode} must not evict cached catalog`);
+      assert.equal(codex.messages.filter(m => m.message.params?.tool === 'list_threads').length, 1, `${mode} must preserve acceptedContexts`);
+    });
+  }
+});
+
+test('R1-7: bridge-service sets accurate call phases for bridge_panel, list_deliveries, panel_history, and bridge_doctor', async t => {
+  const fixture = await nativeFixture(t);
+  const registryDir = path.join(fixture.root, 'reg');
+  fs.mkdirSync(registryDir, { recursive: true });
+  const codexPipe = process.platform === 'win32'
+    ? `\\\\.\\pipe\\phase-test-${randomUUID()}`
+    : path.join(fixture.root, 'phase.sock');
+  const codexDesktopCtx = {
+    stateDir: fixture.stateDir,
+    registryDir,
+    metadata: { 'x-codex-turn-metadata': { thread_id: 'phase-owner' } },
+    env: { CODEX_APP_TOOLS_PIPE_PATH: codexPipe, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+
+  // 1. bridge_panel catalog scan deadline reports phase 'route' (not 'caller').
+  const panelCall = startCall({ deadlineMs: 120 });
+  t.after(() => panelCall.dispose());
+  await assert.rejects(
+    executeBridgeTool('bridge_panel', {}, {
+      ...codexDesktopCtx,
+      signal: panelCall.signal,
+      antigravity: {
+        list({ signal }) {
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+          });
+        },
+      },
+    }),
+    err => err.code === 'BRIDGE_DEADLINE' && err.phase === 'route' && /during route discovery/.test(err.message),
+  );
+
+  // 2. list_deliveries sets phase 'lookup' before reading ledger.
+  const deliveriesCall = startCall({ deadlineMs: 10_000 });
+  t.after(() => deliveriesCall.dispose());
+  await executeBridgeTool('list_deliveries', {}, { ...codexDesktopCtx, signal: deliveriesCall.signal });
+  assert.equal(callPhaseOf(deliveriesCall.signal), 'lookup');
+
+  // 3. panel_history sets phase 'lookup' before reading conversation history.
+  const historyCall = startCall({ deadlineMs: 10_000 });
+  t.after(() => historyCall.dispose());
+  await executeBridgeTool('panel_history', { app: 'claude', session_id: randomUUID() }, { ...codexDesktopCtx, signal: historyCall.signal });
+  assert.equal(callPhaseOf(historyCall.signal), 'lookup');
+
+  // 4. bridge_doctor outer deadline firing inside nested callerBudget reports phase 'caller'.
+  if (['win32', 'darwin'].includes(process.platform)) {
+    const cf = await claudeFixture(t);
+    const doctorCall = startCall({ deadlineMs: 120 });
+    t.after(() => doctorCall.dispose());
+    await assert.rejects(
+      executeBridgeTool('bridge_doctor', {}, {
+        stateDir: cf.stateDir,
+        registryDir: cf.registryDir,
+        parentPid: cf.record.pid,
+        env: { CLAUDE_CODE_MESSAGING_SOCKET: cf.inbox.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+        signal: doctorCall.signal,
+        processProbe(_pid, { signal }) {
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+          });
+        },
+      }),
+      err => err.code === 'BRIDGE_DEADLINE' && err.phase === 'caller' && /during caller verification/.test(err.message),
+    );
+  }
+});
+
+test('R1-8: list_conversations propagates Antigravity subagent access_denied and signal stop instead of swallowing', async t => {
+  const fixture = await nativeFixture(t);
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'codex' }, {
+      stateDir: fixture.stateDir,
+      registryDir: path.join(fixture.root, 'absent'),
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+      metadata: {
+        'antigravity.google/conversation_id': 'subagent-conv-1',
+        'antigravity.google/parent_conversation_id': 'main-conv-1',
+      },
+    }),
+    err => err.reason === 'access_denied' && /subagent/i.test(err.message),
+  );
+});
+
+test('R1-9: Codex Desktop caller list_conversations honors config.desktop timeouts and desktopPhaseSummary uses neutral context wording', windowsOnly, async t => {
+  // 1. Codex Desktop caller list_conversations honors tight config.desktop.catalogMs and listMs (no 10 s hang).
+  const fixture = await nativeFixture(t);
+  const hangCatalog = await mockPipe(t, { framed: true, onMessage() { /* intentionally silent */ } });
+  const started1 = Date.now();
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, {
+      stateDir: fixture.stateDir,
+      metadata: { 'openai/threadId': 'desktop-caller-ctx' },
+      env: { CODEX_APP_TOOLS_PIPE_PATH: hangCatalog.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+      desktop: { connectMs: 120, catalogMs: 150, listMs: 150, budgetMs: 500 },
+    }),
+    err => err.reason === 'route_unverified',
+  );
+  assert.ok(Date.now() - started1 < 2000, 'Codex Desktop caller tools/list must honor config.desktop.catalogMs');
+
+  const hangList = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') answer(socket, message.id, { tools: [messageTool, listTool] });
+      // list_threads intentionally silent
+    },
+  });
+  const started2 = Date.now();
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, {
+      stateDir: fixture.stateDir,
+      metadata: { 'openai/threadId': 'desktop-caller-ctx-2' },
+      env: { CODEX_APP_TOOLS_PIPE_PATH: hangList.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+      desktop: { connectMs: 120, catalogMs: 500, listMs: 150, budgetMs: 1000 },
+    }),
+    err => err.reason === 'route_unverified',
+  );
+  assert.ok(Date.now() - started2 < 2000, 'Codex Desktop caller list_threads must honor config.desktop.listMs');
+
+  // 2. R4O03: desktopPhaseSummary uses neutral "1 context" wording (never "saved context") on an unsaved current pipe!
+  const stallUnsaved = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+      socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'stalled' } }));
+    },
+  });
+  const doc = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: path.join(fixture.root, 'absent'),
+    parentPid: 2_147_483_647,
+    env: { CODEX_APP_TOOLS_PIPE_PATH: stallUnsaved.pipePath, CODEX_THREAD_ID: 'unsaved-ctx', MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  });
+  const contextDetail = doc.checks.find(c => c.name === 'codex_context').detail;
+  assert.match(contextDetail, /1 live pipe, 1 context\.\)$/);
+  assert.doesNotMatch(contextDetail, /saved context/i);
+});
+
+test('R2-1: RPC -32000 Desktop handler stall preserves acceptedContexts across list/doctor/send and enables sole-pipe fallback', windowsOnly, async t => {
+  // 1a. list_conversations & bridge_doctor hitting -32000 must NOT wipe acceptedContexts on a sole live pipe.
+  {
+    const fixture = await claudeFixture(t);
+    let stallList = false;
+    const codex = await mockPipe(t, {
+      framed: true,
+      onMessage(message, socket) {
+        if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+        if (message.params.tool === 'list_threads') {
+          if (stallList) {
+            socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Handler stalled' } }));
+            return;
+          }
+          return answer(socket, message.id, {
+            success: true,
+            contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'target-32000', kind: 'codex', title: 'T' }] }) }],
+          });
+        }
+        answer(socket, message.id, { success: true, contentItems: [] });
+      },
+    });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'ctx-32000-keep' });
+    const ctx = claudeCaller(fixture);
+    const listCalls = () => codex.messages.filter(m => m.message.params?.tool === 'list_threads').length;
+
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+    assert.equal(listCalls(), 1);
+    stallList = true;
+    await assert.rejects(executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx), /RPC error -32000/);
+    assert.equal(listCalls(), 2);
+    const doc = await executeBridgeTool('bridge_doctor', {}, ctx);
+    assert.match(doc.checks.find(c => c.name === 'codex_context').detail, /RPC error -32000/);
+    assert.equal(listCalls(), 3);
+
+    // Send must STILL reuse acceptedContexts (0 additional list_threads calls) and succeed.
+    const sent = await executeBridgeTool('send', {
+      app: 'codex',
+      target_id: 'target-32000',
+      transport: 'desktop',
+      message: 'delivered despite -32000 list_threads stall',
+      message_id: 'r2-1-keep-after-list-doctor',
+    }, ctx);
+    assert.equal(sent.delivery.status, 'submitted');
+    assert.equal(listCalls(), 3, 'send must skip list_threads by reusing preserved acceptedContexts');
+  }
+
+  // 1b. Two livePipes (live pipe with accepted context + unverified-presence dead LOCAL\\ pipe):
+  //     -32000 on live pipe's list_threads populates acceptedFallback and delivers once dead pipe proves ENDPOINT_GONE.
+  {
+    const fixture = await claudeFixture(t);
+    let stallList = false;
+    const sentCalls = [];
+    const live = await mockPipe(t, {
+      framed: true,
+      onMessage(message, socket) {
+        if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+        if (message.params.tool === 'list_threads') {
+          if (stallList) {
+            socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Stalled handler' } }));
+            return;
+          }
+          return answer(socket, message.id, {
+            success: true,
+            contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'other-thread', kind: 'codex' }] }) }],
+          });
+        }
+        sentCalls.push({ threadId: message.params.threadId, target: message.params.arguments.threadId });
+        answer(socket, message.id, { success: true, contentItems: [] });
+      },
+    });
+    const deadLocal = `\\\\.\\pipe\\LOCAL\\r2-1-dead-${randomUUID()}`;
+    // Publish deadLocal before live so getCodexHosts returns live first (livePipes.size === 2).
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: deadLocal, threadId: 'dead-local-ctx' });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: live.pipePath, threadId: 'ctx-fb-older' });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: live.pipePath, threadId: 'ctx-fb-accepted' });
+    const ctx = claudeCaller(fixture);
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+
+    stallList = true;
+    const beforeSendListCalls = live.messages.filter(m => m.message.params?.tool === 'list_threads').length;
+    const sent = await executeBridgeTool('send', {
+      app: 'codex',
+      target_id: 'target-sole-fallback',
+      transport: 'desktop',
+      message: 'sole-pipe fallback across -32000',
+      message_id: 'r2-1-sole-fallback',
+    }, ctx);
+    assert.equal(sent.delivery.status, 'submitted');
+    assert.deepEqual(sentCalls, [{ threadId: 'ctx-fb-accepted', target: 'target-sole-fallback' }]);
+    assert.equal(
+      live.messages.filter(m => m.message.params?.tool === 'list_threads').length - beforeSendListCalls,
+      1,
+      '-32000 must break out of the context loop after 1 call',
+    );
+  }
+
+  // 1c. deliver() preserves acceptedContexts when send_message_to_thread itself returns RPC -32000.
+  {
+    const fixture = await claudeFixture(t);
+    let stallList = false;
+    let stallFirstSend = true;
+    const codex = await mockPipe(t, {
+      framed: true,
+      onMessage(message, socket) {
+        if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+        if (message.params.tool === 'list_threads') {
+          if (stallList) {
+            socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Stalled list' } }));
+            return;
+          }
+          return answer(socket, message.id, {
+            success: true,
+            contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'target-deliver-32000', kind: 'codex' }] }) }],
+          });
+        }
+        if (stallFirstSend) {
+          stallFirstSend = false;
+          socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Stalled send' } }));
+          return;
+        }
+        answer(socket, message.id, { success: true, contentItems: [] });
+      },
+    });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: codex.pipePath, threadId: 'ctx-deliver-32000' });
+    const ctx = claudeCaller(fixture);
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+
+    await assert.rejects(
+      executeBridgeTool('send', {
+        app: 'codex',
+        target_id: 'target-deliver-32000',
+        transport: 'desktop',
+        message: 'first send hits -32000',
+        message_id: 'r2-1-deliver-1',
+      }, ctx),
+      err => err.deliveryUnknown === true && /RPC error -32000/.test(err.message),
+    );
+
+    stallList = true;
+    const second = await executeBridgeTool('send', {
+      app: 'codex',
+      target_id: 'target-deliver-32000',
+      transport: 'desktop',
+      message: 'second send reuses preserved context',
+      message_id: 'r2-1-deliver-2',
+    }, ctx);
+    assert.equal(second.delivery.status, 'submitted');
+    assert.equal(codex.messages.filter(m => m.message.method === 'tools/list').length, 1, '-32000 send must preserve cached catalog');
+    assert.equal(codex.messages.filter(m => m.message.params?.tool === 'list_threads').length, 1, '-32000 send must preserve acceptedContexts');
+  }
+});
+
+test('R2-2: cold pipe dying with ENDPOINT_GONE between tools/list and list_threads reverts report.compatible and decrements contextCount', windowsOnly, async t => {
+  // 2a. bridge_doctor on a cold pipe that answers tools/list then closes before list_threads must NOT report codex_tools pass
+  //     and must record live: 0, contexts: 0 in diagnostics.
+  {
+    const fixture = await claudeFixture(t);
+    t.after(() => resetDiagnosticsCache());
+    let dieServer;
+    const sockets = new Set();
+    const pipePath = `\\\\.\\pipe\\r2-2-die-midprobe-${randomUUID()}`;
+    dieServer = net.createServer(socket => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      let pending = Buffer.alloc(0);
+      socket.on('data', chunk => {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 4) {
+          const len = pending.readUInt32LE(0);
+          if (pending.length < len + 4) return;
+          const msg = JSON.parse(pending.subarray(4, len + 4).toString('utf8'));
+          pending = pending.subarray(len + 4);
+          if (msg.method === 'tools/list') {
+            answer(socket, msg.id, { tools: [messageTool, listTool] });
+            socket.end();
+            dieServer.close();
+          }
+        }
+      });
+    });
+    await new Promise(resolve => dieServer.listen(pipePath, resolve));
+    t.after(async () => {
+      for (const s of sockets) s.destroy();
+      if (dieServer.listening) await new Promise(resolve => dieServer.close(resolve));
+    });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath, threadId: 'ctx-midprobe-1' });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath, threadId: 'ctx-midprobe-2' });
+
+    const doc = await executeBridgeTool('bridge_doctor', {}, {
+      ...claudeCaller(fixture),
+      env: { ...claudeCaller(fixture).env, MULTI_AGENT_BRIDGE_LOG: 'debug' },
+    });
+    assert.equal(doc.checks.find(c => c.name === 'codex_tools').status, 'fail', 'gone cold pipe must revert report.compatible to 0');
+    assert.equal(doc.checks.find(c => c.name === 'codex_context').status, 'fail');
+    const events = readDiagnosticEvents({ stateDir: fixture.stateDir, limit: 100 });
+    const doctorEvent = events.find(ev => ev.op === 'bridge_doctor' && ev.phase === 'finish');
+    assert.equal(doctorEvent?.counts?.live, 0);
+    assert.equal(doctorEvent?.counts?.contexts, 0);
+  }
+
+  // 2b. Cold pipe dying between tools/list and list_threads + two other broken pipes must report route_unavailable
+  //     (never stale report.compatible -> fake route_unverified "Could not verify which Desktop instance").
+  {
+    const fixture = await claudeFixture(t);
+    const sockets = new Set();
+    const dyingPipePath = `\\\\.\\pipe\\r2-2-die-multi-${randomUUID()}`;
+    const dyingServer = net.createServer(socket => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      let pending = Buffer.alloc(0);
+      socket.on('data', chunk => {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 4) {
+          const len = pending.readUInt32LE(0);
+          if (pending.length < len + 4) return;
+          const msg = JSON.parse(pending.subarray(4, len + 4).toString('utf8'));
+          pending = pending.subarray(len + 4);
+          if (msg.method === 'tools/list') {
+            answer(socket, msg.id, { tools: [messageTool, listTool] });
+            socket.end();
+            dyingServer.close();
+          }
+        }
+      });
+    });
+    await new Promise(resolve => dyingServer.listen(dyingPipePath, resolve));
+    t.after(async () => {
+      for (const s of sockets) s.destroy();
+      if (dyingServer.listening) await new Promise(resolve => dyingServer.close(resolve));
+    });
+    const broken1 = await mockPipe(t, { framed: true, onMessage(_msg, socket) { socket.destroy(); } });
+    const broken2 = await mockPipe(t, { framed: true, onMessage(_msg, socket) { socket.destroy(); } });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: broken2.pipePath, threadId: 'ctx-broken-2' });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: broken1.pipePath, threadId: 'ctx-broken-1' });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: dyingPipePath, threadId: 'ctx-dying-1' });
+
+    await assert.rejects(
+      executeBridgeTool('send', {
+        app: 'codex',
+        target_id: 'target-r2-2',
+        transport: 'desktop',
+        message: 'cold pipe dies mid-probe',
+        message_id: 'r2-2-multi-broken',
+      }, claudeCaller(fixture)),
+      err => {
+        assert.equal(err.reason, 'route_unavailable', `expected route_unavailable, got ${err.reason}: ${err.message}`);
+        assert.doesNotMatch(err.message, /Could not verify which Desktop instance/);
+        return true;
+      },
+    );
+  }
+
+  // 2c. Unverified dead LOCAL\\ pipe (2 contexts) failing tools/list with ENDPOINT_GONE + live pipe (1 context) hitting -32000
+  //     must subtract runtimeGoneContexts so phase summary reports "1 live pipe, 1 context", not "3 contexts".
+  {
+    const fixture = await claudeFixture(t);
+    const deadLocal = `\\\\.\\pipe\\LOCAL\\r2-2-dead-local-${randomUUID()}`;
+    const stalledLive = await mockPipe(t, {
+      framed: true,
+      onMessage(message, socket) {
+        if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'stalled' } }));
+      },
+    });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: deadLocal, threadId: 'dead-ctx-a' });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: deadLocal, threadId: 'dead-ctx-b' });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: stalledLive.pipePath, threadId: 'live-ctx-only' });
+
+    await assert.rejects(
+      executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, claudeCaller(fixture)),
+      err => {
+        assert.match(err.message, /1 live pipe, 1 context\.\)/);
+        assert.doesNotMatch(err.message, /3 contexts/);
+        return true;
+      },
+    );
+  }
+});
+
+test('R2-4: call phase transitions cover list_conversations caller hooks, terminal queue fallback dispatch, and bridge_doctor precheck', async t => {
+  // 4a-1. list_conversations sets phase 'caller' before isAgCaller.
+  {
+    const fixture = await nativeFixture(t);
+    const agCall = startCall({ deadlineMs: 10_000 });
+    t.after(() => agCall.dispose());
+    await assert.rejects(
+      executeBridgeTool('list_conversations', { app: 'codex' }, {
+        stateDir: fixture.stateDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+        signal: agCall.signal,
+        metadata: {
+          'antigravity.google/conversation_id': 'ag-sub-phase',
+          'antigravity.google/parent_conversation_id': 'ag-main-phase',
+        },
+      }),
+      { reason: 'access_denied' },
+    );
+    assert.equal(callPhaseOf(agCall.signal), 'caller');
+  }
+
+  // 4a-2. list_conversations sets phase 'caller' before isOcCaller.
+  {
+    const fixture = await nativeFixture(t);
+    const ocCall = startCall({ deadlineMs: 150 });
+    t.after(() => ocCall.dispose());
+    let observedPhase;
+    await assert.rejects(
+      executeBridgeTool('list_conversations', { app: 'codex' }, {
+        stateDir: fixture.stateDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        opencodeClient: true,
+        metadata: { 'ai.opencode/sessionID': 'ses_phase_oc_1' },
+        env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+        signal: ocCall.signal,
+        opencode: {
+          url: 'http://127.0.0.1:49222',
+          fetch(_url, opts) {
+            observedPhase = callPhaseOf(ocCall.signal);
+            return new Promise((_resolve, reject) => {
+              opts.signal.addEventListener('abort', () => reject(opts.signal.reason ?? new Error('aborted')), { once: true });
+            });
+          },
+        },
+      }),
+      err => err.code === 'BRIDGE_DEADLINE' && err.phase === 'caller' && /during caller verification/.test(err.message),
+    );
+    assert.equal(observedPhase, 'caller');
+  }
+
+  // 4b. deliver() sets phase 'dispatch' before queueToTerminalThread() after terminalPlan throws TerminalNotLoadedError.
+  if (process.platform === 'win32') {
+    const fixture = await claudeFixture(t);
+    const targetThreadUuid = randomUUID();
+    const daemon = await fakeDaemon(t, {
+      threads: [{ id: targetThreadUuid, statusByRead: [{ type: 'idle' }, { type: 'notLoaded' }] }],
+    });
+    const fq = await fakeQueue(t, { mode: 'hang' });
+    const qCall = startCall({ deadlineMs: 15_000 });
+    t.after(() => qCall.dispose());
+
+    const sendPromise = executeBridgeTool('send', {
+      app: 'codex',
+      target_id: targetThreadUuid,
+      transport: 'terminal',
+      message: 'queue fallback phase test',
+      message_id: 'r2-4-queue-phase',
+    }, {
+      ...claudeCaller(fixture),
+      env: { CLAUDE_CODE_MESSAGING_SOCKET: fixture.inbox.pipePath },
+      daemon: daemon.daemon,
+      queue: fq.queue,
+      signal: qCall.signal,
+    });
+
+    const waitUntil = Date.now() + 5_000;
+    while (fq.queueCalls().length === 0 && Date.now() < waitUntil) {
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    assert.equal(fq.queueCalls().length, 1, 'queue fallback should have started');
+    const phaseDuringQueue = callPhaseOf(qCall.signal);
+    qCall.cancel(new CallDeadlineError(qCall.signal));
+    await assert.rejects(sendPromise);
+    assert.equal(phaseDuringQueue, 'dispatch', 'phase must transition from precheck to dispatch before queueToTerminalThread');
+  }
+
+  // 4c. bridgeDoctor sets phase 'precheck' after callerBudget.dispose() (observed during lock wait in publishCodexHost).
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    const lockPath = path.join(fixture.stateDir, 'state.lock');
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'r2-4-precheck-lock', createdAt: Date.now() }));
+    t.after(() => { try { fs.unlinkSync(lockPath); } catch {} });
+
+    const precheckCall = startCall({ deadlineMs: 180 });
+    t.after(() => precheckCall.dispose());
+    const codexPipe = process.platform === 'win32'
+      ? `\\\\.\\pipe\\r2-4-precheck-${randomUUID()}`
+      : path.join(fixture.root, 'precheck.sock');
+    await assert.rejects(
+      executeBridgeTool('bridge_doctor', {}, {
+        stateDir: fixture.stateDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        metadata: { 'openai/threadId': 'r2-4-precheck-owner' },
+        env: { CODEX_APP_TOOLS_PIPE_PATH: codexPipe, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+        signal: precheckCall.signal,
+      }),
+      err => err.code === 'BRIDGE_DEADLINE' && err.phase === 'precheck' && /during pre-write verification/.test(err.message),
+    );
+  }
+});
+
+test('R2-5: acceptedContexts prunes by socket presence (never wiping other stateDirs) and caps at 32 oldest-out entries', windowsOnly, async t => {
+  // 5a. Querying stateDirB does NOT wipe a live pipe's acceptedContexts warmed in stateDirA; closing pipeA DOES prune it.
+  {
+    const fixtureA = await claudeFixture(t);
+    const fixtureB = await claudeFixture(t);
+    let stallA = false;
+    const pipeA = await mockPipe(t, {
+      framed: true,
+      onMessage(message, socket) {
+        if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+        if (message.params.tool === 'list_threads') {
+          if (stallA) return; // intentionally stall discovery
+          return answer(socket, message.id, {
+            success: true,
+            contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'chat-a', kind: 'codex' }] }) }],
+          });
+        }
+        answer(socket, message.id, { success: true, contentItems: [] });
+      },
+    });
+    const pipeB = await mockPipe(t, {
+      framed: true,
+      onMessage(message, socket) {
+        if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+        answer(socket, message.id, {
+          success: true,
+          contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'chat-b', kind: 'codex' }] }) }],
+        });
+      },
+    });
+    publishCodexHost({ stateDir: fixtureA.stateDir, pipePath: pipeA.pipePath, threadId: 'ctx-a' });
+    publishCodexHost({ stateDir: fixtureB.stateDir, pipePath: pipeB.pipePath, threadId: 'ctx-b' });
+    const ctxA = claudeCaller(fixtureA);
+    const ctxB = claudeCaller(fixtureB);
+
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctxA);
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctxB);
+
+    stallA = true;
+    const sentA = await executeBridgeTool('send', {
+      app: 'codex',
+      target_id: 'chat-a',
+      transport: 'desktop',
+      message: 'stateDirB did not wipe pipeA',
+      message_id: 'r2-5-cross-statedir',
+    }, ctxA);
+    assert.equal(sentA.delivery.status, 'submitted');
+    assert.equal(pipeA.messages.filter(m => m.message.params?.tool === 'list_threads').length, 1);
+
+    // Close pipeA, run stateDirB scan (presence-based pruning drops dead pipeA), then re-bind pipeA's exact path.
+    const pipeAPath = pipeA.pipePath;
+    await pipeA.close();
+    await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctxB);
+
+    let reboundListCalls = 0;
+    const reboundSockets = new Set();
+    const rebound = net.createServer(socket => {
+      reboundSockets.add(socket);
+      socket.on('close', () => reboundSockets.delete(socket));
+      let pending = Buffer.alloc(0);
+      socket.on('data', chunk => {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 4) {
+          const len = pending.readUInt32LE(0);
+          if (pending.length < len + 4) return;
+          const msg = JSON.parse(pending.subarray(4, len + 4).toString('utf8'));
+          pending = pending.subarray(len + 4);
+          if (msg.method === 'tools/list') answer(socket, msg.id, { tools: [messageTool, listTool] });
+          else if (msg.params?.tool === 'list_threads') {
+            reboundListCalls++;
+            answer(socket, msg.id, { success: true, contentItems: [{ type: 'inputText', text: '{"threads":[{"id":"chat-a","kind":"codex"}]}' }] });
+          } else answer(socket, msg.id, { success: true, contentItems: [] });
+        }
+      });
+    });
+    await new Promise(resolve => rebound.listen(pipeAPath, resolve));
+    t.after(async () => {
+      for (const s of reboundSockets) s.destroy();
+      await new Promise(resolve => rebound.close(resolve));
+    });
+
+    const sentAfterPrune = await executeBridgeTool('send', {
+      app: 'codex',
+      target_id: 'chat-a',
+      transport: 'desktop',
+      message: 'must re-prove pruned pipeA',
+      message_id: 'r2-5-after-prune',
+    }, ctxA);
+    assert.equal(sentAfterPrune.delivery.status, 'submitted');
+    assert.equal(reboundListCalls, 1, 'presence-based pruning must evict closed pipeA from acceptedContexts');
+  }
+
+  // 5b. Cap at CATALOG_CACHE_MAX (32) oldest-out entries: inserting 33 live pipes evicts pipe #0 while retaining pipe #32.
+  {
+    const base = await claudeFixture(t);
+    let stallOldest = false;
+    let stallNewest = false;
+    const pipes = [];
+    const stateDirs = [];
+    for (let i = 0; i < 33; i++) {
+      const idx = i;
+      const pipe = await mockPipe(t, {
+        framed: true,
+        onMessage(message, socket) {
+          if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+          if (message.params.tool === 'list_threads') {
+            if ((idx === 0 && stallOldest) || (idx === 32 && stallNewest)) return; // intentionally stall
+            return answer(socket, message.id, {
+              success: true,
+              contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: `cap-chat-${idx}`, kind: 'codex' }] }) }],
+            });
+          }
+          answer(socket, message.id, { success: true, contentItems: [] });
+        },
+      });
+      const dir = path.join(base.root, `cap-state-${idx}`);
+      publishCodexHost({ stateDir: dir, pipePath: pipe.pipePath, threadId: `cap-ctx-${idx}` });
+      pipes.push(pipe);
+      stateDirs.push(dir);
+      await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, {
+        ...claudeCaller(base),
+        stateDir: dir,
+      });
+    }
+
+    stallOldest = true;
+    stallNewest = true;
+    const fastNewest = await executeBridgeTool('send', {
+      app: 'codex',
+      target_id: 'cap-chat-32',
+      transport: 'desktop',
+      message: 'newest stays cached',
+      message_id: 'r2-5-cap-newest',
+    }, {
+      ...claudeCaller(base),
+      stateDir: stateDirs[32],
+      desktop: { catalogMs: 300, listMs: 150, budgetMs: 600 },
+    });
+    assert.equal(fastNewest.delivery.status, 'submitted');
+    assert.equal(pipes[32].messages.filter(m => m.message.params?.tool === 'list_threads').length, 1);
+
+    await assert.rejects(
+      executeBridgeTool('send', {
+        app: 'codex',
+        target_id: 'cap-chat-0',
+        transport: 'desktop',
+        message: 'oldest was evicted',
+        message_id: 'r2-5-cap-oldest',
+      }, {
+        ...claudeCaller(base),
+        stateDir: stateDirs[0],
+        desktop: { catalogMs: 300, listMs: 150, budgetMs: 600 },
+      }),
+      { reason: 'route_unverified' },
+    );
+    assert.equal(
+      pipes[0].messages.filter(m => m.message.params?.tool === 'list_threads').length,
+      2,
+      'oldest pipe #0 must be evicted after 32 newer inserts and therefore re-probe list_threads',
+    );
+  }
+});
+
+test('R2-6: readPanelEnvValue honors last-key case-insensitive env lookup on win32 during bridge_panel scan coalescing', async t => {
+  const fixture = await nativeFixture(t);
+  const owner = `codex-env-case-${randomUUID()}`;
+  const dirA = path.join(fixture.root, 'claude-a');
+  const dirB = path.join(fixture.root, 'claude-b');
+  const registryDir = path.join(fixture.root, 'reg-env-case');
+  fs.mkdirSync(path.join(dirA, 'projects'), { recursive: true });
+  fs.mkdirSync(path.join(dirB, 'projects'), { recursive: true });
+  fs.mkdirSync(registryDir, { recursive: true });
+
+  const gates = [];
+  let scanCount = 0;
+  const antigravity = {
+    async list({ signal }) {
+      scanCount++;
+      let release;
+      const gate = new Promise((resolve, reject) => {
+        release = resolve;
+        signal?.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+      });
+      gates.push(release);
+      await gate;
+      return { conversations: [], warnings: [] };
+    },
+  };
+  const pipe = `\\\\.\\pipe\\env-case-${randomUUID()}`;
+  const makeCtx = env => ({
+    platform: 'win32',
+    stateDir: fixture.stateDir,
+    registryDir,
+    metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
+    env: { CODEX_APP_TOOLS_PIPE_PATH: pipe, MULTI_AGENT_BRIDGE_DAEMON: 'off', ...env },
+    antigravity,
+  });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+
+  // 1. { CLAUDE_CONFIG_DIR: dirA, claude_config_dir: dirB } must resolve dirB on win32 and NOT coalesce with { CLAUDE_CONFIG_DIR: dirA }.
+  const pOverride = executeBridgeTool('bridge_panel', {}, makeCtx({ CLAUDE_CONFIG_DIR: dirA, claude_config_dir: dirB }));
+  while (gates.length < 1) await tick();
+  const pDirA = executeBridgeTool('bridge_panel', {}, makeCtx({ CLAUDE_CONFIG_DIR: dirA }));
+  while (gates.length < 2) await tick();
+  assert.equal(scanCount, 2, 'later lowercase claude_config_dir must not coalesce with earlier exact-case CLAUDE_CONFIG_DIR on win32');
+
+  // 2. Concurrent call with { CLAUDE_CONFIG_DIR: dirB } MUST coalesce with { CLAUDE_CONFIG_DIR: dirA, claude_config_dir: dirB }.
+  const pDirB = executeBridgeTool('bridge_panel', {}, makeCtx({ CLAUDE_CONFIG_DIR: dirB }));
+  await tick();
+  assert.equal(scanCount, 2, 'equivalent effective dirB must coalesce with overridden key');
+
+  // 3. { CLAUDE_CONFIG_DIR: dirA, claude_config_dir: '' } resolves empty string and must NOT coalesce with dirA or dirB.
+  const pCleared = executeBridgeTool('bridge_panel', {}, makeCtx({ CLAUDE_CONFIG_DIR: dirA, claude_config_dir: '' }));
+  while (gates.length < 3) await tick();
+  assert.equal(scanCount, 3, 'later empty lowercase key must override earlier exact-case key on win32');
+
+  for (const release of gates) release();
+  await Promise.all([pOverride, pDirA, pDirB, pCleared]);
+});
+
+test('R2-7: bridge_doctor preserves invalid_argument detail and diagnosis for OpenCode callers with invalid MULTI_AGENT_BRIDGE_OPENCODE_URL', async t => {
+  const fixture = await nativeFixture(t);
+  const badUrl = 'https://remote.example.com:4096/secret-path';
+  const doc = await executeBridgeTool('bridge_doctor', {}, {
+    stateDir: fixture.stateDir,
+    registryDir: path.join(fixture.root, 'absent-registry'),
+    opencodeClient: true,
+    metadata: { 'ai.opencode/sessionID': 'ses_invalid_url_1' },
+    env: {
+      MULTI_AGENT_BRIDGE_OPENCODE_URL: badUrl,
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  });
+  assert.equal(doc.application, 'opencode');
+  assert.equal(doc.ready, false);
+  const callerCheck = doc.checks.find(c => c.name === 'caller');
+  assert.equal(callerCheck.status, 'fail');
+  assert.match(callerCheck.detail, /loopback http:\/\/ URL with an explicit port/);
+  assert.doesNotMatch(callerCheck.detail, /Run this tool from an OpenCode v2 conversation/);
+  assert.deepEqual(
+    doc.issues.find(issue => issue.check === 'caller'),
+    { check: 'caller', status: 'fail', reason: 'invalid_argument' },
+  );
+  assert.deepEqual(doc.diagnosis, {
+    reason: 'invalid_argument',
+    next_action: 'Set MULTI_AGENT_BRIDGE_OPENCODE_URL to a loopback http:// URL with an explicit port (for example http://127.0.0.1:4096).',
+  });
+  assert.equal(JSON.stringify(doc).includes(badUrl), false, 'bridge_doctor must never echo raw invalid URL');
 });

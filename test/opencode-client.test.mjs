@@ -120,6 +120,17 @@ test('listOpenCodeSessions sends exact v2 query, filters subagents/archived/inva
   assert.deepEqual(page2.conversations.map(c => c.id), ['ses_page_2']);
 });
 
+test('OpenCode listing applies the requested limit after filtering even when the service overreturns', async () => {
+  const data = [{ id: 'ses_child', parentID: 'ses_main' }, { id: 'ses_main' }, { id: 'ses_extra' }];
+  const opencode = {
+    url: 'http://127.0.0.1:4096',
+    fetch: async url => Response.json(url.endsWith('/api/info') ? { version: '2.6.0', pid: 123 }
+      : url.endsWith('/active') ? { data: {} } : { data }),
+  };
+  const result = await listOpenCodeSessions({ env: {}, limit: 1, opencode });
+  assert.deepEqual(result.conversations.map(row => row.id), ['ses_main']);
+});
+
 test('getOpenCodeSession identifies root, child/subagent, archived, 404, and 401/403 responses', async t => {
   const password = 'GET_PASSWORD_2';
   const sessions = new Map([
@@ -169,6 +180,24 @@ test('getOpenCodeSession identifies root, child/subagent, archived, 404, and 401
     getOpenCodeSession({ sessionId: 'bad-id', opencode }),
     err => err.reason === 'invalid_argument',
   );
+});
+
+test('OpenCode only acknowledges the submitted prompt in its target session', async () => {
+  const sessionId = 'ses_target';
+  const send = patch => sendOpenCodePrompt({
+    env: {}, sessionId, messageId: 'message', text: 'test',
+    opencode: {
+      url: 'http://127.0.0.1:4096',
+      fetch: async (url, { body }) => Response.json(url.endsWith('/api/info')
+        ? { version: '2.6.0', pid: 123 }
+        : { data: { id: JSON.parse(body).id, sessionID: sessionId, ...patch } }),
+    },
+  });
+  for (const patch of [{ id: 'msg_another' }, { sessionID: 'ses_other' }]) {
+    await assert.rejects(send(patch), error =>
+      error.reason === 'delivery_unconfirmed' && error.deliveryUnknown === true);
+  }
+  assert.equal((await send({})).queue_id, deterministicPromptId('message'));
 });
 
 test('sendOpenCodePrompt queues idempotently with deterministic msg_bridge_* ID and classifies all error modes safely', async t => {
@@ -597,4 +626,47 @@ test('Wave 2B: OpenCode diagnostic spans record http_req, service_discover, targ
   for (const forbidden of [secretPassword, secretPrompt, stub.url, 'ses_diag_1']) {
     assert.equal(rawDiag.includes(forbidden), false, `OpenCode diagnostics must never leak ${forbidden}`);
   }
+});
+
+test('R2-C5#6: OpenCode client preserves consecutive spaces in cwd while still sanitizing control chars and collapsing title spaces', async t => {
+  const spacedCwd = 'C:/Users/Alice/My  Spaced   Project';
+  const entry = {
+    id: 'ses_spaced_1',
+    title: 'Multi   Space\nTitle',
+    location: { directory: `${spacedCwd}\u0000` },
+    projectID: 'proj-space',
+    time: { updated: 1765274400000 },
+  };
+  const stub = await startOpenCodeStub(t, (req, res) => {
+    if (req.url === '/api/info') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ version: '2.5.0', pid: process.pid }));
+      return;
+    }
+    if (req.url === '/api/session/active') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+      return;
+    }
+    if (req.url.startsWith('/api/session?')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [entry], cursor: { next: null } }));
+      return;
+    }
+    if (req.url === '/api/session/ses_spaced_1') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: entry }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const opencode = { url: stub.url };
+  const listed = await listOpenCodeSessions({ opencode });
+  assert.equal(listed.conversations[0].cwd, spacedCwd);
+  assert.equal(listed.conversations[0].title, 'Multi Space Title');
+
+  const fetched = await getOpenCodeSession({ sessionId: 'ses_spaced_1', opencode });
+  assert.equal(fetched.session.cwd, spacedCwd);
+  assert.equal(fetched.session.title, 'Multi Space Title');
 });

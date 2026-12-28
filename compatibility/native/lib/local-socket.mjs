@@ -38,7 +38,8 @@ function pipeNames() {
 
 /** Canonical local IPC addresses, without probing or resolving filesystem links. */
 export function canonicalLocalSocket(socketPath, platform = process.platform) {
-  if (typeof socketPath !== 'string' || !socketPath || /[\r\n\0]/.test(socketPath)) return null;
+  // Node's UTF-8 conversion replaces lone surrogates, which would name a different endpoint.
+  if (typeof socketPath !== 'string' || !socketPath || !socketPath.isWellFormed() || /[\r\n\0]/.test(socketPath)) return null;
   if (platform === 'win32') {
     const match = /^[\\/]{2}[.?][\\/]pipe[\\/](?:(LOCAL)[\\/])?([^\\/]+)$/i.exec(socketPath);
     if (!match || ['.', '..'].includes(match[2]) || /[. ]$/.test(match[2])) return null;

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { createSession, ledgerAt, lookupMessage, recordMessage, getMessages, readSession, finishMessage, updateSession, withStateLockAsync } from '../lib/store.mjs';
 import * as calls from '../lib/call-store.mjs';
@@ -260,4 +262,233 @@ test('SP08: a replay blocked by a held ledger lock answers its known handoff wit
   } finally { call.dispose(); release(); await held; }
   for (let i = 0; i < 100 && lookupMessage(owner, draft).prior.status !== 'submitted'; i++) await delay(20);
   assert.equal(lookupMessage(owner, draft).prior.status, 'submitted', 'disk repair continued after the reply');
+});
+
+const execFileAsync = promisify(execFile);
+
+test('R2-C4-P1#3: ledger-worker tolerates transient stamp() errors on load and post-commit save, and call-store large() uses lstatSync with sharing-error fallback', async t => {
+  // 1. Direct Worker harness verifying ledger-worker.mjs load (lines 16, 20) and post-commit save (line 34).
+  const { owner, session, draft } = await setup(t);
+  recordMessage(session, draft);
+  const ledgerWorkerUrl = new URL('../lib/ledger-worker.mjs', import.meta.url).href;
+  const ctrlBuf = new SharedArrayBuffer(12);
+  const ctrl = new Int32Array(ctrlBuf);
+  Atomics.store(ctrl, 0, 1); // 1=load-first, 2=load-second, 3=save-post
+  const evalCode = `
+    const fs = require('node:fs');
+    const { syncBuiltinESMExports } = require('node:module');
+    const { workerData } = require('node:worker_threads');
+    const ctrl = new Int32Array(workerData.ctrlBuf);
+    const origLstat = fs.lstatSync;
+    const origRename = fs.renameSync;
+    fs.renameSync = function(src, dst) {
+      const res = origRename.call(this, src, dst);
+      if (dst === workerData.stateFile) Atomics.store(ctrl, 2, 1);
+      return res;
+    };
+    fs.lstatSync = function(target, opts) {
+      if (target === workerData.stateFile) {
+        const mode = Atomics.load(ctrl, 0);
+        const hit = Atomics.add(ctrl, 1, 1) + 1;
+        if (mode === 1 && hit === 1) {
+          throw Object.assign(new Error('transient pre-load stamp error'), { code: 'EBUSY' });
+        }
+        if (mode === 2 && hit === 4) {
+          throw Object.assign(new Error('transient post-load stamp error'), { code: 'EBUSY' });
+        }
+        if (mode === 3 && Atomics.exchange(ctrl, 2, 0) === 1) {
+          throw Object.assign(new Error('transient post-commit stamp error'), { code: 'EBUSY' });
+        }
+      }
+      return origLstat.call(this, target, opts);
+    };
+    syncBuiltinESMExports();
+    import(${JSON.stringify(ledgerWorkerUrl)});
+  `;
+  const w = new Worker(evalCode, { eval: true, workerData: { stateFile: session.stateFile, ctrlBuf } });
+  t.after(() => w.terminate());
+  const nextMessage = () => new Promise((resolve, reject) => {
+    const onMsg = msg => { cleanup(); resolve(msg); };
+    const onErr = err => { cleanup(); reject(err); };
+    const cleanup = () => { w.off('message', onMsg); w.off('error', onErr); };
+    w.on('message', onMsg);
+    w.on('error', onErr);
+  });
+  assert.deepEqual(await nextMessage(), { ready: true });
+
+  const until = Number(process.hrtime.bigint()) / 1e6 + 30_000;
+  // (a) Pre-read stamp(file) throws EBUSY -> load falls back to store.readSession and succeeds.
+  Atomics.store(ctrl, 1, 0);
+  w.postMessage({ id: 1, method: 'lookup', args: [owner, draft], until });
+  const r1 = await nextMessage();
+  assert.equal(r1.error, undefined, `load-first must succeed: ${r1.error?.message}`);
+  assert.equal(r1.value.prior.status, 'sending');
+
+  // (b) Post-read stamp(file) throws EBUSY -> load skips caching and still returns validated session.
+  Atomics.store(ctrl, 0, 2);
+  Atomics.store(ctrl, 1, 0);
+  w.postMessage({ id: 2, method: 'lookup', args: [owner, draft], until });
+  const r2 = await nextMessage();
+  assert.equal(r2.error, undefined, `load-second must succeed: ${r2.error?.message}`);
+  assert.equal(r2.value.prior.status, 'sending');
+
+  // (c) Post-commit stamp(file) after saveJson throws EBUSY -> save MUST NOT fail an already-committed write!
+  Atomics.store(ctrl, 0, 3);
+  Atomics.store(ctrl, 1, 0);
+  Atomics.store(ctrl, 2, 0);
+  w.postMessage({ id: 3, method: 'finish', args: [session, draft.id, { status: 'submitted', route: draft.route }], until });
+  const r3 = await nextMessage();
+  assert.equal(r3.error, undefined, `post-commit stamp error must not fail save: ${r3.error?.message}`);
+  assert.equal(r3.value.status, 'submitted');
+  assert.equal(lookupMessage(owner, draft).prior.status, 'submitted');
+
+  // 2. call-store.mjs large() uses fs.lstatSync, returns false on Windows sharing errors, and never follows symlinks.
+  const origLstat = fs.lstatSync;
+  if (process.platform === 'win32') {
+    let callsCount = 0;
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      if (target === session.stateFile && ++callsCount === 1) {
+        throw Object.assign(new Error('transient sharing violation in large()'), { code: 'EBUSY' });
+      }
+      return origLstat(target, opts);
+    });
+    const lookedUp = await calls.lookupMessage(owner, draft);
+    assert.equal(callsCount >= 2, true);
+    assert.equal(lookedUp.prior.status, 'submitted');
+    fs.lstatSync.mock.restore();
+  }
+  t.mock.method(fs, 'lstatSync', (target, opts) => {
+    if (target === session.stateFile) {
+      const s = origLstat(target, opts);
+      return Object.assign(Object.create(Object.getPrototypeOf(s)), s, {
+        size: 1024 * 1024,
+        isFile: () => false,
+        isSymbolicLink: () => true,
+      });
+    }
+    return origLstat(target, opts);
+  });
+  await assert.rejects(Promise.resolve().then(() => calls.lookupMessage(owner, draft)), { reason: 'state_unavailable' });
+});
+
+test('R2-C4-P1#4: offThread handles worker exit across await warmLedgerWorker() without TypeError and cleans up jobs if ref() throws', async t => {
+  const { owner, session, draft } = await setup(t);
+  recordMessage(session, draft);
+  updateSession(session, state => { state.legacyPadding = 'x'.repeat(600_000); });
+  const callStoreUrl = new URL('../lib/call-store.mjs', import.meta.url).href;
+
+  // 1. Worker exits in microtask between startup resolve and offThread resumption -> rejects with state_unavailable (not TypeError).
+  const exitRaceScript = `
+    import assert from 'node:assert/strict';
+    import { Worker } from 'node:worker_threads';
+    const [ownerJson, draftJson] = process.argv.slice(1);
+    const owner = JSON.parse(ownerJson), draft = JSON.parse(draftJson);
+    let captured;
+    const origOn = Worker.prototype.on;
+    Worker.prototype.on = function(...args) {
+      if (!captured) captured = this;
+      return origOn.apply(this, args);
+    };
+    const calls = await import(${JSON.stringify(callStoreUrl)});
+    const warm = calls.warmLedgerWorker();
+    warm.then(() => { captured.emit('exit', 1); captured.terminate().catch(() => {}); });
+    await assert.rejects(
+      calls.lookupMessage(owner, draft),
+      err => !(err instanceof TypeError) && err.reason === 'state_unavailable',
+    );
+  `;
+  const r1 = await execFileAsync(process.execPath, ['--input-type=module', '-e', exitRaceScript, JSON.stringify(owner), JSON.stringify(draft)], {
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  assert.equal(r1.stderr, '');
+
+  // 2. Worker.prototype.ref() throwing once cleans up jobs Map so subsequent work completes and worker unrefs cleanly.
+  const refThrowScript = `
+    import assert from 'node:assert/strict';
+    import { Worker } from 'node:worker_threads';
+    const [ownerJson, draftJson] = process.argv.slice(1);
+    const owner = JSON.parse(ownerJson), draft = JSON.parse(draftJson);
+    const origRef = Worker.prototype.ref;
+    const origUnref = Worker.prototype.unref;
+    let refCalls = 0, unrefCalls = 0;
+    Worker.prototype.ref = function(...args) {
+      if (++refCalls === 1) throw new Error('injected ref failure');
+      return origRef.apply(this, args);
+    };
+    Worker.prototype.unref = function(...args) {
+      unrefCalls++;
+      return origUnref.apply(this, args);
+    };
+    const calls = await import(${JSON.stringify(callStoreUrl)});
+    await assert.rejects(calls.lookupMessage(owner, draft), /injected ref failure/);
+    const unrefsAfterFailure = unrefCalls;
+    assert.ok(unrefsAfterFailure >= 1, 'jobs Map must be empty and worker unref called after ref() throw');
+    const res = await calls.lookupMessage(owner, draft);
+    assert.equal(res.prior.status, 'sending');
+    assert.ok(unrefCalls > unrefsAfterFailure, 'worker must unref cleanly when jobs drain to zero');
+  `;
+  const r2 = await execFileAsync(process.execPath, ['--input-type=module', '-e', refThrowScript, JSON.stringify(owner), JSON.stringify(draft)], {
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  assert.equal(r2.stderr, '');
+});
+
+test('R2-C4-P2#5: finishMessage passes { settle: true } so cold-start ownStart warmup never busts the 1000ms settlement budget', {
+  skip: process.platform !== 'win32',
+  timeout: 20_000,
+}, async t => {
+  const { owner, session, draft } = await setup(t);
+  recordMessage(session, draft);
+  const slowHelper = path.join(owner.root, 'slow-ps-settle.mjs');
+  fs.writeFileSync(slowHelper, `
+    import { createInterface } from 'node:readline';
+    setTimeout(() => {
+      process.stdout.write('R\\n');
+      createInterface({ input: process.stdin }).on('line', () => {
+        process.stdout.write('S:133700000000000042\\n');
+      });
+    }, 1800);
+  `);
+  const script = `
+    import assert from 'node:assert/strict';
+    import childProcess from 'node:child_process';
+    import path from 'node:path';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { performance } from 'node:perf_hooks';
+    const [sessionJson, draftJson, helperFile] = process.argv.slice(1);
+    const session = JSON.parse(sessionJson), draft = JSON.parse(draftJson);
+    const origSpawn = childProcess.spawn;
+    childProcess.spawn = (command, args, options) => {
+      if (typeof command === 'string' && path.basename(command).toLowerCase() === 'powershell.exe' && args.at(-1)?.includes("WriteLine('R')")) {
+        return origSpawn(process.execPath, [helperFile], options);
+      }
+      return origSpawn(command, args, options);
+    };
+    syncBuiltinESMExports();
+    const calls = await import(${JSON.stringify(new URL('../lib/call-store.mjs', import.meta.url).href)});
+    const { startCall, waitForSettlement } = await import(${JSON.stringify(new URL('../lib/call-time.mjs', import.meta.url).href)});
+    const { stopProcessProbe } = await import(${JSON.stringify(new URL('../lib/providers/claude/process.mjs', import.meta.url).href)});
+    const call = startCall({ deadlineMs: 10_000 });
+    try {
+      const started = performance.now();
+      const finished = await waitForSettlement(
+        calls.finishMessage(session, draft.id, { status: 'submitted', route: draft.route }),
+        call.signal,
+      );
+      const elapsed = performance.now() - started;
+      assert.equal(finished.status, 'submitted');
+      assert.ok(elapsed < 700, 'cold finishMessage must cap warmup wait via { settle: true }, took ' + Math.round(elapsed) + 'ms');
+    } finally {
+      call.dispose();
+      stopProcessProbe();
+    }
+  `;
+  const res = await execFileAsync(process.execPath, ['--input-type=module', '-e', script, JSON.stringify(session), JSON.stringify(draft), slowHelper], {
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  assert.equal(res.stderr, '');
+  assert.equal(lookupMessage(owner, draft).prior.status, 'submitted');
 });

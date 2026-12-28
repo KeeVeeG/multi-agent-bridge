@@ -59,6 +59,7 @@ function retryChanged(until) {
 
 const META_KEYS = [
   'x-antigravity-turn-metadata',
+  'antigravity.google/conversation_id',
   'com.google.antigravity/conversationId',
   'antigravity/conversationId',
   'antigravity/conversation_id',
@@ -66,8 +67,132 @@ const META_KEYS = [
   'conversation_id',
 ];
 
+export const SUBAGENT_PARENT_KEYS = Object.freeze([
+  'antigravity.google/parent_conversation_id',
+  'antigravity.google/parentConversationId',
+  'com.google.antigravity/parent_conversation_id',
+  'com.google.antigravity/parentConversationId',
+  'antigravity/parent_conversation_id',
+  'antigravity/parentConversationId',
+  'parent_conversation_id',
+  'parentConversationId',
+]);
+
+export const SUBAGENT_ROOT_KEYS = Object.freeze([
+  'antigravity.google/root_conversation_id',
+  'antigravity.google/rootConversationId',
+  'com.google.antigravity/root_conversation_id',
+  'com.google.antigravity/rootConversationId',
+  'antigravity/root_conversation_id',
+  'antigravity/rootConversationId',
+  'root_conversation_id',
+  'rootConversationId',
+]);
+
 function callerInvalid(message) {
   return failure(message, 'caller_invalid', { application: 'antigravity' });
+}
+
+function subagentDenied() {
+  return failure(
+    'Only main Antigravity conversations may use bridge tools; subagent calls are refused.',
+    'access_denied',
+    { application: 'antigravity', subagent: true },
+  );
+}
+
+function isPresentSubagentValue(value) {
+  return value !== undefined && value !== null && value !== '';
+}
+
+function parseTurnMetadata(metadata) {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return undefined;
+  if (!Object.hasOwn(metadata, 'x-antigravity-turn-metadata')) return undefined;
+  let turn = metadata['x-antigravity-turn-metadata'];
+  if (turn === undefined) return undefined;
+  if (typeof turn === 'string') {
+    try {
+      turn = JSON.parse(turn);
+    } catch {
+      throw callerInvalid('Invalid Antigravity turn metadata.');
+    }
+  }
+  if (turn === null || typeof turn !== 'object' || Array.isArray(turn)) {
+    throw callerInvalid('Invalid Antigravity turn metadata.');
+  }
+  return turn;
+}
+
+function collectSubagentFields(metadata, turn) {
+  const parentValues = [];
+  const rootValues = [];
+  for (const source of turn ? [metadata, turn] : [metadata]) {
+    for (const key of SUBAGENT_PARENT_KEYS) {
+      if (Object.hasOwn(source, key)) parentValues.push(source[key]);
+    }
+    for (const key of SUBAGENT_ROOT_KEYS) {
+      if (Object.hasOwn(source, key)) rootValues.push(source[key]);
+    }
+  }
+  return { parentValues, rootValues };
+}
+
+export function hasAntigravitySubagentMetadata(metadata) {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return false;
+  let turn;
+  try {
+    turn = parseTurnMetadata(metadata);
+  } catch {
+    return true;
+  }
+  const { parentValues, rootValues } = collectSubagentFields(metadata, turn);
+  return parentValues.some(isPresentSubagentValue) || rootValues.some(isPresentSubagentValue);
+}
+
+export function assertNotAntigravitySubagent(metadata, resolvedConversationId) {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return;
+  const normalizedRoots = new Set();
+  const checkFields = (parentValues, rootValues) => {
+    for (const parentId of parentValues) {
+      if (!isPresentSubagentValue(parentId)) continue;
+      throw subagentDenied();
+    }
+    for (const rootId of rootValues) {
+      if (!isPresentSubagentValue(rootId)) continue;
+      if (typeof rootId !== 'string' || !rootId.trim() || /[\r\n\0]/.test(rootId)) {
+        throw subagentDenied();
+      }
+      const trimmedRoot = rootId.trim();
+      normalizedRoots.add(trimmedRoot);
+      if (
+        typeof resolvedConversationId === 'string' &&
+        resolvedConversationId.length > 0 &&
+        trimmedRoot !== resolvedConversationId
+      ) {
+        throw subagentDenied();
+      }
+    }
+    if (normalizedRoots.size > 1) {
+      throw subagentDenied();
+    }
+  };
+
+  // Check top-level subagent markers BEFORE parsing x-antigravity-turn-metadata so
+  // malformed turn metadata alongside top-level subagent keys always fails with access_denied.
+  const top = collectSubagentFields(metadata, undefined);
+  checkFields(top.parentValues, top.rootValues);
+
+  let turn;
+  try {
+    turn = parseTurnMetadata(metadata);
+  } catch (error) {
+    if (normalizedRoots.size > 0) throw subagentDenied();
+    throw error;
+  }
+  if (turn) {
+    const nested = collectSubagentFields({}, turn);
+    checkFields(nested.parentValues, nested.rootValues);
+  }
 }
 
 export function normalizeBridgeToolName(rawName) {
@@ -121,21 +246,12 @@ function extractMetaCandidates(metadata) {
   const present = META_KEYS.some(key => Object.hasOwn(metadata, key));
   if (!present) return { present: false, candidates: [] };
 
-  let turn = metadata['x-antigravity-turn-metadata'];
-  if (typeof turn === 'string') {
-    try {
-      turn = JSON.parse(turn);
-    } catch {
-      throw callerInvalid('Invalid Antigravity turn metadata.');
-    }
-  }
-  if (turn !== undefined && (turn === null || typeof turn !== 'object' || Array.isArray(turn))) {
-    throw callerInvalid('Invalid Antigravity turn metadata.');
-  }
+  const turn = parseTurnMetadata(metadata);
 
   const rawCandidates = [
     turn?.conversation_id,
     turn?.conversationId,
+    metadata['antigravity.google/conversation_id'],
     metadata['com.google.antigravity/conversationId'],
     metadata['antigravity/conversationId'],
     metadata['antigravity/conversation_id'],
@@ -158,17 +274,22 @@ function extractMetaCandidates(metadata) {
 }
 
 export function antigravityConversationId(metadata = {}) {
+  assertNotAntigravitySubagent(metadata);
   const { candidates } = extractMetaCandidates(metadata);
   const conversationId = candidates[0];
   if (!conversationId) {
+    if (hasAntigravitySubagentMetadata(metadata)) {
+      throw subagentDenied();
+    }
     throw callerInvalid('The calling Antigravity conversation identity is unavailable in this tool call.');
   }
+  assertNotAntigravitySubagent(metadata, conversationId);
   return conversationId;
 }
 
 export function hasAntigravityCallerMetadata(metadata) {
   const { present } = extractMetaCandidates(metadata);
-  return present;
+  return present || hasAntigravitySubagentMetadata(metadata);
 }
 
 export function callersDirPaths(stateDir) {
@@ -521,6 +642,23 @@ export function recordAntigravityCaller({
   return entry;
 }
 
+function callerEntriesAtReceipt(stateDir, signal, now, receivedAt) {
+  // The hook runs before the MCP request. While this call waited in the queue another
+  // conversation may have recorded the same arguments or reused a call ID.
+  const cutoff = Number.isFinite(receivedAt) && receivedAt > 0 ? Math.min(receivedAt, now) : now;
+  return readCallerEntries(stateDir, signal).filter(entry =>
+    entry.recordedAt <= cutoff && isFresh(entry, now, CALLER_TTL_MS));
+}
+
+function exactToolMatches(entries, toolCallId, toolName) {
+  const matches = entries.filter(entry => entry.toolCallId === toolCallId);
+  if (toolName && matches.some(entry => !matchesToolName(entry.toolName, toolName))) {
+    throw failure('The Antigravity caller hook recorded a different tool for this call ID.',
+      'caller_unverified', { application: 'antigravity' });
+  }
+  return matches.sort((left, right) => right.recordedAt - left.recordedAt || right.filename.localeCompare(left.filename));
+}
+
 export function lookupAntigravityCaller({
   stateDir,
   toolCallId,
@@ -533,7 +671,7 @@ export function lookupAntigravityCaller({
   consume = true,
 } = {}) {
   throwIfStopped(signal);
-  const entries = readCallerEntries(stateDir, signal).filter(entry => isFresh(entry, now, CALLER_TTL_MS));
+  const entries = callerEntriesAtReceipt(stateDir, signal, now, receivedAt);
   if (entries.length === 0) return null;
   const ptuEntries = entries.filter(entry => entry.kind === 'ptu');
   const requestedToolCallId = typeof toolCallId === 'string' && toolCallId.trim() ? toolCallId.trim() : '';
@@ -541,9 +679,7 @@ export function lookupAntigravityCaller({
 
   // 1. Exact toolCallId match (atomic single-use consumption on match)
   if (requestedToolCallId) {
-    const matches = ptuEntries
-      .filter(entry => entry.toolCallId === requestedToolCallId)
-      .sort((left, right) => right.recordedAt - left.recordedAt || right.filename.localeCompare(left.filename));
+    const matches = exactToolMatches(ptuEntries, requestedToolCallId, toolName);
     const distinct = [...new Set(matches.map(entry => entry.conversationId))];
     if (distinct.length > 1) {
       throw failure('Conflicting Antigravity conversations matched this tool call ID.', 'caller_unverified', { application: 'antigravity' });
@@ -606,11 +742,80 @@ export function lookupAntigravityCaller({
 
 function metaToolCallId(metadata) {
   if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return undefined;
-  const candidate = metadata['antigravity/toolCallId'] ??
+  const candidate = metadata['antigravity.google/tool_call_id'] ??
+    metadata['antigravity/toolCallId'] ??
     metadata['com.google.antigravity/toolCallId'] ??
     metadata.toolCallId ??
     metadata.toolUseId;
   return typeof candidate === 'string' && candidate.trim() ? candidate.trim() : undefined;
+}
+
+function reconcileMetaHookEntry({
+  stateDir,
+  conversationId,
+  toolCallId,
+  toolName,
+  argsHash,
+  now = Date.now(),
+  receivedAt,
+  signal,
+} = {}) {
+  throwIfStopped(signal);
+  let entries;
+  try {
+    entries = callerEntriesAtReceipt(stateDir, signal, now, receivedAt);
+  } catch {
+    throwIfStopped(signal);
+    return;
+  }
+  if (entries.length === 0) return;
+  const ptuEntries = entries.filter(entry => entry.kind === 'ptu');
+  if (ptuEntries.length === 0) return;
+  const requestedToolCallId = typeof toolCallId === 'string' && toolCallId.trim() ? toolCallId.trim() : '';
+  const toolArgsNow = Number.isFinite(receivedAt) && receivedAt > 0 ? Math.min(receivedAt, now) : now;
+
+  // 1. Exact toolCallId conflict check & single-use consumption.
+  if (requestedToolCallId) {
+    const matches = exactToolMatches(ptuEntries, requestedToolCallId, toolName);
+    if (matches.length > 0) {
+      if (matches.some(entry => entry.conversationId !== conversationId)) {
+        throw failure(
+          'The Antigravity caller hook conflicts with MCP caller metadata; caller identity cannot be uniquely verified.',
+          'caller_unverified',
+          { application: 'antigravity' },
+        );
+      }
+      for (const candidate of matches) {
+        try {
+          if (claimPtuFile(candidate.filePath)) return;
+        } catch {
+          return;
+        }
+      }
+      return;
+    }
+  }
+
+  // 2. Best-effort consumption of a matching PreToolUse entry belonging to conversationId.
+  if (typeof toolName === 'string' && toolName.trim() && typeof argsHash === 'string' && argsHash) {
+    const matches = ptuEntries
+      .filter(entry =>
+        entry.conversationId === conversationId &&
+        entry.event === 'PreToolUse' &&
+        isFresh(entry, toolArgsNow, TOOL_ARGS_TTL_MS) &&
+        matchesToolName(entry.toolName, toolName) &&
+        entry.argsHash === argsHash &&
+        (!requestedToolCallId || !entry.toolCallId || entry.toolCallId === requestedToolCallId),
+      )
+      .sort((left, right) => left.recordedAt - right.recordedAt || left.filename.localeCompare(right.filename));
+    for (const candidate of matches) {
+      try {
+        if (claimPtuFile(candidate.filePath)) return;
+      } catch {
+        return;
+      }
+    }
+  }
 }
 
 export async function resolveAntigravityCaller({
@@ -628,11 +833,12 @@ export async function resolveAntigravityCaller({
   receivedAt,
 } = {}) {
   throwIfStopped(signal);
+  assertNotAntigravitySubagent(metadata);
   let conversationId = null;
   let source = null;
 
   // Priority 1: Per-call MCP _meta
-  if (hasAntigravityCallerMetadata(metadata)) {
+  if (extractMetaCandidates(metadata).present) {
     conversationId = antigravityConversationId(metadata);
     source = 'meta';
   }
@@ -641,7 +847,20 @@ export async function resolveAntigravityCaller({
 
   // Priority 2: Hook correlation store (only when explicitly configured as Antigravity client or LS env present)
   const allowHookStore = Boolean(antigravityClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity' || env.ANTIGRAVITY_LS_ADDRESS);
-  if (!conversationId && allowHookStore) {
+  if (source === 'meta' && allowHookStore) {
+    const toolCallId = metaToolCallId(metadata);
+    const argsHash = toolName && args && typeof args === 'object' ? hashAntigravityArgs(args) : undefined;
+    reconcileMetaHookEntry({
+      stateDir,
+      conversationId,
+      toolCallId,
+      toolName,
+      argsHash,
+      now,
+      receivedAt,
+      signal,
+    });
+  } else if (!conversationId && allowHookStore) {
     const toolCallId = metaToolCallId(metadata);
     const argsHash = toolName && args && typeof args === 'object' ? hashAntigravityArgs(args) : undefined;
     const matched = lookupAntigravityCaller({
@@ -681,6 +900,7 @@ export async function resolveAntigravityCaller({
       const sessionMatch = lookupAntigravityCaller({
         stateDir,
         now,
+        receivedAt,
         signal,
         allowSessionFallback: true,
         consume: false,
@@ -705,6 +925,9 @@ export async function resolveAntigravityCaller({
   }
 
   if (!conversationId) {
+    if (hasAntigravitySubagentMetadata(metadata)) {
+      throw subagentDenied();
+    }
     if (allowHookStore && !effectiveSessionFallback) {
       throw failure(
         'No matching Antigravity PreToolUse hook verified this tool call; caller identity cannot be confirmed.',
@@ -715,17 +938,30 @@ export async function resolveAntigravityCaller({
     throw callerInvalid('Could not identify the calling Antigravity conversation. Configure Antigravity caller hooks or per-call metadata.');
   }
 
-  // Optional live verification against LS/host when reachable.
-  if (verify) {
-    const hasDirectAuthoritative = Boolean(antigravity?.get) ||
-      Boolean(env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN);
-    const hasEndpoint = hasDirectAuthoritative ||
-      (await getAntigravityHosts({ stateDir, signal }).catch(() => [])).length > 0;
-    if (hasEndpoint) {
-      try {
-        await getAntigravityConversation({ stateDir, env, conversationId, signal, antigravity });
-      } catch (error) {
-        throwIfStopped(signal);
+  assertNotAntigravitySubagent(metadata, conversationId);
+
+  // Live subagent enforcement runs whenever an LS/host endpoint exists (even when verify is false);
+  // strict existence/archive verification applies only when verify is true.
+  const hasDirectAuthoritative = Boolean(antigravity?.get) ||
+    Boolean(env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN);
+  const hasEndpoint = hasDirectAuthoritative ||
+    (await getAntigravityHosts({ stateDir, signal }).catch(() => [])).length > 0;
+  if (hasEndpoint) {
+    try {
+      const conv = await getAntigravityConversation({ stateDir, env, conversationId, signal, antigravity });
+      if (conv?.isSubagent) {
+        throw subagentDenied();
+      }
+    } catch (error) {
+      throwIfStopped(signal);
+      if (error?.isSubagent === true) throw subagentDenied();
+      if (error?.reason === 'access_denied' && error?.subagent) {
+        throw error;
+      }
+      if (verify) {
+        if (error?.reason === 'access_denied') {
+          throw error;
+        }
         if (error.reason === 'route_unavailable' || error.reason === 'route_unverified') {
           // If LS/host is unreachable or timed out, do not block outbound calls on verified metadata/hook ID.
         } else if (error.reason === 'target_unavailable') {
@@ -738,6 +974,9 @@ export async function resolveAntigravityCaller({
           throw callerInvalid(error.message || 'The calling Antigravity conversation could not be verified.');
         }
       }
+      // When verify is false, fail open on route_unavailable, route_unverified, target_unavailable,
+      // and non-subagent LS errors so bridge_doctor still diagnoses broken/401 hosts and synthetic
+      // caller IDs on mock LS continue working cleanly.
     }
   }
 

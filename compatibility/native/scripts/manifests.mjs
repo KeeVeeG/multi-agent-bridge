@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainModule } from '../lib/entry-point.mjs';
+import { validateLoopbackUrl } from '../lib/providers/opencode/service.mjs';
 
 export const PLUGIN_NAME = 'multi-agent-bridge';
 export const PACKAGE_NAME = 'multi-agent-bridge';
@@ -111,8 +112,23 @@ function readBytes(rootDirectory, relative) {
 
 function read(directory, relative) {
   const content = readBytes(directory, relative).toString('utf8').replace(/^\uFEFF/, '');
-  try { return JSON.parse(content); }
+  let value;
+  try { value = JSON.parse(content); }
   catch { throw new Error(`Invalid JSON in ${relative}.`); }
+  // JSON.parse keeps the last value, but archives also ship original JSON bytes.
+  // Walk only strings and object boundaries in the already valid document.
+  const objects = [];
+  for (const [token] of content.matchAll(/"(?:\\.|[^"\\])*"(?:\s*:)?|[{}]/g)) {
+    if (token === '{') objects.push(new Set());
+    else if (token === '}') objects.pop();
+    else if (token.endsWith(':')) {
+      const key = JSON.parse(token.slice(0, -1));
+      const keys = objects.at(-1);
+      if (keys.has(key)) throw new Error('Duplicate JSON member in bridge metadata.');
+      keys.add(key);
+    }
+  }
+  return value;
 }
 
 // Validate the closed Agent Plugins 1.0 envelopes and this bridge's stdio entry.
@@ -178,8 +194,12 @@ function validatePublicationMetadata(manifest) {
 }
 
 function isAllowedPinnedEnvEntry(key, value) {
-  return (LOCAL_CONFIG_ENV_VARS.includes(key) || PINNED_CONFIG_ENV_VARS.includes(key)) &&
-    typeof value === 'string' && !value.includes('${');
+  if ((!LOCAL_CONFIG_ENV_VARS.includes(key) && !PINNED_CONFIG_ENV_VARS.includes(key)) ||
+      typeof value !== 'string' || value.includes('${') || /[\r\n\0]/.test(value)) return false;
+  if (key === 'MULTI_AGENT_BRIDGE_OPENCODE_URL' && value) {
+    try { validateLoopbackUrl(value); } catch { return false; }
+  }
+  return key !== 'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME' || !value.includes(':');
 }
 
 function checkMcpEnvironment({ mcpServers }, allowConfiguredSource) {
@@ -242,7 +262,7 @@ export function antigravityPluginFiles(manifest, mcp, { stateDir, installRoot, e
     pinnedEnv.MULTI_AGENT_BRIDGE_STATE_DIR = stateDir;
   }
   if (installRoot !== undefined) {
-    if (typeof installRoot !== 'string' || !installRoot.trim() || installRoot.includes('${')) {
+    if (!isLocalLaunchPath(installRoot)) {
       throw new Error('Invalid Antigravity installRoot override.');
     }
     pinnedEnv.MULTI_AGENT_BRIDGE_INSTALL_ROOT = installRoot;
@@ -293,12 +313,17 @@ export function antigravityPluginFiles(manifest, mcp, { stateDir, installRoot, e
   };
 }
 
+function isLocalLaunchPath(value) {
+  return typeof value === 'string' && !value.includes('${') && !/[\r\n\0]/.test(value) &&
+    (/^[A-Za-z]:[\\/]/.test(value) || /^\/(?![\\/])/.test(value));
+}
+
 /** Optional Antigravity sidecar definition placed in ~/.gemini/config/sidecars/multi-agent-bridge-host/sidecar.json. */
 export function antigravitySidecarConfig({ installRoot } = {}) {
-  if (typeof installRoot !== 'string' || !installRoot.trim() || (!path.isAbsolute(installRoot) && !/^[A-Za-z]:[\\/]/.test(installRoot))) {
-    throw new Error('antigravitySidecarConfig requires an absolute installRoot path.');
+  if (!isLocalLaunchPath(installRoot)) {
+    throw new Error('antigravitySidecarConfig requires a local absolute installRoot path.');
   }
-  const posixInstallRoot = installRoot.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+  const posixInstallRoot = installRoot.replace(/\\/g, '/').replace(/\/+$/, '');
   return {
     command: 'node',
     args: [`${posixInstallRoot}/scripts/antigravity-host.mjs`],
@@ -310,12 +335,7 @@ export function antigravitySidecarConfig({ installRoot } = {}) {
 
 /** OpenCode v2.5+ mcp.servers["multi-agent-bridge"] entry. Never accepts secrets or template expansions. */
 export function opencodeMcpServerEntry({ mcpScriptPath, env } = {}) {
-  const isLocalAbsolute = typeof mcpScriptPath === 'string' &&
-    (/^[A-Za-z]:[\\/]/.test(mcpScriptPath) || /^\/(?![\\/])/.test(mcpScriptPath));
-  if (
-    typeof mcpScriptPath !== 'string' || !mcpScriptPath.trim() || mcpScriptPath.includes('${') ||
-    /[\r\n\0]/.test(mcpScriptPath) || !isLocalAbsolute
-  ) {
+  if (!isLocalLaunchPath(mcpScriptPath)) {
     throw new Error('opencodeMcpServerEntry requires a local absolute mcpScriptPath.');
   }
   if (env !== undefined) {
@@ -382,18 +402,32 @@ export function nativeBundleEntries(bundle) {
   ].sort((left, right) => left.name.localeCompare(right.name, 'en'));
 }
 
+export function assertGeneratedTarget(filename, { directory = false } = {}) {
+  const stat = fs.lstatSync(filename, { throwIfNoEntry: false });
+  if (stat && (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1)) {
+    throw new Error('Refusing to overwrite a linked or unexpected generated output.');
+  }
+}
+
+function nativeDestination(source) {
+  const destination = path.join(source, NATIVE_DIRECTORY);
+  assertGeneratedTarget(path.dirname(destination), { directory: true });
+  assertGeneratedTarget(destination, { directory: true });
+  return destination;
+}
+
 function fileList(directory, prefix = '') {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap(item => {
     const name = prefix ? `${prefix}/${item.name}` : item.name;
-    if (item.isSymbolicLink()) throw new Error(`Generated native deployment contains a link: ${name}`);
+    if (item.isSymbolicLink()) throw new Error('Generated native deployment contains a link.');
     if (item.isDirectory()) return fileList(path.join(directory, item.name), name);
-    if (!item.isFile()) throw new Error(`Invalid generated native entry: ${name}`);
+    if (!item.isFile()) throw new Error('Invalid generated native entry.');
     return [name];
   }).sort();
 }
 
 function checkNativeDeployment(bundle) {
-  const destination = path.join(bundle.source, NATIVE_DIRECTORY);
+  const destination = nativeDestination(bundle.source);
   const expected = nativeBundleEntries(bundle);
   if (!fs.existsSync(destination) || !isDeepStrictEqual(fileList(destination), expected.map(entry => entry.name).sort())) {
     throw new Error('Generated compatibility/native file list differs from the native runtime allowlist. Run npm run manifests:sync.');
@@ -406,11 +440,11 @@ function checkNativeDeployment(bundle) {
 }
 
 function syncNativeDeployment(bundle) {
-  const destination = path.join(bundle.source, NATIVE_DIRECTORY);
+  const destination = nativeDestination(bundle.source);
   const expected = nativeBundleEntries(bundle);
   if (fs.existsSync(destination)) {
     const extra = fileList(destination).filter(name => !expected.some(entry => entry.name === name));
-    if (extra.length) throw new Error(`Refusing to remove unexpected generated native files: ${extra.join(', ')}.`);
+    if (extra.length) throw new Error('Refusing to remove unexpected generated native files.');
   }
   for (const entry of expected) {
     const target = path.join(destination, entry.name);
@@ -421,8 +455,7 @@ function syncNativeDeployment(bundle) {
       directory = path.dirname(directory);
     }
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    try { if (fs.lstatSync(target).isSymbolicLink()) throw new Error('Refusing to replace a linked generated native file.'); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    assertGeneratedTarget(target);
     fs.writeFileSync(target, entry.data);
   }
 }
@@ -443,7 +476,13 @@ function refuseNativeEnvLiterals(source, relative, expected) {
 export function syncManifests(sourceRoot = root) {
   const bundle = readCanonicalBundle(sourceRoot);
   const files = compatibilityFiles(bundle.manifest, bundle.mcp);
+  assertGeneratedTarget(path.join(bundle.source, 'package.json'));
+  if (!bundle.native) nativeDestination(bundle.source);
   for (const [relative, expected] of Object.entries(files)) {
+    const target = path.join(bundle.source, relative);
+    // Missing adapters skip the read below. Check their directories before creating files.
+    assertGeneratedTarget(path.dirname(target), { directory: true });
+    assertGeneratedTarget(target);
     refuseNativeEnvLiterals(bundle.source, relative, expected);
     if (!bundle.native) refuseNativeEnvLiterals(bundle.source, `${NATIVE_DIRECTORY}/${relative}`, expected);
   }
@@ -462,5 +501,5 @@ if (isMainModule(import.meta.url)) {
     if (args.length !== 1 || !['--check', '--sync'].includes(args[0])) throw new Error('Usage: node scripts/manifests.mjs --check | --sync');
     const result = args[0] === '--sync' ? syncManifests() : checkManifests();
     console.log(`${result.manifest.name} ${result.manifest.version}: canonical and compatibility manifests are aligned.`);
-  } catch (error) { console.error(error.message); process.exitCode = 1; }
+  } catch (error) { console.error(error.code ? 'Could not read or update bridge metadata.' : error.message); process.exitCode = 1; }
 }

@@ -3,14 +3,17 @@
 import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { listSshCodexChats, sendSshCodex } from './ssh.mjs';
-import { beforeWrite, cancelledError, stopError, throwIfAborted } from '../../call-time.mjs';
+import { beforeWrite, monotonicNow, stopError } from '../../call-time.mjs';
 import { diagSpan, hashRef } from '../../diagnostics.mjs';
-import { markDeliveryUnknown, rpcReplyKind, unconfirmedReply } from './daemon.mjs';
+import { markDeliveryUnknown, normalizeCodexThreadId, rpcReplyKind, unconfirmedReply } from './daemon.mjs';
 import { failure } from '../../outcome.mjs';
 import { sanitizeSingleLine } from '../../peer-framing.mjs';
 
 const maxFrameBytes = 8 * 1024 * 1024;
+const DEFAULT_CONNECT_TIMEOUT_MS = 4_000;
 export const MAX_CODEX_CHAT_LIMIT = 50;
+
+const formatSec = ms => (Math.max(0, ms) / 1000).toFixed(1);
 
 function requiredText(value, name) {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${name} is required.`);
@@ -27,10 +30,28 @@ function encodeFrame(message) {
 }
 
 // Class (b): one framed request to the local Desktop pipe. A submitted call is reported unconfirmed and
-// never repeated; discovery passes the sub-budgets in DESKTOP_TIMEOUTS (bridge-service) instead.
-function request(pipePath, method, params, { timeoutMs = 30000, mutating = false, signal } = {}) {
-  throwIfAborted(signal);
+// never repeated; discovery passes the sub-budgets in DESKTOP_TIMEOUTS instead.
+function request(pipePath, method, params, { timeoutMs = 30000, connectTimeoutMs, mutating = false, signal } = {}) {
+  if (signal?.aborted) throw stopError(signal);
   requiredText(pipePath, 'Codex Desktop pipe path');
+  const rpcMethod = method === 'tools/call' && typeof params?.tool === 'string' && params.tool
+    ? params.tool
+    : method;
+  if (!Number.isFinite(timeoutMs)) {
+    throw new RangeError('Codex Desktop request timeout must be a finite number.');
+  }
+  if (timeoutMs <= 0) {
+    throw Object.assign(
+      new Error('Codex Desktop did not accept the connection before the local request timeout.'),
+      {
+        code: 'DESKTOP_TIMEOUT',
+        wrote: false,
+        phase: 'connect',
+        rpcMethod,
+        elapsedMs: 0,
+      },
+    );
+  }
   const id = 1;
   const frame = encodeFrame({ id, jsonrpc: '2.0', method, params });
   const detailMethod = method === 'tools/list' ? 'desktop_tools_list'
@@ -42,6 +63,15 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
   const targetRef = params?.tool === 'send_message_to_thread' && typeof params?.arguments?.threadId === 'string'
     ? hashRef('target', params.arguments.threadId)
     : undefined;
+  const effectiveConnectTimeoutMs = Math.max(
+    1,
+    Math.min(
+      timeoutMs,
+      Number.isFinite(connectTimeoutMs) && connectTimeoutMs > 0
+        ? connectTimeoutMs
+        : Math.min(DEFAULT_CONNECT_TIMEOUT_MS, timeoutMs),
+    ),
+  );
   return diagSpan({
     comp: 'codex',
     phase: 'pipe_rpc',
@@ -50,15 +80,103 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
     ...(detailMethod ? { detail: detailMethod } : {}),
     ...(targetRef ? { target_ref: targetRef } : {}),
   }, span => new Promise((resolve, reject) => {
+    const startedAt = monotonicNow();
+    const elapsed = () => Math.max(0, Math.round(monotonicNow() - startedAt));
     const socket = net.createConnection(pipePath);
-    let pending = Buffer.alloc(0);
+    // O(N) chunk accumulator with head cursor: concatenate only when a complete length-prefixed frame is buffered.
+    const chunks = [];
+    let head = 0;
+    let bufferedBytes = 0;
+    let offset = 0;
     let finished = false;
     let submitted = false;
-    const timeoutError = () => Object.assign(new Error(submitted
-      ? 'Codex Desktop did not answer before the local request timeout.'
-      : 'Codex Desktop did not accept the connection before the local request timeout.'), { code: 'DESKTOP_TIMEOUT' });
+    let connectTimer = null;
+    let replyTimer = null;
 
-    const timer = setTimeout(() => {
+    function compactChunks() {
+      if (head === chunks.length) {
+        chunks.length = 0;
+        head = 0;
+      } else if (head >= 64 && head * 2 >= chunks.length) {
+        chunks.splice(0, head);
+        head = 0;
+      }
+    }
+
+    function readHeaderLength() {
+      const first = chunks[head];
+      if (first.length - offset >= 4) return first.readUInt32LE(offset);
+      const header = Buffer.allocUnsafe(4);
+      let copied = 0;
+      let idx = head;
+      let pos = offset;
+      while (copied < 4) {
+        const buf = chunks[idx];
+        const take = Math.min(4 - copied, buf.length - pos);
+        buf.copy(header, copied, pos, pos + take);
+        copied += take;
+        idx++;
+        pos = 0;
+      }
+      return header.readUInt32LE(0);
+    }
+
+    function consumeBytes(count) {
+      bufferedBytes -= count;
+      const first = chunks[head];
+      const firstAvail = first.length - offset;
+      if (count < firstAvail) {
+        const slice = first.subarray(offset, offset + count);
+        offset += count;
+        return slice;
+      }
+      if (count === firstAvail) {
+        const slice = offset === 0 ? first : first.subarray(offset);
+        chunks[head++] = undefined;
+        offset = 0;
+        compactChunks();
+        return slice;
+      }
+      const out = Buffer.allocUnsafe(count);
+      let written = 0;
+      while (written < count) {
+        const buf = chunks[head];
+        const avail = buf.length - offset;
+        const take = Math.min(count - written, avail);
+        buf.copy(out, written, offset, offset + take);
+        written += take;
+        if (take === avail) {
+          chunks[head++] = undefined;
+          offset = 0;
+        } else {
+          offset += take;
+        }
+      }
+      compactChunks();
+      return out;
+    }
+
+    const timeoutError = () => {
+      const elapsedMs = elapsed();
+      const meta = {
+        code: 'DESKTOP_TIMEOUT',
+        wrote: submitted,
+        phase: submitted ? 'reply' : 'connect',
+        rpcMethod,
+        elapsedMs,
+      };
+      if (mutating && submitted) {
+        return Object.assign(
+          unconfirmedReply('Codex Desktop', `${rpcMethod} reply timed out after ${formatSec(elapsedMs)} s`),
+          meta,
+        );
+      }
+      return Object.assign(new Error(submitted
+        ? 'Codex Desktop did not answer before the local request timeout.'
+        : 'Codex Desktop did not accept the connection before the local request timeout.'), meta);
+    };
+
+    const onTimeout = () => {
       span.annotate({
         wrote: submitted,
         err_code: 'DESKTOP_TIMEOUT',
@@ -66,12 +184,21 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
         detail: submitted ? 'desktop_reply_timeout' : 'desktop_connect_timeout',
       });
       fail(timeoutError());
-    }, timeoutMs);
+    };
+
+    connectTimer = setTimeout(onTimeout, effectiveConnectTimeoutMs);
 
     function finish(error, result) {
       if (finished) return;
       finished = true;
-      clearTimeout(timer);
+      clearTimeout(connectTimer);
+      clearTimeout(replyTimer);
+      connectTimer = null;
+      replyTimer = null;
+      chunks.length = 0;
+      head = 0;
+      bufferedBytes = 0;
+      offset = 0;
       signal?.removeEventListener('abort', onAbort);
       socket.destroy();
       span.annotate({ wrote: submitted });
@@ -80,17 +207,22 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
     }
 
     function fail(error) {
-      finish(mutating && submitted ? markDeliveryUnknown(error) : error);
+      // An output backpressure signal can be shared by multiple requests. Uncertainty belongs to this write alone.
+      if (error === signal?.reason) error = Object.assign(new Error(error.message), error);
+      finish(mutating && submitted && !error?.deliveryUnknown ? markDeliveryUnknown(error) : error);
     }
 
     function malformedReply(detail) {
+      const elapsedMs = elapsed();
       span.annotate({
         wrote: submitted,
         reason: mutating && submitted ? 'delivery_unconfirmed' : 'protocol_incompatible',
         detail: 'desktop_malformed_reply',
       });
-      finish(mutating && submitted ? unconfirmedReply('Codex Desktop', detail)
-        : failure(`Codex Desktop returned ${detail}.`, 'protocol_incompatible'));
+      const extra = { wrote: submitted, rpcMethod, elapsedMs };
+      finish(mutating && submitted
+        ? Object.assign(unconfirmedReply('Codex Desktop', `${rpcMethod} returned ${detail}`), extra)
+        : failure(`Codex Desktop returned ${detail}.`, 'protocol_incompatible', extra));
     }
 
     function onAbort() {
@@ -115,63 +247,110 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
         fail(stopError(signal));
         return;
       }
-      fail(cancelledError());
+      fail(stopError(signal));
     }
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) onAbort();
 
     socket.on('connect', () => {
+      clearTimeout(connectTimer);
+      connectTimer = null;
       if (finished) return;
       if (signal?.aborted) { onAbort(); return; }
+      const elapsedMs = elapsed();
+      const rem = timeoutMs - elapsedMs;
+      if (rem <= 0 || elapsedMs >= effectiveConnectTimeoutMs) {
+        onTimeout();
+        return;
+      }
       if (mutating) {
         try { beforeWrite(signal); } catch (error) { fail(error); return; }
       }
       submitted = true;
-      socket.write(frame);
+      try {
+        socket.write(frame);
+      } catch (error) {
+        const writeElapsedMs = elapsed();
+        const errCode = typeof error?.code === 'string' ? error.code : undefined;
+        span.annotate({
+          wrote: submitted,
+          ...(errCode ? { err_code: errCode } : {}),
+          reason: mutating && submitted ? 'delivery_unconfirmed' : 'route_unavailable',
+          detail: 'desktop_write_error',
+        });
+        const extra = { wrote: submitted, rpcMethod, elapsedMs: writeElapsedMs, ...(errCode ? { errCode } : {}) };
+        if (mutating && submitted) {
+          finish(Object.assign(unconfirmedReply('Codex Desktop', `write failed for ${rpcMethod}`), extra));
+        } else {
+          const code = errCode ? ` (${errCode})` : '';
+          fail(failure(`Could not communicate with Codex Desktop${code}.`, 'route_unavailable', extra));
+        }
+        return;
+      }
+      if (finished) return;
+      const replyWindowMs = Math.max(1, timeoutMs - elapsed());
+      replyTimer = setTimeout(onTimeout, replyWindowMs);
     });
     socket.on('error', error => {
+      if (finished) return;
+      const elapsedMs = elapsed();
+      const errCode = typeof error?.code === 'string' ? error.code : undefined;
+      const extra = { wrote: submitted, rpcMethod, elapsedMs, ...(errCode ? { errCode } : {}) };
       if (['EACCES', 'EPERM'].includes(error.code)) {
         span.annotate({ wrote: submitted, err_code: error.code, reason: 'access_denied', detail: 'desktop_access_denied' });
-        fail(failure('Access to the selected Codex Desktop endpoint was denied. Check authorization before retrying.', 'access_denied'));
+        fail(failure('Access to the selected Codex Desktop endpoint was denied. Check authorization before retrying.', 'access_denied', extra));
         return;
       }
       if (error.code === 'ENOENT') {
         span.annotate({ wrote: submitted, err_code: 'ENDPOINT_GONE', reason: 'route_unavailable', detail: 'desktop_endpoint_gone' });
         fail(Object.assign(new Error('This Codex Desktop endpoint belongs to an earlier Codex Desktop launch and no longer exists.'),
-          { code: 'ENDPOINT_GONE' }));
+          { code: 'ENDPOINT_GONE', ...extra }));
         return;
       }
       span.annotate({
         wrote: submitted,
-        ...(typeof error.code === 'string' ? { err_code: error.code } : {}),
+        ...(errCode ? { err_code: errCode } : {}),
         reason: mutating && submitted ? 'delivery_unconfirmed' : 'route_unavailable',
         detail: 'desktop_socket_error',
       });
-      const code = error.code ? ` (${error.code})` : '';
-      fail(failure(`Could not communicate with Codex Desktop${code}.`, 'route_unavailable'));
+      if (mutating && submitted) {
+        finish(Object.assign(unconfirmedReply('Codex Desktop', `socket error after writing ${rpcMethod}${errCode ? ` (${errCode})` : ''}`), extra));
+        return;
+      }
+      const code = errCode ? ` (${errCode})` : '';
+      fail(failure(`Could not communicate with Codex Desktop${code}.`, 'route_unavailable', extra));
     });
     socket.on('close', () => {
       if (!finished) {
+        const elapsedMs = elapsed();
         span.annotate({
           wrote: submitted,
           reason: mutating && submitted ? 'delivery_unconfirmed' : 'route_unavailable',
           detail: 'desktop_closed_early',
         });
-        fail(failure('Codex Desktop closed its local connection before replying.', 'route_unavailable'));
+        const extra = { wrote: submitted, rpcMethod, elapsedMs };
+        if (mutating && submitted) {
+          finish(Object.assign(unconfirmedReply('Codex Desktop', `socket closed after writing ${rpcMethod}`), extra));
+        } else {
+          fail(failure('Codex Desktop closed its local connection before replying.', 'route_unavailable', extra));
+        }
       }
     });
     socket.on('data', chunk => {
-      if (finished) return;
-      pending = Buffer.concat([pending, chunk]);
-      while (!finished && pending.length >= 4) {
-        const length = pending.readUInt32LE(0);
+      if (finished || !chunk || chunk.length === 0) return;
+      // Timers can run after socket callbacks on a busy event loop. Keep confirmed write receipts.
+      if (!mutating && monotonicNow() - startedAt >= timeoutMs) { onTimeout(); return; }
+      chunks.push(chunk);
+      bufferedBytes += chunk.length;
+      while (!finished && bufferedBytes >= 4) {
+        const length = readHeaderLength();
         if (length === 0 || length > maxFrameBytes) {
           malformedReply('an invalid frame length');
           return;
         }
-        if (pending.length < length + 4) return;
-        const payload = pending.subarray(4, length + 4);
-        pending = pending.subarray(length + 4);
+        if (bufferedBytes < length + 4) return;
+        consumeBytes(4);
+        const payload = consumeBytes(length);
         let response;
         try {
           response = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload));
@@ -188,18 +367,31 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
         const kind = rpcReplyKind(response, true);
         if (kind === 'error') {
           const { code, message } = response.error;
+          const elapsedMs = elapsed();
           const reason = code === -32602 && message === 'Invalid app tool request' ? 'request_rejected'
             : code === -32601 ? 'protocol_incompatible' : 'internal_error';
           span.annotate({
             wrote: submitted,
             rpc_code: code,
             reason: mutating && submitted && reason === 'internal_error' ? 'delivery_unconfirmed' : reason,
-            detail: 'desktop_rpc_error',
+            detail: code === -32000 ? 'desktop_rpc_handler_stalled' : 'desktop_rpc_error',
           });
-          finish(mutating && submitted && reason === 'internal_error' ? unconfirmedReply('Codex Desktop')
-            : failure(reason === 'request_rejected' ? 'Codex Desktop rejected the app tool request. Check its arguments.'
-              : reason === 'protocol_incompatible' ? 'Codex Desktop does not support this method. Check the app-tools configuration.'
-              : 'Codex Desktop could not complete the app tool request. Run bridge_doctor from an open Desktop task.', reason, { code }));
+          const errFields = { code, rpcCode: code, rpcMethod, wrote: submitted, elapsedMs };
+          if (mutating && submitted && reason === 'internal_error') {
+            const detail = code === -32000
+              ? `${rpcMethod} returned RPC error -32000 after ${formatSec(elapsedMs)} s`
+              : `${rpcMethod} returned RPC error ${code}`;
+            finish(Object.assign(unconfirmedReply('Codex Desktop', detail), errFields));
+          } else {
+            const text = reason === 'request_rejected'
+              ? 'Codex Desktop rejected the app tool request. Check its arguments.'
+              : reason === 'protocol_incompatible'
+                ? 'Codex Desktop does not support this method. Check the app-tools configuration.'
+                : code === -32000
+                  ? `Codex Desktop could not complete the app tool request. Run bridge_doctor from an open Desktop task. (Codex Desktop app-tools handler returned RPC error -32000 on ${rpcMethod} after ${formatSec(elapsedMs)} s.)`
+                  : 'Codex Desktop could not complete the app tool request. Run bridge_doctor from an open Desktop task.';
+            finish(failure(text, reason, errFields));
+          }
         } else if (kind === 'result') {
           finish(null, response.result);
         } else {
@@ -210,10 +402,10 @@ function request(pipePath, method, params, { timeoutMs = 30000, mutating = false
   }));
 }
 
-export async function listCodexTools(pipePath, { signal, timeoutMs = 10000 } = {}) {
-  const result = await request(pipePath, 'tools/list', { threadStartKind: 'all' }, { timeoutMs, signal });
+export async function listCodexTools(pipePath, { signal, timeoutMs = 10000, connectTimeoutMs } = {}) {
+  const result = await request(pipePath, 'tools/list', { threadStartKind: 'all' }, { timeoutMs, connectTimeoutMs, signal });
   if (!Array.isArray(result.tools) || result.tools.some(tool => typeof tool?.name !== 'string')) {
-    throw failure('Codex Desktop returned no usable app-tools catalog.', 'protocol_incompatible');
+    throw failure('Codex Desktop returned no usable app-tools catalog.', 'protocol_incompatible', { rpcMethod: 'tools/list', wrote: true });
   }
   return result.tools;
 }
@@ -231,22 +423,50 @@ function appToolResult(result) {
 }
 
 /** Discover actual local Codex chats through the running Desktop app. */
-async function listNativeCodexChats({ pipePath, contextThreadId, limit = 30, pinnedIds, signal, timeoutMs = 10000, catalog }) {
-  throwIfAborted(signal);
+async function listNativeCodexChats({ pipePath, contextThreadId, limit = 30, pinnedIds, signal, timeoutMs = 10000, connectTimeoutMs, catalog }) {
+  if (signal?.aborted) throw stopError(signal);
   requiredText(contextThreadId, 'Registered Codex context task id');
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CODEX_CHAT_LIMIT) {
     throw new Error(`limit must be between 1 and ${MAX_CODEX_CHAT_LIMIT}`);
   }
-  const tool = (catalog ?? await listCodexTools(pipePath, { signal, timeoutMs })).find(item => item?.name === 'list_threads');
+  const startedAt = monotonicNow();
+  const resolvedCatalog = catalog ?? await listCodexTools(pipePath, { signal, timeoutMs, connectTimeoutMs });
+  const tool = resolvedCatalog.find(item => item?.name === 'list_threads');
   if (typeof tool?.namespace !== 'string' || !tool.namespace) {
-    throw failure('This Codex Desktop version does not expose chat discovery', 'protocol_incompatible');
+    throw failure('This Codex Desktop version does not expose chat discovery', 'protocol_incompatible', { rpcMethod: 'list_threads' });
+  }
+  let callTimeoutMs = timeoutMs;
+  if (!catalog) {
+    const elapsedMs = Math.max(0, Math.round(monotonicNow() - startedAt));
+    if (elapsedMs >= timeoutMs) {
+      throw Object.assign(new Error('Codex Desktop did not answer before the local request timeout.'), {
+        code: 'DESKTOP_TIMEOUT',
+        wrote: false,
+        phase: 'connect',
+        rpcMethod: 'list_threads',
+        elapsedMs,
+      });
+    }
+    callTimeoutMs = Math.max(1, Math.round(timeoutMs - elapsedMs));
   }
   const result = await request(pipePath, 'tools/call', {
     arguments: { limit }, callerSource: 'codex', namespace: tool.namespace, tool: tool.name,
     threadId: contextThreadId, callId: `bridge-list-${randomUUID()}`, turnId: `bridge-list-${randomUUID()}`,
-  }, { timeoutMs, signal });
-  if (!appToolResult(result)) throw failure('Codex Desktop returned an unsupported chat discovery result', 'protocol_incompatible');
-  if (!result.success) throw failure('Codex Desktop did not complete its chat listing. Check the application and retry discovery.', 'desktop_listing_failed');
+  }, { timeoutMs: callTimeoutMs, connectTimeoutMs, signal });
+  if (!appToolResult(result)) {
+    throw failure('Codex Desktop returned an unsupported chat discovery result', 'protocol_incompatible', {
+      rpcMethod: 'list_threads',
+      wrote: true,
+      elapsedMs: Math.max(0, Math.round(monotonicNow() - startedAt)),
+    });
+  }
+  if (!result.success) {
+    throw failure('Codex Desktop did not complete its chat listing. Check the application and retry discovery.', 'desktop_listing_failed', {
+      rpcMethod: 'list_threads',
+      wrote: true,
+      elapsedMs: Math.max(0, Math.round(monotonicNow() - startedAt)),
+    });
+  }
   let listing;
   for (const item of result.contentItems) {
     if (item.type !== 'inputText' || typeof item.text !== 'string') continue;
@@ -255,14 +475,16 @@ async function listNativeCodexChats({ pipePath, contextThreadId, limit = 30, pin
       if (Array.isArray(parsed.threads)) { listing = parsed; break; }
     } catch { /* Other text items are not the structured listing. */ }
   }
-  if (!listing || (listing.pinnedThreads != null && !Array.isArray(listing.pinnedThreads))) throw failure('Codex Desktop returned an unsupported chat listing.', 'protocol_incompatible');
+  if (!listing || (listing.pinnedThreads != null && !Array.isArray(listing.pinnedThreads))) {
+    throw failure('Codex Desktop returned an unsupported chat listing.', 'protocol_incompatible', { rpcMethod: 'list_threads', wrote: true });
+  }
   const seen = new Set(), rows = [];
   for (const [items, cap] of [[listing.pinnedThreads ?? [], MAX_CODEX_CHAT_LIMIT], [listing.threads, limit]]) {
     let count = 0;
     for (const item of items) {
-      const id = item?.id || item?.threadId;
+      const id = normalizeCodexThreadId(item?.id || item?.threadId);
       if (item?.kind !== 'codex' || (item.hostId != null && item.hostId !== 'local')) continue;
-      if (typeof id !== 'string' || !id.trim()) throw failure('Codex Desktop returned a chat without a usable ID.', 'protocol_incompatible');
+      if (typeof id !== 'string' || !id.trim()) throw failure('Codex Desktop returned a chat without a usable ID.', 'protocol_incompatible', { rpcMethod: 'list_threads', wrote: true });
       if (seen.has(id)) continue;
       seen.add(id);
       if (items === listing.pinnedThreads) pinnedIds?.add(id);
@@ -293,13 +515,29 @@ export const desktopCompatible = catalog => Boolean(localMessageTool(catalog) &&
  * Never retry this function automatically: the Desktop tool has no documented
  * idempotency guarantee. On transport loss deliveryUnknown is set on the error.
  */
-async function sendNativeToCodex({ pipePath, contextThreadId, threadId, message, turnId, callId, signal, catalog }) {
-  throwIfAborted(signal);
+async function sendNativeToCodex({ pipePath, contextThreadId, threadId, message, turnId, callId, signal, catalog, timeoutMs = 30000, connectTimeoutMs }) {
+  if (signal?.aborted) throw stopError(signal);
   requiredText(contextThreadId, 'Registered Codex context task id');
   requiredText(threadId, 'Selected Codex task id');
   requiredText(message, 'Message');
-  const tool = localMessageTool(catalog ?? await listCodexTools(pipePath, { signal }));
+  const startedAt = monotonicNow();
+  const resolvedCatalog = catalog ?? await listCodexTools(pipePath, { signal, timeoutMs, connectTimeoutMs });
+  const tool = localMessageTool(resolvedCatalog);
   if (!tool) throw failure('Codex Desktop message tool has an unsupported input schema: cannot pin the target host to local. Use a Desktop build with target-host support.', 'protocol_incompatible');
+  let callTimeoutMs = timeoutMs;
+  if (!catalog) {
+    const elapsedMs = Math.max(0, Math.round(monotonicNow() - startedAt));
+    if (elapsedMs >= timeoutMs) {
+      throw Object.assign(new Error('Codex Desktop did not accept the connection before the local request timeout.'), {
+        code: 'DESKTOP_TIMEOUT',
+        wrote: false,
+        phase: 'connect',
+        rpcMethod: 'send_message_to_thread',
+        elapsedMs,
+      });
+    }
+    callTimeoutMs = Math.max(1, Math.round(timeoutMs - elapsedMs));
+  }
   const result = await request(pipePath, 'tools/call', {
     arguments: { threadId, hostId: 'local', prompt: message },
     callerSource: 'codex',
@@ -308,10 +546,13 @@ async function sendNativeToCodex({ pipePath, contextThreadId, threadId, message,
     threadId: contextThreadId,
     tool: tool.name,
     turnId: turnId ?? `bridge-turn-${randomUUID()}`,
-  }, { timeoutMs: 30000, mutating: true, signal });
-  if (!appToolResult(result) || !result.success) {
+  }, { timeoutMs: callTimeoutMs, connectTimeoutMs, mutating: true, signal });
+  if (!appToolResult(result)) {
+    throw unconfirmedReply('Codex Desktop', 'send_message_to_thread returned an invalid tool result');
+  }
+  if (!result.success) {
     // An unsuccessful tool result does not prove the prompt was refused before acceptance.
-    throw unconfirmedReply('Codex Desktop');
+    throw unconfirmedReply('Codex Desktop', 'send_message_to_thread returned success: false');
   }
   return result;
 }

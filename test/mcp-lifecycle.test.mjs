@@ -262,6 +262,66 @@ test('an oversized 2025-03-26 batch gets one busy response array with the origin
     messages.map(({ id }) => [id, -32000, 'server_busy']));
 });
 
+test('a busy MCP batch still cancels an outstanding send before it can write', async t => {
+  const held = deferred(), started = deferred();
+  t.after(() => held.resolve());
+  let writes = 0;
+  const client = server(t, async (_name, _args, { signal }) => {
+    started.resolve();
+    await held.promise;
+    beforeWrite(signal);
+    writes++;
+    return {};
+  }, { env: { MULTI_AGENT_BRIDGE_LOG: 'off', CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), randomUUID()) } });
+  await client.initialize('2025-03-26');
+  client.write(send('pending'));
+  await started.promise;
+  client.write([...Array.from({ length: 64 }, (_, id) => request(id, 'ping')),
+    notification('notifications/cancelled', { requestId: 'pending' })]);
+  const replies = await client.waitFor(() => client.replies.find(Array.isArray));
+  assert.equal(replies.length, 64);
+  assert.ok(replies.every(reply => reply.error?.data?.outcome?.reason === 'server_busy'));
+  held.resolve();
+  await turn();
+  assert.equal(writes, 0);
+  assert.ok(!client.replies.some(reply => reply.id === 'pending'));
+});
+
+test('invalid UTF-8 cannot build an unbounded error queue behind a blocked MCP reply', async t => {
+  const held = deferred(), started = deferred();
+  t.after(() => held.resolve());
+  let pending;
+  const client = server(t, async (_name, _args, { signal }) => {
+    pending = signal;
+    started.resolve();
+    await held.promise;
+    return {};
+  }, { env: { MULTI_AGENT_BRIDGE_LOG: 'off', CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), randomUUID()) } });
+  await client.initialize();
+  client.write(send('pending'));
+  await started.promise;
+  client.stall();
+  client.write(request('blocked', 'ping'));
+  await turn();
+  client.input.write(Buffer.from([0xff, 10]));
+  await turn();
+  assert.equal(pending.reason?.code, 'BRIDGE_OUTPUT_BUSY');
+  held.resolve();
+  client.release();
+  assert.equal((await client.response(null)).error.code, -32700);
+});
+
+test('MCP shutdown tolerates a late output error while the final reply is still buffered', async t => {
+  const client = server(t, undefined, { holdOutput: true });
+  client.write(request('pending', 'ping'));
+  await turn();
+  assert.ok(client.output.writableLength > 0);
+  client.input.end();
+  await client.done;
+  assert.doesNotThrow(() => client.output.emit('error', Object.assign(new Error(), { code: 'EPIPE' })));
+  client.release();
+});
+
 for (const action of ['cancel', 'EOF', 'work before cancellation']) test('backpressure does not hide ' + action + ' from a pending write', async t => {
   const held = deferred(), started = deferred(); let writes = 0;
   t.after(() => held.resolve());

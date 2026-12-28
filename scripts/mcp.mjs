@@ -607,11 +607,13 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     if (output.writableLength > 0 || output.errored) output.once('error', () => {});
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
-    stopProcessProbe();
     const closeAntigravityHost = antigravityHostPromise
       ? antigravityHostPromise.then(host => host?.close()).catch(() => {})
       : Promise.resolve();
-    Promise.all([Promise.resolve(receiver.close()).catch(() => {}), closeAntigravityHost]).then(resolveDone);
+    Promise.all([Promise.resolve(receiver.close()).catch(() => {}), closeAntigravityHost]).finally(() => {
+      stopProcessProbe();
+      resolveDone();
+    });
   }
 
   function flush() {

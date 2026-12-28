@@ -430,3 +430,122 @@ test('C4-P2#7: manual-ledger readJson retries transient Windows sharing violatio
     assert.equal(retried[0].notice_status, 'failed');
   }
 });
+
+test('R4-P1#1: selectedOverflow detects same-tick overflow additions/removals and updateManualEntry overflow writes without re-parsing known files', async t => {
+  const f = await setup(t);
+  const otherPeer = randomUUID();
+  const initialSelected = f.row('sel-1', 'Initial selected overflow');
+  const foreign1 = f.row('foreign-1', 'Foreign one', otherPeer);
+  const foreign2 = f.row('foreign-2', 'Foreign two', otherPeer);
+  for (const r of [initialSelected, foreign1, foreign2]) {
+    fs.writeFileSync(f.overflow(keyFor(r)), asJson({ schemaVersion: 1, owner_thread_id: f.paths.threadId, record: r }));
+  }
+  const page = () => readManualPage({ stateDir: f.paths.state, threadId: f.paths.threadId, sessionId: f.sessionId });
+
+  // Warm the peerIndexes cache.
+  assert.deepEqual((await page()).map(r => r.message_id), ['sel-1']);
+
+  // Freeze directory lstatSync (identical mtimeNs/ctimeNs/size) to simulate Windows NTFS same-tick writes.
+  const origLstat = fs.lstatSync;
+  const frozenDirStat = origLstat(f.paths.directory, { bigint: true });
+  t.mock.method(fs, 'lstatSync', (target, opts) => {
+    if (target === f.paths.directory && opts?.bigint) return frozenDirStat;
+    return origLstat(target, opts);
+  });
+
+  const opened = [];
+  const origAsyncOpen = fs.promises.open;
+  t.mock.method(fs.promises, 'open', async (target, ...args) => {
+    if (typeof target === 'string' && path.dirname(target) === f.paths.directory) opened.push(path.basename(target));
+    return origAsyncOpen(target, ...args);
+  });
+
+  // 1. Warm read with unchanged overflow files parses zero files.
+  assert.deepEqual((await page()).map(r => r.message_id), ['sel-1']);
+  assert.deepEqual(opened, []);
+
+  // 2. External creation of a new overflow file within the same frozen NTFS tick parses ONLY the new file.
+  const fresh = f.row('sel-2', 'Same-tick external overflow');
+  const freshFile = f.overflow(keyFor(fresh));
+  fs.writeFileSync(freshFile, asJson({ schemaVersion: 1, owner_thread_id: f.paths.threadId, record: fresh }));
+  assert.deepEqual((await page()).map(r => r.message_id).sort(), ['sel-1', 'sel-2']);
+  assert.deepEqual(opened, [path.basename(freshFile)]);
+
+  // 3. Removal within the same frozen NTFS tick is detected with zero re-parses of surviving files.
+  opened.length = 0;
+  fs.unlinkSync(freshFile);
+  assert.deepEqual((await page()).map(r => r.message_id), ['sel-1']);
+  assert.deepEqual(opened, []);
+
+  // 4. updateManualEntry writing an overflow file invalidates peerIndexes and is immediately visible under the frozen directory stat.
+  const padRow = f.row('pad-v1', 'Pad', otherPeer);
+  f.records[keyFor(padRow)] = { ...padRow, notice_error: '' };
+  const cap = 4 * 1024 * 1024;
+  f.records[keyFor(padRow)].notice_error = 'x'.repeat(cap - 64 - Buffer.byteLength(asJson(f.ledger)));
+  fs.writeFileSync(f.paths.file, asJson(f.ledger));
+  const writtenOverflow = f.row('sel-overflow-write', 'Written via updateManualEntry');
+  let overflowed = false;
+  await updateManualEntry(f.paths, keyFor(writtenOverflow), () => writtenOverflow, { onOverflow: () => { overflowed = true; } });
+  assert.equal(overflowed, true);
+  assert.deepEqual((await page()).map(r => r.message_id).sort(), ['sel-1', 'sel-overflow-write']);
+
+  // 5. verify() rejects an overflow file created mid-page even within the same frozen NTFS tick.
+  const midPage = f.row('sel-mid-page', 'Created during visitManualPage');
+  const midPageFile = f.overflow(keyFor(midPage));
+  let injected = false;
+  await assert.rejects(
+    readManualPage({
+      stateDir: f.paths.state,
+      threadId: f.paths.threadId,
+      sessionId: f.sessionId,
+      includeMessage: () => {
+        if (!injected) {
+          injected = true;
+          fs.writeFileSync(midPageFile, asJson({ schemaVersion: 1, owner_thread_id: f.paths.threadId, record: midPage }));
+        }
+        return true;
+      },
+    }),
+    /Manual directory changed/,
+  );
+  assert.equal(injected, true);
+});
+
+test('R4-P2#4: per-conversation manual history rejects corrupted non-object or missing/blank session_id records in state.json', async t => {
+  const f = await setup(t);
+  const valid = f.row('valid-1', 'Valid entry');
+  const otherPeer = randomUUID();
+  const sibling = f.row('other-1', 'Other peer entry', otherPeer);
+
+  // Baseline: healthy sibling for another peer does not break f.sessionId.
+  f.records[keyFor(valid)] = valid;
+  f.records[keyFor(sibling)] = sibling;
+  fs.writeFileSync(f.paths.file, asJson(f.ledger));
+  assert.deepEqual(f.read({ sessionId: f.sessionId }).map(r => r.message_id), ['valid-1']);
+  assert.deepEqual((await readManualPage({ stateDir: f.paths.state, threadId: f.paths.threadId, sessionId: f.sessionId })).map(r => r.message_id), ['valid-1']);
+
+  const corruptedCases = [
+    ['null record', null],
+    ['string primitive', 'corrupted'],
+    ['numeric primitive', 42],
+    ['array value', []],
+    ['missing session_id', { message_id: 'bad-missing' }],
+    ['non-string session_id', { message_id: 'bad-type', session_id: 123 }],
+    ['empty session_id', { message_id: 'bad-empty', session_id: '' }],
+    ['whitespace session_id', { message_id: 'bad-blank', session_id: '   ' }],
+  ];
+  const badKey = hash('corrupted-entry');
+  for (const [label, badRecord] of corruptedCases) {
+    const ledger = { schemaVersion: 1, owner_thread_id: f.paths.threadId, records: { [keyFor(valid)]: valid, [keyFor(sibling)]: sibling, [badKey]: badRecord } };
+    fs.writeFileSync(f.paths.file, asJson(ledger));
+    assert.throws(() => f.read({ sessionId: f.sessionId }), /invalid delivery entry/, `readManualRecords must reject ${label}`);
+    await assert.rejects(
+      readManualPage({ stateDir: f.paths.state, threadId: f.paths.threadId, sessionId: f.sessionId }),
+      /invalid delivery entry/,
+      `readManualPage must reject ${label}`,
+    );
+    const conv = await f.conversation();
+    assert.equal(conv.incomplete, true, `getBridgeConversation must mark incomplete on ${label}`);
+    assert.ok(conv.warnings.some(w => /Manual delivery notice metadata could not be read/.test(w)), `getBridgeConversation must warn on ${label}`);
+  }
+});

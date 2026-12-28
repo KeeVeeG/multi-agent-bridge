@@ -8,7 +8,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   computeLsKey,
   findLiveAntigravityHostForLs,
@@ -26,6 +26,7 @@ import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
 import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
 import { currentTraceId, hashRef, readDiagnosticEvents, resetDiagnosticsCache, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { runAntigravityHostSidecar } from '../scripts/antigravity-host.mjs';
+import { readProcessStart, stopProcessProbe } from '../lib/providers/claude/process.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
 const fakeCliPath = fileURLToPath(new URL('./fixtures/fake-antigravity-cli.mjs', import.meta.url));
@@ -3294,7 +3295,7 @@ test('Antigravity mixed-version hosts require explicit caller roles even at the 
     toolName: verify ? 'send' : 'list_deliveries', args: {}, verify,
   });
   for (const verify of [false, true]) {
-    await assert.rejects(check('child', verify), { reason: 'caller_unverified' });
+    await assert.rejects(check('child', verify), err => err.reason === 'caller_unverified' && err.unidentified === undefined);
   }
   assert.equal(await findLiveAntigravityHostForLs(options), null);
   const registry = path.join(stateDir, 'antigravity-host.json');
@@ -3498,4 +3499,195 @@ test('R3-2/R3-4: probeAntigravityHost propagates /health lsReason access_denied 
   assert.equal(pinnedHosts.length, 1, 'empty lowercase stateDir falls back to pinned MULTI_AGENT_BRIDGE_STATE_DIR');
   emptyVarStdin.end();
   assert.equal(await emptyVarDone, 0);
+});
+
+test('R4-2: scripts/antigravity-host.mjs calls stopProcessProbe() on main-module exit so a booting WindowsProcessHelper never hangs shutdown', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `csrf-r4-2-${crypto.randomUUID()}`;
+  const ls = await mockLsServer(t, { csrfToken, conversations: new Map() });
+  const sidecarScriptPath = fileURLToPath(new URL('../scripts/antigravity-host.mjs', import.meta.url));
+  const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+  const helperLogPath = path.join(fixture.root, 'helper-probe.log');
+  const sleepHelperPath = path.join(fixture.root, 'slow-ps-helper.mjs');
+  const preloadPath = path.join(fixture.root, 'preload-slow-helper.mjs');
+
+  // Fake WindowsProcessHelper child that stays alive & ref'd without emitting 'R' (simulates a 10s cold PowerShell boot).
+  fs.writeFileSync(sleepHelperPath, 'const timer = setTimeout(() => {}, 30_000);\nprocess.stdin.resume();\n');
+  fs.writeFileSync(preloadPath, `
+import childProcess from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
+
+const logPath = process.env.R4_HELPER_LOG;
+const sleepHelperPath = process.env.R4_SLEEP_HELPER;
+const origSpawn = childProcess.spawn;
+childProcess.spawn = (command, args, options) => {
+  if (typeof command === 'string' && path.basename(command).toLowerCase() === 'powershell.exe' && args?.at(-1)?.includes("WriteLine('R')")) {
+    fs.appendFileSync(logPath, 'spawn\\n');
+    const child = origSpawn(process.execPath, [sleepHelperPath], options);
+    const origKill = child.kill.bind(child);
+    child.kill = (...kargs) => {
+      fs.appendFileSync(logPath, 'kill\\n');
+      return origKill(...kargs);
+    };
+    return child;
+  }
+  return origSpawn(command, args, options);
+};
+syncBuiltinESMExports();
+`);
+
+  const child = spawn(
+    process.execPath,
+    ['--import', pathToFileURL(preloadPath).href, sidecarScriptPath, '--exit-on-stdin-close'],
+    {
+      env: {
+        ...process.env,
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        ANTIGRAVITY_LS_ADDRESS: ls.lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+        R4_HELPER_LOG: helperLogPath,
+        R4_SLEEP_HELPER: sleepHelperPath,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    },
+  );
+  let childStderr = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { childStderr += chunk; });
+  child.stdout.resume();
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  });
+
+  // Wait until the sidecar publishes antigravity-host.json (while our slow fake helper is still booting & ref'd on Windows).
+  const pubDeadline = Date.now() + 15_000;
+  while (!fs.existsSync(hostFile) && child.exitCode === null && Date.now() < pubDeadline) await delay(25);
+  assert.equal(fs.existsSync(hostFile), true, `sidecar should publish host file; stderr=${childStderr}`);
+
+  // Close stdin and verify the sidecar tears down and exits promptly without hanging on the 10s helper startup window!
+  const shutdownStartedAt = Date.now();
+  child.stdin.end();
+  const [exitCode, exitSignal] = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      reject(new Error(`sidecar hung on exit after stdin EOF; stderr=${childStderr}`));
+    }, 6_000);
+    child.once('exit', (code, signal) => { clearTimeout(timer); resolve([code, signal]); });
+    child.once('error', err => { clearTimeout(timer); reject(err); });
+  });
+  const shutdownElapsedMs = Date.now() - shutdownStartedAt;
+
+  assert.equal(exitSignal, null);
+  assert.equal(exitCode, 0, `sidecar must exit 0 cleanly; stderr=${childStderr}`);
+  assert.equal(fs.existsSync(hostFile), false, 'sidecar must remove antigravity-host.json on exit');
+  assert.ok(shutdownElapsedMs < 4_500, `sidecar must exit promptly instead of waiting 10s on WindowsProcessHelper (took ${shutdownElapsedMs}ms)`);
+
+  if (process.platform === 'win32') {
+    const events = fs.existsSync(helperLogPath)
+      ? fs.readFileSync(helperLogPath, 'utf8').trim().split(/\r?\n/).filter(Boolean)
+      : [];
+    assert.ok(events.includes('spawn'), `expected WindowsProcessHelper spawn during state lock; saw ${JSON.stringify(events)}`);
+    assert.ok(events.includes('kill'), `expected stopProcessProbe() to kill booting WindowsProcessHelper on exit; saw ${JSON.stringify(events)}`);
+
+    // Also verify in-process runAntigravityHostSidecar() does NOT call stopProcessProbe() and disrupt concurrent probes.
+    t.after(() => stopProcessProbe());
+    const probePromise = readProcessStart(process.pid);
+    const fastExit = await runAntigravityHostSidecar({ env: {}, stderr: new PassThrough(), argv: [] });
+    assert.equal(fastExit, 1);
+    const probeResult = await probePromise;
+    assert.match(probeResult.start ?? '', /^[0-9]+$/, 'in-process runAntigravityHostSidecar must not abort concurrent process probes');
+  }
+});
+
+test('R4-4: coalescedList aborts in-flight warmupController before starting a foreground list', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `csrf-r4-4-${crypto.randomUUID()}`;
+  let listCount = 0;
+  let warmupAborted = false;
+  let notifyWarmupStarted;
+  const warmupStarted = new Promise(resolve => { notifyWarmupStarted = resolve; });
+  let notifyWarmupAborted;
+  const warmupAbortedPromise = new Promise(resolve => { notifyWarmupAborted = resolve; });
+  const heldResponses = new Set();
+
+  const ls = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      if (req.headers['x-antigravity-csrf-token'] !== csrfToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'unauthenticated' }));
+        return;
+      }
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        listCount++;
+        if (listCount === 1) {
+          // Hold the initial warmup ListConversations open indefinitely until aborted by incoming /list.
+          heldResponses.add(res);
+          const onClose = () => {
+            heldResponses.delete(res);
+            if (!res.writableEnded) {
+              warmupAborted = true;
+              notifyWarmupAborted?.();
+            }
+          };
+          req.once('close', onClose);
+          res.once('close', onClose);
+          notifyWarmupStarted?.();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversations: [{
+            conversationId: 'conv-fg-after-warmup',
+            annotations: { title: 'Foreground List Winner' },
+            state: { runState: 'RUN_STATE_IDLE' },
+          }],
+        }));
+        return;
+      }
+      res.writeHead(404).end('{}');
+    });
+  });
+  await new Promise(resolve => ls.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const res of heldResponses) {
+      if (!res.destroyed && !res.writableEnded) res.destroy();
+    }
+    return new Promise(resolve => ls.close(resolve));
+  });
+  const lsAddress = `127.0.0.1:${ls.address().port}`;
+
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress,
+    csrfToken,
+    binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+    env: {},
+  });
+  t.after(() => host.close());
+
+  // Start background warmup and wait until its ListConversations RPC is in flight on the LS.
+  const warmPromise = host.warmList();
+  await warmupStarted;
+
+  // Incoming foreground /list must abort warmupController immediately and return promptly.
+  const startedAt = Date.now();
+  const listed = await listAntigravityConversations({ stateDir: fixture.stateDir, env: {}, limit: 10 });
+  const warmResult = await warmPromise;
+  await Promise.race([warmupAbortedPromise, delay(2_000)]);
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.deepEqual(listed.conversations.map(c => c.conversation_id), ['conv-fg-after-warmup']);
+  assert.equal(warmResult, null, 'aborted warmList must settle cleanly to null');
+  assert.equal(warmupAborted, true, 'coalescedList must abort the in-flight warmup ListConversations request');
+  assert.ok(elapsedMs < 4_000, `foreground list + aborted warmup must settle promptly instead of waiting 20s warmup timeout (took ${elapsedMs}ms)`);
+  assert.equal(listCount, 2);
+
+  // After warmupController is cleared and foreground list finishes, a subsequent warmList() succeeds normally.
+  const secondWarm = await host.warmList();
+  assert.equal(secondWarm?.conversations?.length, 1);
+  assert.equal(listCount, 3);
 });

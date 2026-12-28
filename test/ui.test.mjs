@@ -1769,3 +1769,169 @@ test('R3-C4-P2#3: late ui/notifications/tool-result after stopPanel() does not r
     assert.equal(h.node('refresh').disabled, true);
   }
 });
+
+test('R4-P1#2: selecting a restored live chat preserves unconfirmed pending in sessionStorage until history confirms it, and settles pending independently of a different draft', async () => {
+  const makeStorage = initial => {
+    const values = new Map(initial ? [['bridge:frozen-drafts:codex-owner', JSON.stringify(initial)]] : []);
+    return {
+      values,
+      storage: { getItem: k => values.get(k) ?? null, setItem: (k, v) => values.set(k, v), removeItem: k => values.delete(k) },
+      read: () => { const raw = values.get('bridge:frozen-drafts:codex-owner'); return raw ? JSON.parse(raw) : null; },
+    };
+  };
+
+  // 1. Selecting a live chat with an unconfirmed restored pending send keeps pending in sessionStorage until history confirms it.
+  {
+    const key = 'claude\0a', id = 'pending-live-1', message = 'Unconfirmed text';
+    const store = makeStorage({ drafts: [[key, message]], pending: [[key, { id, message, phase: 'sending' }]] });
+    const h = await live(harness('', { storage: store.storage }));
+
+    // Click live chat a, do NOT confirm in history yet (empty history reply).
+    await h.choose('a', []);
+    assert.equal(h.node('send').disabled, true);
+    assert.deepEqual(store.read()?.pending, [[key, { id, message, phase: 'sending' }]], 'selecting a live chat must not erase unconfirmed pending');
+    assert.deepEqual(store.read()?.drafts, [[key, message]], 'draft accompanying unconfirmed pending must remain stored');
+
+    // Reopening before confirmation MUST still restore inspection mode!
+    const reopened = await live(harness('', { storage: store.storage }));
+    await reopened.choose('a', []);
+    assert.equal(reopened.node('send').disabled, true);
+    assert.equal(reopened.node('message').value, message);
+    assert.deepEqual(store.read()?.pending, [[key, { id, message, phase: 'sending' }]]);
+
+    // Confirming via history consumes BOTH pending and matching draft from sessionStorage!
+    await checkHistoryOnly(reopened, [record(id, message, { manual: true })]);
+    assert.equal(reopened.node('message').value, '');
+    assert.equal(store.values.size, 0, 'confirmed pending and matching draft must be cleared from sessionStorage');
+  }
+
+  // 2. Restored pending send alongside a DIFFERENT restored draft on an OFFLINE chat:
+  //    settleFromHistory removes confirmed pending while preserving the newer draft in sessionStorage & restoredKeys until chat is live!
+  {
+    const key = 'claude\0a', id = 'pending-offline-1', sentText = 'Already handed', newerDraft = 'Edited while sending';
+    const store = makeStorage({ drafts: [[key, newerDraft]], pending: [[key, { id, message: sentText, phase: 'sending' }]] });
+    const offlineSessions = panel.sessions.map(s => s.session_id === 'a' ? { ...s, live: false } : s);
+    const h = await live(harness('', { storage: store.storage }), offlineSessions);
+
+    // History confirms sentText on offline chat a.
+    await h.choose('a', [record(id, sentText, { manual: true })]);
+    assert.equal(h.node('message').value, newerDraft);
+    assert.deepEqual(store.read(), { drafts: [[key, newerDraft]], pending: [] }, 'confirmed pending must be removed while different draft stays stored');
+
+    // Reopening while still offline restores ONLY newerDraft (no stale pending!).
+    const stillOffline = await live(harness('', { storage: store.storage }), offlineSessions);
+    await stillOffline.choose('a', [record(id, sentText, { manual: true })]);
+    assert.equal(stillOffline.node('message').value, newerDraft);
+    assert.equal(stillOffline.node('conversation-alert').hidden, true);
+    assert.deepEqual(store.read(), { drafts: [[key, newerDraft]], pending: [] });
+
+    // Once chat a becomes live (in the same panel where key stayed in restoredKeys!), renderComposer consumes newerDraft!
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions) });
+    await flush();
+    assert.equal(h.node('message').value, newerDraft);
+    assert.equal(h.node('send').disabled, false);
+    assert.equal(store.values.size, 0, 'retained restoredKeys must consume the remaining draft once chat becomes live without pending');
+  }
+
+  // 3. Restored pending send alongside a DIFFERENT restored draft on a LIVE chat:
+  //    selecting keeps both until history confirms, then pending is removed AND live renderComposer consumes newerDraft cleanly!
+  {
+    const key = 'claude\0a', id = 'pending-live-diff', sentText = 'Sent first', newerDraft = 'Second draft';
+    const store = makeStorage({ drafts: [[key, newerDraft]], pending: [[key, { id, message: sentText, phase: 'sending' }]] });
+    const h = await live(harness('', { storage: store.storage }));
+
+    await h.choose('a', []);
+    assert.equal(h.node('send').disabled, true);
+    assert.deepEqual(store.read(), { drafts: [[key, newerDraft]], pending: [[key, { id, message: sentText, phase: 'sending' }]] });
+
+    await checkHistoryOnly(h, [record(id, sentText, { manual: true })]);
+    assert.equal(h.node('message').value, newerDraft);
+    assert.equal(h.node('send').disabled, false);
+    assert.equal(store.values.size, 0, 'live chat consumes remaining draft once confirmed pending settles');
+  }
+});
+
+test('R4-P2#5: clean teardown or caller_changed during in-flight refresh, history, loadOlder, or catalog-more does not render spurious error banners or alerts', async () => {
+  // 1. Clean teardown during in-flight manual refresh() keeps #connection-error hidden.
+  {
+    const h = await live();
+    h.node('refresh').dispatch('click');
+    await flush();
+    assert.equal(h.requests('bridge_panel').length, 1);
+    h.emit({ jsonrpc: '2.0', id: 'td-refresh', method: 'ui/resource-teardown', params: {} });
+    await flush();
+    assert.equal(h.node('connection-error').hidden, true, 'teardown during refresh must not show connection error');
+    assert.equal(h.node('connection-error').textContent, '');
+    assert.equal(h.node('connection-label').textContent, 'Disconnected');
+  }
+
+  // 2. Clean teardown during in-flight loadHistory() keeps #conversation-alert hidden and avoids History unavailable.
+  {
+    const h = await live();
+    const row = h.node('chat-list').children.find(c => c.dataset.sessionId === 'a');
+    row.dispatch('click');
+    await flush();
+    assert.equal(h.requests('panel_history').length, 1);
+    h.emit({ jsonrpc: '2.0', id: 'td-hist', method: 'ui/resource-teardown', params: {} });
+    await flush();
+    assert.equal(h.node('conversation-alert').hidden, true, 'teardown during loadHistory must not show alert');
+    assert.equal(h.node('alert-text').textContent, '');
+    assert.doesNotMatch(h.node('timeline').textContent, /History unavailable/);
+  }
+
+  // 3. Clean teardown during in-flight loadOlder() keeps #conversation-alert hidden and avoids Retry earlier messages.
+  {
+    const h = await live();
+    await h.choose('a', [record('m1', 'Message 1')], { has_more: true, next_cursor: 'older-cursor' });
+    timelineButton(h, 'Load earlier messages').dispatch('click');
+    await flush();
+    assert.equal(h.requests('panel_history').at(-1).message.params.arguments.cursor, 'older-cursor');
+    h.emit({ jsonrpc: '2.0', id: 'td-older', method: 'ui/resource-teardown', params: {} });
+    await flush();
+    assert.equal(h.node('conversation-alert').hidden, true, 'teardown during loadOlder must not show alert');
+    assert.equal(h.node('alert-text').textContent, '');
+    assert.equal(timelineButton(h, 'Retry earlier messages'), undefined);
+    assert.equal(timelineButton(h, 'Load earlier messages')?.disabled, true);
+  }
+
+  // 4. caller_changed during manual refresh() keeps ownerChangedMessage in #connection-error (not raw tool text).
+  {
+    const h = await live();
+    h.node('refresh').dispatch('click');
+    await flush();
+    const req = h.requests('bridge_panel').at(-1);
+    h.result(req, errorResult('Raw backend mismatch text.', { delivered: false, reason: 'caller_changed', retry: 'after_fix' }));
+    await flush();
+    assert.equal(h.node('connection-error').hidden, false);
+    assert.match(h.node('connection-error').textContent, /The Codex context changed\./);
+    assert.doesNotMatch(h.node('connection-error').textContent, /Raw backend mismatch text/);
+  }
+
+  // 5. caller_changed during loadHistory() (no draft) keeps #conversation-alert hidden and preserves ownerChangedMessage.
+  {
+    const h = await live();
+    const row = h.node('chat-list').children.find(c => c.dataset.sessionId === 'a');
+    row.dispatch('click');
+    await flush();
+    const req = h.requests('panel_history').at(-1);
+    h.result(req, errorResult('Changed.', { delivered: false, reason: 'caller_changed', retry: 'after_fix' }));
+    await flush();
+    assert.match(h.node('connection-error').textContent, /The Codex context changed\./);
+    assert.equal(h.node('conversation-alert').hidden, true, 'caller_changed during loadHistory must not show History could not be loaded alert');
+    assert.doesNotMatch(h.node('timeline').textContent, /History unavailable/);
+  }
+
+  // 6. caller_changed during loadOlder() (no draft) keeps #conversation-alert hidden and avoids spurious olderError.
+  {
+    const h = await live();
+    await h.choose('a', [record('m1', 'Message 1')], { has_more: true, next_cursor: 'older-cursor' });
+    timelineButton(h, 'Load earlier messages').dispatch('click');
+    await flush();
+    const req = h.requests('panel_history').at(-1);
+    h.result(req, errorResult('Changed.', { delivered: false, reason: 'caller_changed', retry: 'after_fix' }));
+    await flush();
+    assert.match(h.node('connection-error').textContent, /The Codex context changed\./);
+    assert.equal(h.node('conversation-alert').hidden, true, 'caller_changed during loadOlder must not show olderError alert');
+    assert.equal(timelineButton(h, 'Retry earlier messages'), undefined);
+  }
+});

@@ -250,9 +250,12 @@ for (const timing of ['rename retry', 'after move', 'cleanup retry']) {
       moved.add(to);
       if (timing === 'after move') edit(to);
     });
-    hook(t, 'rmSync', original => (target, options) => {
-      if (timing === 'cleanup retry' && moved.has(target) && !edits.has(target)) { edit(target); throw busy(); }
-      return original(target, options);
+    hook(t, 'unlinkSync', original => target => {
+      if (timing === 'cleanup retry') {
+        const dir = [...moved].find(rootDir => path.resolve(String(target)) === path.resolve(rootDir, 'scripts/mcp.mjs'));
+        if (dir && !edits.has(dir)) { edit(dir); throw busy(); }
+      }
+      return original(target);
     });
     assert.throws(() => staged.undo(), /stage changed/);
     assert.equal(edits.size, 3);

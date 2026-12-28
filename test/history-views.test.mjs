@@ -6,7 +6,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import test from 'node:test';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
-import { startCall } from '../lib/call-time.mjs';
+import { executeBridgeTool, PANEL_CATALOG } from '../lib/bridge-service.mjs';
+import { CALL_DEADLINE_MS, startCall } from '../lib/call-time.mjs';
 import { listClaudeConversations } from '../lib/providers/claude/history.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
@@ -567,4 +568,136 @@ test('native final root verification reports access failure, not a move', async 
   assert.deepEqual(result.conversations, []);
   assert.match(result.warnings.join(), /metadata directory could not be verified/);
   assert.doesNotMatch(result.warnings.join(), /directory changed/);
+});
+
+test('R4-4: scanNative bounds stopAt without a call deadline and on initial bridge_panel open while keeping heterogeneous coalesced waiters clean', async t => {
+  // 4a. Direct listClaudeConversations without a deadline-bearing signal (undefined and plain AbortController) still yields at CALL_DEADLINE_MS / 3.
+  for (const label of ['no-signal', 'plain-abort-signal']) {
+    await t.test(`direct scanNative bounds stopAt (${label})`, async sub => {
+      const fixture = await nativeFixture(sub);
+      const catalog = args(fixture);
+      const projects = ['bound-a', 'bound-b'].sort((a, b) => hash(a).localeCompare(hash(b)));
+      writeTitle(fixture, projects[0], sessionId, 'First Bound');
+      writeTitle(fixture, projects[1], otherSession, 'Second Bound');
+      const now = performance.now.bind(performance);
+      const open = fsp.opendir;
+      let spent = 0;
+      sub.mock.method(performance, 'now', () => now() + spent);
+      sub.mock.method(fsp, 'opendir', async (dir, ...rest) => {
+        if (path.basename(dir) === projects[0]) spent = Math.ceil(CALL_DEADLINE_MS / 3) + 500;
+        return open(dir, ...rest);
+      });
+      const signal = label === 'plain-abort-signal' ? new AbortController().signal : undefined;
+      const first = await listClaudeConversations({ ...catalog, signal });
+      assert.deepEqual(first.conversations.map(row => row.session_id), [sessionId]);
+      assert.equal(typeof first.next_cursor, 'string');
+      spent = 0;
+      const next = await listClaudeConversations({ ...catalog, cursor: first.next_cursor, signal });
+      assert.deepEqual(next.conversations.map(row => row.session_id), [otherSession]);
+      assert.equal(next.next_cursor, null);
+    });
+  }
+
+  // 4b. Initial bridge_panel open (through runCoalescedPanelScan) gives scanNative a finite deadline (both default CALL_DEADLINE_MS and shorter caller deadline).
+  for (const mode of ['default-deadline', 'shorter-deadline']) {
+    await t.test(`bridge_panel initial scan yields (${mode})`, async sub => {
+      const fixture = await nativeFixture(sub);
+      const claudeConfigDir = path.join(fixture.root, 'claude-config');
+      const projectsDir = path.join(claudeConfigDir, 'projects');
+      const registryDir = path.join(fixture.root, 'absent-registry');
+      fs.mkdirSync(projectsDir, { recursive: true });
+      fs.mkdirSync(registryDir, { recursive: true });
+      const projects = ['panel-slow-a', 'panel-slow-b'].sort((a, b) => hash(a).localeCompare(hash(b)));
+      for (const [proj, id, title] of [[projects[0], sessionId, 'Panel First'], [projects[1], otherSession, 'Panel Next']]) {
+        const dir = path.join(projectsDir, proj);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, `${id}.jsonl`), JSON.stringify({ type: 'custom-title', sessionId: id, customTitle: title }) + '\n');
+      }
+      const panelCtx = {
+        stateDir: fixture.stateDir,
+        registryDir,
+        metadata: { 'x-codex-turn-metadata': { thread_id: `panel-r4-4-${mode}-${randomUUID()}` } },
+        env: {
+          CODEX_APP_TOOLS_PIPE_PATH: process.platform === 'win32'
+            ? `\\\\.\\pipe\\r4-4-panel-${randomUUID()}`
+            : path.join(fixture.root, 'r4-4-panel.sock'),
+          CLAUDE_CONFIG_DIR: claudeConfigDir,
+          MULTI_AGENT_BRIDGE_DAEMON: 'off',
+        },
+        antigravity: { async list() { return { conversations: [], warnings: [] }; } },
+      };
+      const call = mode === 'shorter-deadline' ? startCall({ deadlineMs: 30_000 }) : null;
+      if (call) sub.after(() => call.dispose());
+      const now = performance.now.bind(performance);
+      const open = fsp.opendir;
+      let spent = 0;
+      const jumpMs = mode === 'shorter-deadline' ? 11_000 : Math.ceil(CALL_DEADLINE_MS / 3) + 500;
+      sub.mock.method(performance, 'now', () => now() + spent);
+      sub.mock.method(fsp, 'opendir', async (dir, ...rest) => {
+        if (path.basename(dir) === projects[0]) spent = jumpMs;
+        return open(dir, ...rest);
+      });
+      const first = await executeBridgeTool('bridge_panel', {}, call ? { ...panelCtx, signal: call.signal } : panelCtx);
+      const firstIds = first[PANEL_CATALOG].sessions.filter(s => s.app === 'claude').map(s => s.session_id);
+      assert.deepEqual(firstIds, [sessionId]);
+      assert.equal(typeof first[PANEL_CATALOG].next_cursor, 'string');
+      assert.deepEqual(first[PANEL_CATALOG].pending_cursor_apps, ['claude']);
+
+      spent = 0;
+      const next = await executeBridgeTool('bridge_panel', { cursor: first[PANEL_CATALOG].next_cursor }, panelCtx);
+      const nextIds = next[PANEL_CATALOG].sessions.filter(s => s.app === 'claude').map(s => s.session_id);
+      assert.deepEqual(nextIds, [otherSession]);
+      assert.equal(next[PANEL_CATALOG].next_cursor, null);
+    });
+  }
+
+  // 4c. Heterogeneous waiter coalescing: short-deadline waiter 1 expiring must not fail a concurrent longer-deadline waiter 2.
+  await t.test('short-deadline waiter 1 expiring lets concurrent longer-deadline waiter 2 succeed', async sub => {
+    const fixture = await nativeFixture(sub);
+    const claudeConfigDir = path.join(fixture.root, 'claude-config');
+    const registryDir = path.join(fixture.root, 'absent-registry');
+    fs.mkdirSync(path.join(claudeConfigDir, 'projects'), { recursive: true });
+    fs.mkdirSync(registryDir, { recursive: true });
+    let listAttempts = 0;
+    let firstStartedResolve;
+    const firstStarted = new Promise(resolve => { firstStartedResolve = resolve; });
+    const antigravity = {
+      async list({ signal }) {
+        listAttempts++;
+        if (listAttempts === 1) {
+          firstStartedResolve();
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+          });
+        }
+        return {
+          conversations: [{ conversation_id: 'ag-r4-4-waiter2', title: 'Waiter 2 Survived', status: 'idle', updated_at: '2026-12-28T10:00:00Z' }],
+          warnings: [],
+        };
+      },
+    };
+    const panelCtx = {
+      stateDir: fixture.stateDir,
+      registryDir,
+      metadata: { 'x-codex-turn-metadata': { thread_id: `panel-r4-4-hetero-${randomUUID()}` } },
+      env: {
+        CODEX_APP_TOOLS_PIPE_PATH: process.platform === 'win32'
+          ? `\\\\.\\pipe\\r4-4-hetero-${randomUUID()}`
+          : path.join(fixture.root, 'r4-4-hetero.sock'),
+        CLAUDE_CONFIG_DIR: claudeConfigDir,
+        MULTI_AGENT_BRIDGE_DAEMON: 'off',
+      },
+      antigravity,
+    };
+    const shortCall = startCall({ deadlineMs: 120 });
+    sub.after(() => shortCall.dispose());
+    const p1 = executeBridgeTool('bridge_panel', {}, { ...panelCtx, signal: shortCall.signal });
+    await firstStarted;
+    const p2 = executeBridgeTool('bridge_panel', {}, panelCtx);
+
+    await assert.rejects(p1, err => err.code === 'BRIDGE_DEADLINE' && err.phase === 'route');
+    const r2 = await p2;
+    assert.deepEqual(r2.sessions.map(s => s.session_id), ['ag-r4-4-waiter2']);
+    assert.equal(listAttempts, 2);
+  });
 });

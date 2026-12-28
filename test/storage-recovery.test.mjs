@@ -512,3 +512,56 @@ test('R2-C4-P2#5: finishMessage passes { settle: true } so cold-start ownStart w
   assert.equal(res.stderr, '');
   assert.equal(lookupMessage(owner, draft).prior.status, 'submitted');
 });
+
+test('R4-P2#3: repairSettlement preserves interruptedSend projection when retiring a stale deferred receipt against a crashed retry', async t => {
+  // Path 1 (line 173): lookup already sees crashed Attempt 2 (attemptId !== pending.record.attemptId).
+  {
+    const { owner, session, draft } = await setup(t);
+    const { message: attempt1 } = await calls.recordMessage(session, draft);
+    const terminal = { status: 'failed', route: draft.route, reason: 'target_unavailable' };
+    await calls.finishMessage(session, draft.id, { ...terminal, attemptId: attempt1.attemptId });
+    const { message: attempt2 } = await calls.recordMessage(session, { ...draft, retryFailed: true });
+    assert.notEqual(attempt2.attemptId, attempt1.attemptId);
+    // Simulate Attempt 2 crashing (dead PID + expired monotonic tick).
+    updateSession(session, state => {
+      const rec = Object.values(state.messages).find(r => r.id === draft.id);
+      rec.senderPid = 2_147_483_647;
+      rec.startedTick -= 61_000;
+    });
+    // Retain a stale deferred receipt for Attempt 1.
+    calls.retainSettlement(session, attempt1, terminal);
+    const looked = lookupMessage(owner, draft).prior;
+    assert.equal(looked.attemptId, attempt2.attemptId);
+    assert.equal(looked.status, 'uncertain');
+    assert.equal(looked.interrupted, true);
+
+    const retired = await calls.repairSettlement(session, looked);
+    assert.equal(retired.attemptId, attempt2.attemptId);
+    assert.equal(retired.status, 'uncertain');
+    assert.equal(retired.interrupted, true);
+    assert.equal(retired.retryable, false);
+  }
+
+  // Path 2 (line 186): caller holds stale prior for Attempt 1, enters repair(), finishMessage fails because Attempt 2 took over and crashed.
+  {
+    const { session, draft } = await setup(t);
+    const { message: attempt1 } = await calls.recordMessage(session, draft);
+    const stalePrior = { ...attempt1, interrupted: false, retryable: false };
+    const terminal = { status: 'failed', route: draft.route, reason: 'target_unavailable' };
+    await calls.finishMessage(session, draft.id, { ...terminal, attemptId: attempt1.attemptId });
+    const { message: attempt2 } = await calls.recordMessage(session, { ...draft, retryFailed: true });
+    assert.notEqual(attempt2.attemptId, attempt1.attemptId);
+    updateSession(session, state => {
+      const rec = Object.values(state.messages).find(r => r.id === draft.id);
+      rec.senderPid = 2_147_483_647;
+      rec.startedTick -= 61_000;
+    });
+    // Retain stale deferred receipt for Attempt 1 and pass stalePrior (same attemptId) to enter repair() fallback.
+    calls.retainSettlement(session, attempt1, terminal);
+    const retired = await calls.repairSettlement(session, stalePrior);
+    assert.equal(retired.attemptId, attempt2.attemptId);
+    assert.equal(retired.status, 'uncertain');
+    assert.equal(retired.interrupted, true);
+    assert.equal(retired.retryable, false);
+  }
+});

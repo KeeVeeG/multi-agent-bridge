@@ -164,20 +164,58 @@ function renameDirectoryWithRetry(source, destination, options) {
   retryOnSharingError(() => fs.renameSync(source, destination), options);
 }
 
+// Verify the full tree once before starting deletion, then delete files individually
+// (re-verifying each file's bytes on every sharing retry), remove verified subdirectories
+// bottom-up without tolerating non-empty dirs, and rmdirSync the root (failing closed on ENOTEMPTY).
+function removeVerifiedTree(dir, expectedTree, retryOptions, onChanged) {
+  const mapChanged = error => (onChanged && error instanceof InstallerError && error.message === stageChanged().message ? onChanged() : error);
+  const { regular, triggers } = partitionSyncFiles(expectedTree.files.keys());
+  const nonMarkerTriggers = triggers.filter(rel => rel !== stageMarker).reverse();
+  const markerFiles = triggers.filter(rel => rel === stageMarker);
+  for (const rel of [...nonMarkerTriggers, ...regular, ...markerFiles]) {
+    try {
+      unlinkStageFile(dir, rel, expectedTree, retryOptions);
+    } catch (error) {
+      throw mapChanged(error);
+    }
+  }
+  removeObsoleteDirs(dir, [...expectedTree.dirs], retryOptions, { tolerateLockedEmpty: false });
+  try {
+    retryOnSharingError(() => {
+      refuseLink(dir);
+      try { fs.rmdirSync(dir); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }, retryOptions);
+  } catch (error) {
+    throw attachLockedPath(error, dir);
+  }
+}
+
 // A sharing delay gives another writer time to edit the stage. An open handle can
 // also change it after the rename, while we restore the previous installation.
-function rollbackStageChecks({ destination, temporary, label, checkParent, unchangedStage, fileRetryOptions }) {
+function rollbackStageChecks({ destination, temporary, label, checkParent, unchangedStage, expectedFiles, fileRetryOptions }) {
   return {
     checkInstalled() {
       checkParent();
       if (!unchangedStage(destination)) throw new InstallerError(`The installed ${label} changed. Rollback left it in place.`);
     },
     removeMoved() {
-      retryOnSharingError(() => {
-        checkParent();
-        if (!unchangedStage(temporary)) throw new InstallerError(`The moved ${label} changed during rollback. Inspect the preserved files in ${path.basename(temporary)}.`);
-        fs.rmSync(temporary, { recursive: true, force: true });
-      }, fileRetryOptions);
+      const movedChanged = () => new InstallerError(`The moved ${label} changed during rollback. Inspect the preserved files in ${path.basename(temporary)}.`);
+      checkParent();
+      if (!unchangedStage(temporary)) throw movedChanged();
+      const actual = collectRegularTree(temporary);
+      if (expectedFiles) {
+        if (actual.files.size !== expectedFiles.size) throw movedChanged();
+        for (const [rel, bytes] of expectedFiles) {
+          if (!actual.files.has(rel)) throw movedChanged();
+          try { checkStageFile(temporary, rel, bytes); }
+          catch { throw movedChanged(); }
+        }
+      }
+      const expected = expectedFiles
+        ? { files: new Map(expectedFiles), dirs: new Set(actual.dirs) }
+        : readStageTree(temporary);
+      removeVerifiedTree(temporary, expected, { ...fileRetryOptions, checkParent }, movedChanged);
     },
   };
 }
@@ -385,6 +423,7 @@ function verifyStageFiles(directory, expected) {
     if (!actual.files.has(rel)) throw stageChanged();
     checkStageFile(directory, rel, bytes);
   }
+  return actual;
 }
 
 function unlinkStageFile(destination, rel, destTree, retryOptions) {
@@ -460,7 +499,7 @@ function removeObsoleteDirs(baseDir, obsoleteDirs, retryOptions, { tolerateLocke
     if (depthDiff !== 0) return depthDiff;
     return a < b ? 1 : a > b ? -1 : 0;
   });
-  const dirRetry = { ...retryOptions, timeoutMs: Math.min(retryOptions.timeoutMs ?? 3000, 300) };
+  const dirRetry = tolerateLockedEmpty ? { ...retryOptions, timeoutMs: Math.min(retryOptions.timeoutMs ?? 3000, 300) } : retryOptions;
   for (const rel of ordered) {
     const full = path.join(baseDir, rel);
     if (!contained(baseDir, full)) throw new InstallerError('Invalid obsolete directory path.');
@@ -636,7 +675,9 @@ function syncStageInPlace({ sourceDir, srcTree, destination, destTree, retryOpti
 
   const obsoleteDirs = [...destTree.dirs].filter(dir => !srcDirsByFolded.has(fold(dir)));
   removeObsoleteDirs(destination, obsoleteDirs, retryOptions, { tolerateLockedEmpty: true });
-  for (const dir of obsoleteDirs) destTree.dirs.delete(dir);
+  for (const dir of obsoleteDirs) {
+    if (!fs.existsSync(path.join(destination, dir))) destTree.dirs.delete(dir);
+  }
   retryOptions.checkParent();
   verifyStageFiles(destination, srcTree);
 }
@@ -696,8 +737,8 @@ function inPlacePublisher(sourceDir, destination, fileRetryOptions, checkParent)
   let cleanupAttempted = false;
   const cleanup = () => {
     if (cleanupAttempted || !fs.existsSync(sourceDir)) return;
-    cleanupAttempted = true;
     removeTemporaryStage(sourceDir, fileRetryOptions);
+    cleanupAttempted = true;
   };
   return {
     capture(runtimeFiles, stageKind) {
@@ -713,6 +754,7 @@ function inPlacePublisher(sourceDir, destination, fileRetryOptions, checkParent)
       return {
         unchangedStage: candidate => matches(candidate, allFiles, true),
         matchesRuntimeFiles: candidate => matches(candidate, runtimeFiles, false),
+        expectedFiles: new Map(staged.files),
       };
     },
     publish(backupDirectory) {
@@ -720,6 +762,12 @@ function inPlacePublisher(sourceDir, destination, fileRetryOptions, checkParent)
       if (backupDirectory) {
         previous = readStageTree(backupDirectory);
         current = copyStageTree(previous);
+      } else {
+        const existing = collectRegularTree(destination);
+        if (existing.files.size > 0 || [...existing.dirs].some(dir => dir.split('/').some(part => fold(part) === '.git'))) {
+          throw stageChanged();
+        }
+        current = { files: new Map(), dirs: new Set(existing.dirs) };
       }
       syncStageInPlace({ sourceDir, srcTree: staged, destination, destTree: current, retryOptions });
       cleanup();
@@ -730,19 +778,32 @@ function inPlacePublisher(sourceDir, destination, fileRetryOptions, checkParent)
       else previous = readStageTree(backupDirectory);
       const scratchDir = path.join(sourceDir, `.restore-${randomUUID()}`);
       fs.mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
-      syncStageInPlace({
-        sourceDir: backupDirectory, srcTree: previous, destination,
-        destTree: current ?? copyStageTree(staged), scratchDir, retryOptions,
-      });
+      try {
+        syncStageInPlace({
+          sourceDir: backupDirectory, srcTree: previous, destination,
+          destTree: current ?? copyStageTree(staged), scratchDir, retryOptions,
+        });
+      } finally {
+        if (fs.existsSync(scratchDir)) {
+          try {
+            retryOnSharingError(() => {
+              checkParent();
+              refuseLink(sourceDir);
+              refuseLink(scratchDir);
+              fs.rmSync(scratchDir, { recursive: true, force: true });
+            }, fileRetryOptions);
+          } catch { /* best-effort: do not mask restore outcome */ }
+        }
+      }
     },
     remove() {
       removeStageInPlace(destination, current ?? copyStageTree(staged), retryOptions);
     },
     discardRestoredBackup(directory) {
-      retryOnSharingError(() => {
-        verifyStageFiles(directory, previous);
-        fs.rmSync(directory, { recursive: true, force: true });
-      }, retryOptions);
+      retryOptions.checkParent();
+      refuseLink(directory);
+      const actual = verifyStageFiles(directory, previous);
+      removeVerifiedTree(directory, { files: new Map(previous.files), dirs: new Set(actual.dirs) }, retryOptions);
     },
     cleanup,
   };
@@ -1066,7 +1127,7 @@ function pruneOpenCodeBackups(prepared, homeDir, env) {
 function stageComparator(directory, version) {
   const versioned = new Set(['package.json', 'config/plugin-source.json', '.claude-plugin/plugin.json', '.codex-plugin/plugin.json']);
   const expected = [...runtimeFiles, stageMarker, '.claude-plugin/marketplace.json'].map(name => [name, fs.readFileSync(path.join(directory, name))]);
-  return candidate => {
+  return Object.assign(candidate => {
     if (stageKind(candidate) !== 'owned') return false;
     try {
       const stamp = readJson(path.join(candidate, 'package.json')).version;
@@ -1076,7 +1137,7 @@ function stageComparator(directory, version) {
         return fs.statSync(file).size === bytes.length && fs.readFileSync(file).equals(bytes);
       });
     } catch { return false; }
-  };
+  }, { expectedFiles: new Map(expected) });
 }
 /** Returns false when it kept every backup because it could not compare them with a client cache that may still need one. */
 function pruneInstallationBackups(prepared, homeDir, env) {
@@ -2102,7 +2163,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
   if (!contained(configDir, ocTemporary)) throw new InstallerError('Invalid OpenCode staging path.');
   const checkConfigParent = () => refuseOpenCodeConfigLinks(homeDir, configDir, env);
   const inPlace = inPlacePublisher(ocTemporary, ocDestination, fileRetryOptions, checkConfigParent);
-  let ocBackupDirectory = null, opencodeUnchangedStage, opencodeMatchesRuntimeFiles, preserveTemporary = false, inPlaceReplaced = false;
+  let ocBackupDirectory = null, opencodeUnchangedStage, opencodeMatchesRuntimeFiles, opencodeExpectedFiles, preserveTemporary = false, inPlaceReplaced = false, stagingFailed = false;
   try {
     fs.mkdirSync(ocTemporary, { mode: 0o700 });
     restrictDirectory(ocTemporary);
@@ -2122,7 +2183,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       fs.writeFileSync(target, jsonText(content));
     }
     fs.writeFileSync(path.join(ocTemporary, stageMarker), buildStageMarker(ocTemporary), { flag: 'wx', mode: 0o600 });
-    ({ unchangedStage: opencodeUnchangedStage, matchesRuntimeFiles: opencodeMatchesRuntimeFiles } = inPlace.capture(opencodeRuntimeFiles, opencodeStageKind));
+    ({ unchangedStage: opencodeUnchangedStage, matchesRuntimeFiles: opencodeMatchesRuntimeFiles, expectedFiles: opencodeExpectedFiles } = inPlace.capture(opencodeRuntimeFiles, opencodeStageKind));
     refuseOpenCodeConfigLinks(homeDir, configDir, env);
     if (fs.existsSync(ocDestination)) {
       if (isVacantDirectory(ocDestination)) {
@@ -2195,11 +2256,19 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
               preserveTemporary = true;
               throw new InstallerError(`Could not update ${lockedPath} in place while OpenCode is running (${detail}). Rollback could not finish (${installerMessage(restoreError)}). Inspect ${openCodeStageLabel} and its preserved predecessor ${path.basename(ocBackupDirectory)} before retrying.`);
             }
+            let cleanupError = null;
+            try { inPlace.cleanup(); } catch (error) { cleanupError = error; }
+            let discardError = null;
             try {
               if (contained(configDir, ocBackupDirectory) && namedBackup(path.basename(ocBackupDirectory))) {
                 inPlace.discardRestoredBackup(ocBackupDirectory);
               }
-            } catch { /* best-effort */ }
+            } catch (error) { discardError = error; }
+            if (discardError && fs.existsSync(ocTemporary)) {
+              preserveTemporary = true;
+              const cleanupDetail = [cleanupError, discardError].filter(Boolean).map(installerMessage).join(' ');
+              throw new InstallerError(`Could not update ${lockedPath} in place while OpenCode is running (${detail}). Previous installation in ${openCodeStageLabel} was restored, but rollback cleanup could not finish (${cleanupDetail}). Remove ${path.basename(ocTemporary)} and ${path.basename(ocBackupDirectory)} before retrying.`);
+            }
             ocBackupDirectory = null;
             throw new InstallerError(`Could not update ${lockedPath} in place while OpenCode is running (${detail}). Previous installation in ${openCodeStageLabel} was restored. Fully quit OpenCode (TUI, Desktop, Web, and ACP), run \`opencode service stop\` (or stop any running bridge MCP server), then retry.`);
           }
@@ -2224,8 +2293,17 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
         throw wrapped;
       }
     }
+  } catch (error) {
+    stagingFailed = true;
+    throw error;
   } finally {
-    if (!preserveTemporary) inPlace.cleanup();
+    if (!preserveTemporary) {
+      if (stagingFailed) {
+        try { inPlace.cleanup(); } catch { /* do not mask the staging error */ }
+      } else {
+        inPlace.cleanup();
+      }
+    }
   }
 
   let skillBackup = null, skillPublished = false, skillStarted = false;
@@ -2240,7 +2318,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
   const undoOcStage = () => {
     const { checkInstalled, removeMoved } = rollbackStageChecks({
       destination: ocDestination, temporary: ocTemporary, label: 'OpenCode stage',
-      checkParent: checkConfigParent, unchangedStage: opencodeUnchangedStage, fileRetryOptions,
+      checkParent: checkConfigParent, unchangedStage: opencodeUnchangedStage, expectedFiles: opencodeExpectedFiles, fileRetryOptions,
     });
     const undoInPlace = () => {
       checkInstalled();
@@ -2270,7 +2348,10 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       if (contained(configDir, ocBackupDirectory) && namedBackup(path.basename(ocBackupDirectory))) {
         try {
           inPlace.discardRestoredBackup(ocBackupDirectory);
-        } catch { /* best-effort: destination is already cleanly restored */ }
+        } catch (discardError) {
+          if (fs.existsSync(ocTemporary)) throw discardError;
+          /* best-effort: destination is already cleanly restored and ocTemporary is removed */
+        }
       }
     };
     if (inPlaceReplaced) {
@@ -2473,7 +2554,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
   }
   const checkStageParent = () => verifyAncestorsNoLinks(geminiDir, path.relative(geminiDir, agDestination));
   const inPlace = inPlacePublisher(agTemporary, agDestination, fileRetryOptions, checkStageParent);
-  let agBackupDirectory = null, antigravityUnchangedStage, antigravityMatchesRuntimeFiles, preserveTemporary = false, inPlaceReplaced = false, stagingFailed = false;
+  let agBackupDirectory = null, antigravityUnchangedStage, antigravityMatchesRuntimeFiles, antigravityExpectedFiles, preserveTemporary = false, inPlaceReplaced = false, stagingFailed = false;
   const agManifest = { ...bundle.manifest, version: bundle.manifest.version.split('+')[0] };
   const agPortableMcp = structuredClone(bundle.mcp);
   agPortableMcp.mcpServers[PLUGIN_NAME].env = {
@@ -2503,7 +2584,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       fs.writeFileSync(target, jsonText(content));
     }
     fs.writeFileSync(path.join(agTemporary, stageMarker), buildStageMarker(agTemporary), { flag: 'wx', mode: 0o600 });
-    ({ unchangedStage: antigravityUnchangedStage, matchesRuntimeFiles: antigravityMatchesRuntimeFiles } = inPlace.capture(antigravityRuntimeFiles, antigravityStageKind));
+    ({ unchangedStage: antigravityUnchangedStage, matchesRuntimeFiles: antigravityMatchesRuntimeFiles, expectedFiles: antigravityExpectedFiles } = inPlace.capture(antigravityRuntimeFiles, antigravityStageKind));
     verifyAncestorsNoLinks(geminiDir, path.relative(geminiDir, agDestination));
     if (fs.existsSync(agDestination)) {
       if (isVacantDirectory(agDestination)) {
@@ -2580,11 +2661,19 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
               preserveTemporary = true;
               throw new InstallerError(`Could not update ${lockedPath} in place while Antigravity is running (${detail}). Rollback could not finish (${installerMessage(restoreError)}). Inspect ${antigravityStageLabel} and its preserved predecessor ${path.basename(agBackupDirectory)} before retrying.`);
             }
+            let cleanupError = null;
+            try { inPlace.cleanup(); } catch (error) { cleanupError = error; }
+            let discardError = null;
             try {
               if (contained(configDir, agBackupDirectory) && namedBackup(path.basename(agBackupDirectory))) {
                 inPlace.discardRestoredBackup(agBackupDirectory);
               }
-            } catch { /* best-effort */ }
+            } catch (error) { discardError = error; }
+            if (discardError && fs.existsSync(agTemporary)) {
+              preserveTemporary = true;
+              const cleanupDetail = [cleanupError, discardError].filter(Boolean).map(installerMessage).join(' ');
+              throw new InstallerError(`Could not update ${lockedPath} in place while Antigravity is running (${detail}). Previous installation in ${antigravityStageLabel} was restored, but rollback cleanup could not finish (${cleanupDetail}). Remove ${path.basename(agTemporary)} and ${path.basename(agBackupDirectory)} before retrying.`);
+            }
             agBackupDirectory = null;
             throw new InstallerError(`Could not update ${lockedPath} in place while Antigravity is running (${detail}). Previous installation in ${antigravityStageLabel} was restored. Fully quit Antigravity (App, IDE, and any agy CLI sessions) and stop any running antigravity-host.mjs process, then retry.`);
           }
@@ -2612,7 +2701,13 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
     stagingFailed = true;
     throw error;
   } finally {
-    if (!preserveTemporary) inPlace.cleanup();
+    if (!preserveTemporary) {
+      if (stagingFailed) {
+        try { inPlace.cleanup(); } catch { /* do not mask the staging error */ }
+      } else {
+        inPlace.cleanup();
+      }
+    }
     if (stagingFailed) cleanupEmptyAgDirs();
   }
   let sidecarBackup = null, sidecarPublished = false, sidecarStarted = false, sidecarMarkerCreated = false, sidecarText = null;
@@ -2620,7 +2715,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
   const undoAgStage = () => {
     const { checkInstalled, removeMoved } = rollbackStageChecks({
       destination: agDestination, temporary: agTemporary, label: 'Antigravity stage',
-      checkParent: checkStageParent, unchangedStage: antigravityUnchangedStage, fileRetryOptions,
+      checkParent: checkStageParent, unchangedStage: antigravityUnchangedStage, expectedFiles: antigravityExpectedFiles, fileRetryOptions,
     });
     const undoInPlace = () => {
       checkInstalled();
@@ -2650,7 +2745,10 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       if (contained(configDir, agBackupDirectory) && namedBackup(path.basename(agBackupDirectory))) {
         try {
           inPlace.discardRestoredBackup(agBackupDirectory);
-        } catch { /* best-effort: destination is already cleanly restored */ }
+        } catch (discardError) {
+          if (fs.existsSync(agTemporary)) throw discardError;
+          /* best-effort: destination is already cleanly restored and agTemporary is removed */
+        }
       }
     };
     if (inPlaceReplaced) {
@@ -2951,6 +3049,7 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
       const { checkInstalled, removeMoved } = rollbackStageChecks({
         destination, temporary, label: 'stage', checkParent: () => refuseLink(pluginsDir), fileRetryOptions,
         unchangedStage: dir => unchangedStage(dir) && readJson(path.join(dir, 'package.json')).version === `${bundle.manifest.version.split('+')[0]}+codex.${build}`,
+        expectedFiles: unchangedStage.expectedFiles,
       });
       renameDirectoryWithRetry(destination, temporary, { enabled: liveUpgradeOptions.enabled, checkParent: checkInstalled });
       let vacancyError = null;
@@ -3321,10 +3420,9 @@ export function installApplications(prepared, { homeDir = os.homedir(), env = pr
       try { execute('claude', ['plugin', 'marketplace', 'add', prepared.destination, '--scope', 'user']); }
       catch (error) {
         undoNew.push(() => {
-          const found = readList(execute('claude', ['plugin', 'marketplace', 'list', '--json']), 'marketplaces').filter(row => row.name === CLAUDE_MARKETPLACE);
+          const found = sources();
           if (!found.length) return;
-          const location = found.length === 1 && registeredPath(found[0]);
-          if (!location || !samePath(location, prepared.destination)) throw new InstallerError('Marketplace ownership is uncertain.');
+          if (found.length !== 1 || !selectsStage(found[0])) throw new InstallerError('Marketplace ownership is uncertain.');
           remove();
         });
         throw error;
@@ -3560,7 +3658,7 @@ function installSelected(args, { homeDir, env, execute, log, selection, liveUpgr
     if (prepared.marketplaceBackup) log(`Personal marketplace backup: ~/.agents/plugins/${backupFolder}/marketplace.json.previous`);
     if (prepared.antigravityDestination) log(`Prepared ${PLUGIN_NAME} Antigravity plugin in ${antigravityStageLabel}`);
     if (prepared.antigravityInPlaceReplaced) log(`Updated ${PLUGIN_NAME} Antigravity plugin files in place while Antigravity was running; changes will take effect after restarting Antigravity (and any running antigravity-host.mjs).`);
-    if (prepared.antigravityBackupDirectory) log(`Previous Antigravity plugin files: ~/.gemini/config/plugins/${path.basename(prepared.antigravityBackupDirectory)}`);
+    if (prepared.antigravityBackupDirectory) log(`Previous Antigravity plugin files: ~/.gemini/config/${path.basename(prepared.antigravityBackupDirectory)}`);
     if (prepared.antigravitySidecarPath) log(`Prepared Antigravity host sidecar in ~/.gemini/config/sidecars/${ANTIGRAVITY_SIDECAR_ID}/sidecar.json`);
     if (prepared.antigravitySidecarBackup) log(`Previous Antigravity sidecar backup: ${backupFolder}/sidecar.json.previous`);
     if (prepared.opencodeDestination) log(`Prepared ${PLUGIN_NAME} OpenCode runtime in the OpenCode configuration directory.`);

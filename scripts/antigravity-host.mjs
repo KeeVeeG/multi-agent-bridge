@@ -12,6 +12,7 @@ import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.
 import { reasonOf } from '../lib/outcome.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
 import { findLiveAntigravityHostForLs, readAntigravityHostPins, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
+import { stopProcessProbe } from '../lib/providers/claude/process.mjs';
 
 const runtimeVersion = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const baseVersion = value => (typeof value === 'string' && value ? value.split('+')[0] : null);
@@ -406,5 +407,9 @@ export async function runAntigravityHostSidecar({
 if (isMainModule(import.meta.url)) {
   releaseOwnCwd(import.meta.url);
   process.stderr.on('error', () => {});
-  process.exitCode = await runAntigravityHostSidecar();
+  try {
+    process.exitCode = await runAntigravityHostSidecar();
+  } finally {
+    stopProcessProbe();
+  }
 }

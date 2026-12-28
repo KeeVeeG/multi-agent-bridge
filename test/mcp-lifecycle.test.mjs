@@ -428,3 +428,173 @@ test('admission binds a queued parent-only Claude window, including a missing re
   register('B'); hold.resolve(); await client.response('missing');
   assert.deepEqual(seen, ['A', 'A', null]);
 });
+
+test('R4-P2#6: stop() waits for receiver.close() handoff before calling stopProcessProbe()', async t => {
+  // Structural invariant across all platforms: stopProcessProbe() runs only after receiver.close() settles.
+  const source = fs.readFileSync(new URL('../scripts/mcp.mjs', import.meta.url), 'utf8');
+  const stopMatch = source.match(/function stop\(\) \{[\s\S]*?\n  \}/);
+  assert.ok(stopMatch, 'scripts/mcp.mjs must define stop()');
+  const stopBody = stopMatch[0];
+  const closeIdx = stopBody.indexOf('receiver.close()');
+  const probeIdx = stopBody.indexOf('stopProcessProbe()');
+  assert.ok(closeIdx > 0 && probeIdx > closeIdx, 'stopProcessProbe() must run after receiver.close() settles');
+
+  // Behavioral end-to-end verification on Windows: warm WindowsProcessHelper survives receiver.close() handoff
+  // (no mid-shutdown kill/respawn) and is cleanly terminated once receiver.close() settles.
+  if (process.platform !== 'win32') return;
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const execFileAsync = promisify(execFile);
+  const fixture = await nativeFixture(t);
+  const fakeHelper = path.join(fixture.root, 'fake-process-helper.mjs');
+  const helperLog = path.join(fixture.root, 'helper-events.log');
+  const procStart = '133700000000000099';
+  fs.writeFileSync(fakeHelper, `
+    import fs from 'node:fs';
+    import { createInterface } from 'node:readline';
+    const [logFile, startFt] = process.argv.slice(2);
+    fs.appendFileSync(logFile, 'spawn\\n');
+    process.stdout.write('R\\n');
+    const rl = createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      fs.appendFileSync(logFile, 'query:' + line.trim() + '\\n');
+      process.stdout.write('S:' + startFt + '\\n');
+    });
+    rl.on('close', () => {
+      fs.appendFileSync(logFile, 'stdin_end\\n');
+      process.exit(0);
+    });
+  `);
+  const script = `
+    import assert from 'node:assert/strict';
+    import childProcess from 'node:child_process';
+    import { createHash, randomUUID } from 'node:crypto';
+    import fs from 'node:fs';
+    import net from 'node:net';
+    import os from 'node:os';
+    import path from 'node:path';
+    import { PassThrough } from 'node:stream';
+    import { once } from 'node:events';
+    import { setTimeout as delay } from 'node:timers/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+
+    const [root, stateDir, helperScript, logFile, procStart] = process.argv.slice(1);
+    let spawned = 0, killed = 0;
+    const origSpawn = childProcess.spawn;
+    childProcess.spawn = (command, args, options) => {
+      if (typeof command === 'string' && path.basename(command).toLowerCase() === 'powershell.exe' && args.at(-1)?.includes("WriteLine('R')")) {
+        spawned++;
+        const child = origSpawn(process.execPath, [helperScript, logFile, procStart], options);
+        const origKill = child.kill.bind(child);
+        child.kill = (...kargs) => { killed++; return origKill(...kargs); };
+        return child;
+      }
+      return origSpawn(command, args, options);
+    };
+    syncBuiltinESMExports();
+
+    const { runMcpServer } = await import(${JSON.stringify(new URL('../scripts/mcp.mjs', import.meta.url).href)});
+    const { sendToClaudeMod } = await import(${JSON.stringify(new URL('../lib/providers/claude/mod-inbox.mjs', import.meta.url).href)});
+
+    const hash = value => createHash('sha256').update(value).digest('hex');
+    const pipePath = '\\\\\\\\.\\\\pipe\\\\claude-codex-bridge-r4-stop-' + randomUUID();
+    const received = [];
+    const pipeServer = net.createServer(socket => {
+      let buf = '';
+      socket.on('error', () => {});
+      socket.on('data', chunk => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\\n')) >= 0) {
+          const msg = JSON.parse(buf.slice(0, idx));
+          buf = buf.slice(idx + 1);
+          received.push(msg);
+        }
+      });
+    });
+    await new Promise((resolve, reject) => { pipeServer.once('error', reject); pipeServer.listen(pipePath, resolve); });
+
+    try {
+      const registryDir = path.join(root, 'registry');
+      fs.mkdirSync(registryDir, { recursive: true });
+      const sessionId = randomUUID();
+      const instance = randomUUID();
+      const token = randomUUID().replaceAll('-', '');
+      const pidDomain = 'win32:' + os.hostname().toLowerCase();
+      fs.writeFileSync(path.join(registryDir, process.ppid + '.json'), JSON.stringify({
+        pid: process.ppid, sessionId, name: 'R4 Stop Fixture', cwd: root, entrypoint: 'cli',
+        procStart, pidDomain, messagingSocketPath: pipePath,
+      }));
+      fs.writeFileSync(path.join(registryDir, process.ppid + '.' + hash(pipePath.toLowerCase()) + '.key'), JSON.stringify({
+        peerToken: token, procStartFt: procStart, pidDomain,
+      }));
+
+      const input = new PassThrough(), output = new PassThrough();
+      const replies = new Map();
+      let text = '';
+      output.on('data', chunk => {
+        text += chunk.toString('utf8');
+        while (text.includes('\\n')) {
+          const i = text.indexOf('\\n');
+          const r = JSON.parse(text.slice(0, i));
+          text = text.slice(i + 1);
+          replies.set(r.id, r);
+          output.emit('reply');
+        }
+      });
+      const env = {
+        ...process.env,
+        MULTI_AGENT_BRIDGE_STATE_DIR: stateDir,
+        MULTI_AGENT_BRIDGE_REGISTRY_DIR: registryDir,
+        MULTI_AGENT_BRIDGE_DAEMON: 'off',
+        MULTI_AGENT_BRIDGE_LOG: 'off',
+        CLAUDE_CODE_MESSAGING_SOCKET: pipePath,
+      };
+      const done = runMcpServer({ input, output, env });
+      const sendRpc = (method, params, id) => input.write(JSON.stringify({ jsonrpc: '2.0', method, params, ...(id !== undefined ? { id } : {}) }) + '\\n');
+      sendRpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'claude-code', version: 'test' } }, 1);
+      sendRpc('notifications/initialized', {});
+      while (!replies.has(1)) await once(output, 'reply', { signal: AbortSignal.timeout(5000) });
+
+      // Start claude_mod_inbox take: warms WindowsProcessHelper (spawned === 1) and opens mod inbox.
+      sendRpc('tools/call', {
+        name: 'claude_mod_inbox',
+        arguments: { action: 'take', session_id: sessionId, instance },
+        _meta: { 'claudecode/toolUseId': 'toolu_plugin_r4' },
+      }, 2);
+      const regFile = path.join(stateDir, 'claude-mod-inbox', process.ppid + '.json');
+      for (let i = 0; i < 200 && !fs.existsSync(regFile) && !replies.has(2); i++) await delay(25);
+      assert.ok(fs.existsSync(regFile), 'mod inbox must register (reply=' + JSON.stringify(replies.get(2)) + ')');
+      assert.equal(spawned, 1, 'warm WindowsProcessHelper must spawn once on take');
+
+      const endpoint = { pid: process.ppid, sessionId, procStart, pidDomain, entrypoint: 'cli', socketPath: pipePath, token };
+      // Message 1 completes take (id=2); Message 2 stays queued in the inbox for shutdown handoff.
+      const m1 = await sendToClaudeMod({ stateDir, endpoint, message: 'First exposed item', from: 'Codex', verify: async () => {} });
+      assert.equal(m1.status, 'queued');
+      while (!replies.has(2)) await once(output, 'reply', { signal: AbortSignal.timeout(5000) });
+      const m2 = await sendToClaudeMod({ stateDir, endpoint, message: 'Handoff during stop', from: 'Codex', verify: async () => {} });
+      assert.equal(m2.status, 'queued');
+
+      // Stop server -> receiver.close() must hand off Message 2 via sendToClaude using the EXISTING warm helper,
+      // then stopProcessProbe() kills the helper after receiver.close() settles.
+      input.end();
+      await done;
+
+      const userMessages = received.filter(m => m.type === 'user');
+      assert.ok(userMessages.some(m => m.message?.content?.includes('Handoff during stop')), 'queued item must hand off to native pipe during stop()');
+      assert.equal(spawned, 1, 'stop() must not kill and respawn WindowsProcessHelper before receiver.close() finishes');
+      assert.equal(killed, 1, 'stopProcessProbe() must stop the helper once receiver.close() settles');
+      const events = fs.readFileSync(logFile, 'utf8').trim().split('\\n').map(line => line.trim());
+      const queries = events.filter(e => e === 'query:' + process.ppid);
+      assert.ok(queries.length >= 3, 'take + claim proof + stop() handoff must all reuse the same helper, got: ' + JSON.stringify(events));
+      assert.equal(events.filter(e => e === 'spawn').length, 1);
+    } finally {
+      await new Promise(resolve => pipeServer.close(resolve));
+    }
+  `;
+  const res = await execFileAsync(process.execPath, ['--input-type=module', '-e', script, fixture.root, fixture.stateDir, fakeHelper, helperLog, procStart], {
+    timeout: 20_000,
+    windowsHide: true,
+  });
+  assert.equal(res.stderr, '');
+});

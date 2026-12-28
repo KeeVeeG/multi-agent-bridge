@@ -4,7 +4,7 @@ import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { verifiedClaudeSessions } from './sessions.mjs';
 import { listBridgeContacts, validateHistoryOwner, validateClaudeHistoryId } from '../../bridge-history.mjs';
-import { remainingMs, throwIfAborted } from '../../call-time.mjs';
+import { CALL_DEADLINE_MS, remainingMs, throwIfAborted } from '../../call-time.mjs';
 
 export const PUBLIC_CLAUDE_CATALOG_WARNINGS = new Set([
   'Some Claude custom title metadata was unreadable or unsafe; a fallback title is shown.',
@@ -393,7 +393,7 @@ async function scanNative(root, before, signal, warnings) {
   let totalFiles = 0;
   // Keep the remaining call time for live peer verification and the other
   // providers. The cursor resumes at the first unprocessed project or file.
-  const stopAt = performance.now() + remainingMs(signal) / 3;
+  const stopAt = performance.now() + Math.min(remainingMs(signal), CALL_DEADLINE_MS) / 3;
   try {
     rootIdentity = await directoryIdentity(root);
     const projects = await nameWindow(root, MAX_PROJECTS + 1,

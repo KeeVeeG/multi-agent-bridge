@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getBridgeConversation, historyWarnings, listAllBridgeContacts } from './bridge-history.mjs';
 import { checkSettlementCapacity, createSession, finishMessage, listMessages, lookupMessage, recordMessage, repairSettlement, retainSettlement } from './call-store.mjs';
-import { ensureCall, isCancelledError, remainingMs, setCallPhase, startCall, stopError, throwIfStopped, waitForSettlement } from './call-time.mjs';
+import { CALL_DEADLINE_MS, ensureCall, isCancelledError, remainingMs, setCallPhase, startCall, stopError, throwIfStopped, waitForSettlement } from './call-time.mjs';
 import { publicDelivery } from './delivery.mjs';
 import { annotateDiag, currentTraceId, diagSpan, hashRef, readRecentDoctorDiagnostics, runWithDiagContext } from './diagnostics.mjs';
 import { legacyEnvironmentWarnings } from './legacy-environment.mjs';
@@ -536,7 +536,7 @@ async function listConversations(args, context, config) {
       });
     } catch (error) {
       throwIfStopped(context.signal);
-      if (error?.reason === 'access_denied') throw error;
+      if (!error?.unidentified) throw error;
     }
   }
   if (isOcCaller) {
@@ -792,14 +792,19 @@ function panelScanKey({ config, context, ownerThreadId }) {
   ]);
 }
 
-function runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan }) {
+function runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan, allowRetry = true }) {
   throwIfStopped(signal);
   const key = panelScanKey({ config, context, ownerThreadId });
   let entry = inFlightPanelScans.get(key);
   const joined = Boolean(entry);
   if (!entry) {
-    const controller = new AbortController();
-    const created = { controller, waiters: 0, promise: null };
+    const callerRemaining = remainingMs(signal);
+    const deadlineMs = Number.isFinite(callerRemaining)
+      ? Math.min(CALL_DEADLINE_MS, Math.max(0, callerRemaining))
+      : CALL_DEADLINE_MS;
+    const upstream = startCall({ deadlineMs });
+    setCallPhase(upstream.signal, 'route');
+    const created = { upstream, waiters: 0, promise: null };
     inFlightPanelScans.set(key, created);
     created.promise = runWithDiagContext({
       stateDir: config.stateDir,
@@ -808,7 +813,8 @@ function runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan })
       comp: 'service',
       op: 'bridge_panel',
       quietSuccess: true,
-    }, async () => scan(controller.signal)).finally(() => {
+    }, async () => scan(upstream.signal)).finally(() => {
+      upstream.dispose();
       if (inFlightPanelScans.get(key) === created) inFlightPanelScans.delete(key);
     });
     // Prevent unhandledRejection when all waiters abort before upstream settles.
@@ -829,7 +835,7 @@ function runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan })
       entry.waiters--;
       if (entry.waiters <= 0) {
         if (inFlightPanelScans.get(key) === entry) inFlightPanelScans.delete(key);
-        entry.controller.abort(signal.reason ?? new Error('Bridge panel scan cancelled.'));
+        entry.upstream.cancel(signal.reason);
       }
       reject(stopError(signal));
     };
@@ -844,6 +850,12 @@ function runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan })
         settled = true;
         cleanup();
         entry.waiters--;
+        try {
+          throwIfStopped(signal);
+        } catch (stoppedError) {
+          reject(stoppedError);
+          return;
+        }
         resolve(structuredClone(result));
       },
       error => {
@@ -851,6 +863,18 @@ function runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan })
         settled = true;
         cleanup();
         entry.waiters--;
+        try {
+          throwIfStopped(signal);
+        } catch (stoppedError) {
+          reject(stoppedError);
+          return;
+        }
+        if (joined && allowRetry && error?.code === 'BRIDGE_DEADLINE' &&
+            entry.upstream.signal.aborted && entry.upstream.signal.reason?.code === 'BRIDGE_DEADLINE') {
+          runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan, allowRetry: false })
+            .then(resolve, reject);
+          return;
+        }
         reject(error);
       },
     );

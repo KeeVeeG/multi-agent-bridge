@@ -9,9 +9,10 @@ import test from 'node:test';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { diagEvent, readDiagnosticEvents, resetDiagnosticsCache, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { CallDeadlineError, callPhaseOf, inquire, startCall } from '../lib/call-time.mjs';
-import { errorOutcome, sendErrorText } from '../lib/outcome.mjs';
+import { errorOutcome, failure, sendErrorText } from '../lib/outcome.mjs';
 import { withStateLockAsync } from '../lib/state-lock.mjs';
 import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
+import { recordAntigravityCaller } from '../lib/providers/antigravity/caller.mjs';
 import { canonicalClaudeSocket, resolveClaudeCaller, resolveClaudeSession, sendToClaude, probeClaudeInbox } from '../lib/providers/claude/sessions.mjs';
 import { listCodexTools, sendToCodex } from '../lib/providers/codex/desktop.mjs';
 import { openDaemon } from '../lib/providers/codex/daemon.mjs';
@@ -2628,4 +2629,282 @@ test('R2-7: bridge_doctor preserves invalid_argument detail and diagnosis for Op
     next_action: 'Set MULTI_AGENT_BRIDGE_OPENCODE_URL to a loopback http:// URL with an explicit port (for example http://127.0.0.1:4096).',
   });
   assert.equal(JSON.stringify(doc).includes(badUrl), false, 'bridge_doctor must never echo raw invalid URL');
+});
+
+test('R4-1: list_conversations swallows only unidentified Antigravity misses and rethrows access_denied, legacy-host caller_unverified, malformed/conflicting metadata, and toolCallId hook conflicts', async t => {
+  const fixture = await nativeFixture(t);
+  const emptyRegistry = path.join(fixture.root, 'absent-registry');
+  const baseCtx = {
+    stateDir: fixture.stateDir,
+    registryDir: emptyRegistry,
+    antigravityClient: true,
+    env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+
+  // 1. Hookless main-session list_conversations (unidentified: true) succeeds cleanly.
+  const hookless = await executeBridgeTool('list_conversations', { app: 'claude' }, baseCtx);
+  assert.equal(hookless.app, 'claude');
+  assert.deepEqual(hookless.conversations, []);
+
+  // 2. Subagent access_denied is rethrown.
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'claude' }, {
+      ...baseCtx,
+      metadata: {
+        'antigravity.google/conversation_id': 'ag-sub-r4-1',
+        'antigravity.google/parent_conversation_id': 'ag-main-r4-1',
+      },
+    }),
+    err => err.reason === 'access_denied' && /subagent/i.test(err.message),
+  );
+
+  // 3. Legacy-host caller_unverified from LS subagent check is rethrown (not swallowed).
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'claude' }, {
+      ...baseCtx,
+      metadata: { 'antigravity.google/conversation_id': 'ag-legacy-r4-1' },
+      antigravity: {
+        async get() {
+          throw failure('Legacy Antigravity host cannot verify subagent status.', 'caller_unverified', { application: 'antigravity' });
+        },
+      },
+    }),
+    err => err.reason === 'caller_unverified',
+  );
+
+  // 4. Malformed x-antigravity-turn-metadata is rethrown (not swallowed).
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'claude' }, {
+      ...baseCtx,
+      metadata: { 'x-antigravity-turn-metadata': '{not-valid-json' },
+    }),
+    err => err.reason === 'caller_invalid' && /turn metadata/i.test(err.message),
+  );
+
+  // 5. Conflicting _meta conversation IDs are rethrown (not swallowed).
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'claude' }, {
+      ...baseCtx,
+      metadata: {
+        'antigravity.google/conversation_id': 'ag-conv-left',
+        conversationId: 'ag-conv-right',
+      },
+    }),
+    err => err.reason === 'caller_invalid' && /Conflicting/i.test(err.message),
+  );
+
+  // 6. toolCallId hook conflict against _meta conversation ID is rethrown (not swallowed).
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'ag-hook-owner',
+    toolCallId: 'tc-r4-1-conflict',
+    toolName: 'list_conversations',
+    event: 'PreToolUse',
+  });
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'claude' }, {
+      ...baseCtx,
+      metadata: {
+        'antigravity.google/conversation_id': 'ag-meta-owner',
+        'antigravity.google/tool_call_id': 'tc-r4-1-conflict',
+      },
+    }),
+    err => err.reason === 'caller_unverified' && /conflicts/i.test(err.message),
+  );
+});
+
+test('R4-2: cold and warm multi-pipe Desktop deliver() surface real -32000 and route_unavailable failures while keeping multi-instance ambiguity fail-closed', windowsOnly, async t => {
+  // 2a & 2b: Cold-cache AND warm-cache multi-pipe -32000 stalls both surface internal_error (-32000), never fake route_unverified.
+  for (const mode of ['cold', 'warm']) {
+    await t.test(`${mode} multi-pipe -32000`, async sub => {
+      const fixture = await claudeFixture(sub);
+      let stall = mode === 'cold';
+      const makePipe = id => mockPipe(sub, {
+        framed: true,
+        onMessage(message, socket) {
+          if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+          if (stall) {
+            socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Stalled handler' } }));
+            return;
+          }
+          answer(socket, message.id, {
+            success: true,
+            contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id, kind: 'codex' }] }) }],
+          });
+        },
+      });
+      const pipe1 = await makePipe('warm-1');
+      const pipe2 = await makePipe('warm-2');
+      publishCodexHost({ stateDir: fixture.stateDir, pipePath: pipe1.pipePath, threadId: 'ctx-multi-1' });
+      publishCodexHost({ stateDir: fixture.stateDir, pipePath: pipe2.pipePath, threadId: 'ctx-multi-2' });
+      const ctx = claudeCaller(fixture);
+      if (mode === 'warm') {
+        await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctx);
+        stall = true;
+      }
+      await assert.rejects(
+        executeBridgeTool('send', {
+          app: 'codex',
+          target_id: 'target-r4-2-stall',
+          transport: 'desktop',
+          message: `${mode} multi-pipe -32000`,
+          message_id: `r4-2-${mode}-32000`,
+        }, ctx),
+        err => {
+          assert.equal(err.reason, 'internal_error', `${mode}: expected internal_error, got ${err.reason}: ${err.message}`);
+          assert.match(err.message, /RPC error -32000/);
+          assert.doesNotMatch(err.message, /Could not verify which Desktop instance/);
+          return true;
+        },
+      );
+    });
+  }
+
+  // 2c: Cold-cache multi-pipe socket drops after tools/list surface route_unavailable, never fake route_unverified.
+  {
+    const fixture = await claudeFixture(t);
+    const makeDroppingPipe = () => mockPipe(t, {
+      framed: true,
+      onMessage(message, socket) {
+        if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+        socket.destroy();
+      },
+    });
+    const drop1 = await makeDroppingPipe();
+    const drop2 = await makeDroppingPipe();
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: drop1.pipePath, threadId: 'ctx-drop-1' });
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath: drop2.pipePath, threadId: 'ctx-drop-2' });
+    await assert.rejects(
+      executeBridgeTool('send', {
+        app: 'codex',
+        target_id: 'target-r4-2-drop',
+        transport: 'desktop',
+        message: 'cold multi-pipe socket drop',
+        message_id: 'r4-2-cold-drop',
+      }, claudeCaller(fixture)),
+      err => {
+        assert.equal(err.reason, 'route_unavailable', `expected route_unavailable, got ${err.reason}: ${err.message}`);
+        assert.doesNotMatch(err.message, /Could not verify which Desktop instance/);
+        return true;
+      },
+    );
+  }
+
+  // 2d: Multi-instance ambiguity still fails closed with route_unverified when any surviving pipe listed threads (non-empty OR empty).
+  for (const listedThreads of [[{ id: 'other-thread', kind: 'codex' }], []]) {
+    const label = listedThreads.length ? 'fallbackCandidate' : 'empty';
+    await t.test(`ambiguous multi-pipe fails closed on ${label}`, async sub => {
+      const fixture = await claudeFixture(sub);
+      const listingPipe = await mockPipe(sub, {
+        framed: true,
+        onMessage(message, socket) {
+          if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+          answer(socket, message.id, {
+            success: true,
+            contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: listedThreads }) }],
+          });
+        },
+      });
+      const stalledPipe = await mockPipe(sub, {
+        framed: true,
+        onMessage(message, socket) {
+          if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+          socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Stalled peer' } }));
+        },
+      });
+      publishCodexHost({ stateDir: fixture.stateDir, pipePath: stalledPipe.pipePath, threadId: 'ctx-ambig-stall' });
+      publishCodexHost({ stateDir: fixture.stateDir, pipePath: listingPipe.pipePath, threadId: 'ctx-ambig-list' });
+      await assert.rejects(
+        executeBridgeTool('send', {
+          app: 'codex',
+          target_id: 'unlisted-ambiguous-target',
+          transport: 'desktop',
+          message: `ambiguous ${label}`,
+          message_id: `r4-2-ambig-${label}`,
+        }, claudeCaller(fixture)),
+        err => {
+          assert.equal(err.reason, 'route_unverified', `${label}: expected route_unverified, got ${err.reason}: ${err.message}`);
+          assert.match(err.message, /Could not verify which Desktop instance/);
+          return true;
+        },
+      );
+    });
+  }
+});
+
+test('R4-3: global presence-pruning sweep evicts compatibleCatalogs for closed pipes from other stateDirs without wiping live pipes', windowsOnly, async t => {
+  const fixtureA = await claudeFixture(t);
+  const fixtureB = await claudeFixture(t);
+  const pipeA = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+      answer(socket, message.id, {
+        success: true,
+        contentItems: [{ type: 'inputText', text: '{"threads":[{"id":"r4-3-a","kind":"codex"}]}' }],
+      });
+    },
+  });
+  const pipeB = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') return answer(socket, message.id, { tools: [messageTool, listTool] });
+      answer(socket, message.id, {
+        success: true,
+        contentItems: [{ type: 'inputText', text: '{"threads":[{"id":"r4-3-b","kind":"codex"}]}' }],
+      });
+    },
+  });
+  publishCodexHost({ stateDir: fixtureA.stateDir, pipePath: pipeA.pipePath, threadId: 'ctx-r4-3-a' });
+  publishCodexHost({ stateDir: fixtureB.stateDir, pipePath: pipeB.pipePath, threadId: 'ctx-r4-3-b' });
+  const ctxA = claudeCaller(fixtureA);
+  const ctxB = claudeCaller(fixtureB);
+
+  // Warm compatibleCatalogs for pipeA and pipeB, then verify scanning stateDirB preserves live pipeA's cached catalog.
+  await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctxA);
+  await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctxB);
+  await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctxA);
+  assert.equal(pipeA.messages.filter(m => m.message.method === 'tools/list').length, 1, 'live pipeA catalog must not be wiped by stateDirB scan');
+
+  // Close pipeA, run stateDirB scan (triggers global presence-pruning sweep), then re-bind pipeA's exact path.
+  const pipeAPath = pipeA.pipePath;
+  await pipeA.close();
+  await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctxB);
+
+  let reboundToolsListCalls = 0;
+  let reboundListCalls = 0;
+  const reboundSockets = new Set();
+  const rebound = net.createServer(socket => {
+    reboundSockets.add(socket);
+    socket.on('close', () => reboundSockets.delete(socket));
+    let pending = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      pending = Buffer.concat([pending, chunk]);
+      while (pending.length >= 4) {
+        const len = pending.readUInt32LE(0);
+        if (pending.length < len + 4) return;
+        const msg = JSON.parse(pending.subarray(4, len + 4).toString('utf8'));
+        pending = pending.subarray(len + 4);
+        if (msg.method === 'tools/list') {
+          reboundToolsListCalls++;
+          answer(socket, msg.id, { tools: [messageTool, listTool] });
+        } else if (msg.params?.tool === 'list_threads') {
+          reboundListCalls++;
+          answer(socket, msg.id, { success: true, contentItems: [{ type: 'inputText', text: '{"threads":[{"id":"r4-3-a-rebound","kind":"codex"}]}' }] });
+        } else {
+          answer(socket, msg.id, { success: true, contentItems: [] });
+        }
+      }
+    });
+  });
+  await new Promise(resolve => rebound.listen(pipeAPath, resolve));
+  t.after(async () => {
+    for (const s of reboundSockets) s.destroy();
+    await new Promise(resolve => rebound.close(resolve));
+  });
+
+  const listed = await executeBridgeTool('list_conversations', { app: 'codex', limit: 5 }, ctxA);
+  assert.deepEqual(listed.conversations.map(c => c.id), ['r4-3-a-rebound']);
+  assert.equal(reboundToolsListCalls, 1, 'global presence-pruning sweep must evict closed pipeA from compatibleCatalogs');
+  assert.equal(reboundListCalls, 1, 'global presence-pruning sweep must also evict closed pipeA from acceptedContexts');
 });

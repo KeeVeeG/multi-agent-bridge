@@ -10,7 +10,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
-import { antigravityConversationId, CALLER_TTL_MS, hasAntigravityCallerMetadata, hasAntigravitySubagentMetadata, hashAntigravityArgs, lookupAntigravityCaller, recordAntigravityCaller, resolveAntigravityCaller, TOOL_ARGS_TTL_MS } from '../lib/providers/antigravity/caller.mjs';
+import { antigravityConversationId, CALLER_TTL_MS, hasAntigravityCallerMetadata, hasAntigravitySubagentMetadata, hashAntigravityArgs, lookupAntigravityCaller, recordAntigravityCaller, recordDeniedAntigravityCall, resolveAntigravityCaller, TOOL_ARGS_TTL_MS } from '../lib/providers/antigravity/caller.mjs';
 import { ANTIGRAVITY_PARTIAL_LIST_WARNING, ANTIGRAVITY_STALE_LIST_WARNING } from '../lib/providers/antigravity/client.mjs';
 import { computeLsKey, listAntigravityConversations, probeAntigravityHost, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
@@ -3406,4 +3406,387 @@ test('R3-5: runAntigravityCallerHook swallows async stdout EPIPE errors and deta
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(captured, '{}\n');
   assert.equal(healthyStdout.listenerCount('error'), 0, 'healthy stdout error listener must detach after setImmediate');
+});
+
+test('R4-1: resolveAntigravityCaller sets unidentified:true ONLY on no-identity/no-hook misses and leaves all other rejections untagged', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+  const csrfToken = `csrf-r4-1-${crypto.randomUUID()}`;
+  const mainId = 'ag-r4-main';
+  const subId = 'ag-r4-sub';
+  const archivedId = 'ag-r4-archived';
+  const ls = await mockLsServer(t, {
+    csrfToken,
+    conversations: new Map([
+      [mainId, { conversationId: mainId, annotations: { title: 'Main', archived: false }, state: { runState: 'RUN_STATE_IDLE' } }],
+      [subId, { conversationId: subId, parentConversationId: mainId, annotations: { title: 'Sub', archived: false }, state: { runState: 'RUN_STATE_IDLE' } }],
+      [archivedId, { conversationId: archivedId, annotations: { title: 'Archived', archived: true }, state: { runState: 'RUN_STATE_IDLE' } }],
+    ]),
+  });
+
+  const now = Date.now();
+  const baseArgs = { app: 'claude' };
+
+  // 1. Strictly "no caller identity / no matching PreToolUse hook" misses carry unidentified: true.
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: {},
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      toolName: 'list_conversations',
+      args: baseArgs,
+      allowSessionFallback: false,
+      now,
+    }),
+    err => err.reason === 'caller_unverified' && err.application === 'antigravity' && err.unidentified === true,
+    'hookless allowHookStore + !allowSessionFallback miss must carry unidentified: true',
+  );
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: {},
+      env: {},
+      toolName: 'list_conversations',
+      args: baseArgs,
+      allowSessionFallback: false,
+      now,
+    }),
+    err => err.reason === 'caller_invalid' && err.application === 'antigravity' && err.unidentified === true,
+    'hookless !allowHookStore miss must carry unidentified: true',
+  );
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: {},
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      toolName: 'bridge_doctor',
+      args: {},
+      allowSessionFallback: true,
+      now,
+    }),
+    err => err.reason === 'caller_invalid' && err.application === 'antigravity' && err.unidentified === true,
+    'empty hook store with allowSessionFallback: true miss must carry unidentified: true',
+  );
+
+  // Hookless main-session list_conversations still succeeds cleanly!
+  const hooklessList = await executeBridgeTool('list_conversations', { app: 'claude' }, {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    platform: 'win32',
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  });
+  assert.equal(hooklessList.app, 'claude');
+  assert.equal(hooklessList.conversations.length, 1);
+
+  // 2. EVERY non-unidentified rejection must leave unidentified !== true (strictly undefined).
+  const assertNotUnidentified = (reason, extra = () => true) => err =>
+    err.reason === reason && err.unidentified === undefined && extra(err);
+
+  // 2a. Subagent markers & live-LS subagent -> access_denied, unidentified: undefined.
+  await assert.rejects(
+    resolveAntigravityCaller({ stateDir: fixture.stateDir, metadata: { parentConversationId: mainId }, env: {}, now }),
+    assertNotUnidentified('access_denied', err => err.subagent === true),
+  );
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: { 'antigravity.google/conversation_id': subId },
+      env: { ANTIGRAVITY_LS_ADDRESS: ls.lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken },
+      verify: false,
+      now,
+    }),
+    assertNotUnidentified('access_denied', err => err.subagent === true),
+  );
+
+  // 2b. Malformed x-antigravity-turn-metadata & empty present _meta key -> caller_invalid, unidentified: undefined.
+  for (const badMeta of [
+    { 'x-antigravity-turn-metadata': '{broken-json' },
+    { 'x-antigravity-turn-metadata': null },
+    { 'x-antigravity-turn-metadata': '{}' },
+    { 'antigravity.google/conversation_id': '' },
+  ]) {
+    await assert.rejects(
+      resolveAntigravityCaller({ stateDir: fixture.stateDir, metadata: badMeta, env: {}, now }),
+      assertNotUnidentified('caller_invalid'),
+      `malformed/empty _meta ${JSON.stringify(badMeta)} must NOT set unidentified`,
+    );
+  }
+
+  // 2c. Conflicting _meta conversation IDs -> caller_invalid, unidentified: undefined.
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: { 'antigravity.google/conversation_id': 'conv-a', conversationId: 'conv-b' },
+      env: {},
+      now,
+    }),
+    assertNotUnidentified('caller_invalid'),
+  );
+
+  // 2d. Invalid ANTIGRAVITY_CONVERSATION_ID -> caller_invalid, unidentified: undefined.
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: {},
+      env: { ANTIGRAVITY_CONVERSATION_ID: '-invalid-leading-dash' },
+      now,
+    }),
+    assertNotUnidentified('caller_invalid'),
+  );
+
+  // 2e. reconcileMetaHookEntry toolCallId conflict and toolName mismatch -> caller_unverified, unidentified: undefined.
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-hook-owner',
+    toolCallId: 'tc-r4-conflict',
+    toolName: 'list_conversations',
+    argsHash: hashAntigravityArgs(baseArgs),
+    event: 'PreToolUse',
+    now,
+  });
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: {
+        'antigravity.google/conversation_id': 'conv-meta-other',
+        'antigravity.google/tool_call_id': 'tc-r4-conflict',
+      },
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      toolName: 'list_conversations',
+      args: baseArgs,
+      allowSessionFallback: false,
+      now: now + 5,
+    }),
+    assertNotUnidentified('caller_unverified'),
+  );
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: {
+        'antigravity.google/conversation_id': 'conv-hook-owner',
+        'antigravity.google/tool_call_id': 'tc-r4-conflict',
+      },
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      toolName: 'send',
+      args: baseArgs,
+      allowSessionFallback: false,
+      now: now + 6,
+    }),
+    assertNotUnidentified('caller_unverified'),
+  );
+
+  // 2f. Hook vs ANTIGRAVITY_CONVERSATION_ID conflict -> caller_unverified, unidentified: undefined.
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: { 'antigravity.google/tool_call_id': 'tc-r4-conflict' },
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-env-other' },
+      toolName: 'list_conversations',
+      args: baseArgs,
+      allowSessionFallback: false,
+      now: now + 7,
+    }),
+    assertNotUnidentified('caller_unverified'),
+  );
+
+  // 2g. Archived and missing callers under verify: true -> caller_invalid, unidentified: undefined.
+  for (const badId of [archivedId, 'ag-r4-does-not-exist']) {
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: { 'antigravity.google/conversation_id': badId },
+        env: { ANTIGRAVITY_LS_ADDRESS: ls.lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken },
+        verify: true,
+        now: now + 8,
+      }),
+      assertNotUnidentified('caller_invalid'),
+      `verify:true rejection for ${badId} must NOT set unidentified`,
+    );
+  }
+
+  // 3. End-to-end list_conversations fails closed on every non-unidentified rejection!
+  const listCtx = {
+    stateDir: fixture.stateDir,
+    registryDir: claude.registryDir,
+    processProbe: claude.processProbe,
+    platform: 'win32',
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  };
+  await assert.rejects(
+    executeBridgeTool('list_conversations', baseArgs, { ...listCtx, metadata: { 'x-antigravity-turn-metadata': '{broken-json' } }),
+    assertNotUnidentified('caller_invalid'),
+    'list_conversations must fail closed on malformed x-antigravity-turn-metadata',
+  );
+  await assert.rejects(
+    executeBridgeTool('list_conversations', baseArgs, {
+      ...listCtx,
+      metadata: { 'antigravity.google/conversation_id': 'conv-a', conversationId: 'conv-b' },
+    }),
+    assertNotUnidentified('caller_invalid'),
+    'list_conversations must fail closed on conflicting _meta conversation IDs',
+  );
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-hook-owner',
+    toolCallId: 'tc-r4-list-conflict',
+    toolName: 'list_conversations',
+    argsHash: hashAntigravityArgs(baseArgs),
+    event: 'PreToolUse',
+    now: Date.now(),
+  });
+  await assert.rejects(
+    executeBridgeTool('list_conversations', baseArgs, {
+      ...listCtx,
+      metadata: {
+        'antigravity.google/conversation_id': 'conv-meta-other',
+        'antigravity.google/tool_call_id': 'tc-r4-list-conflict',
+      },
+    }),
+    assertNotUnidentified('caller_unverified'),
+    'list_conversations must fail closed on reconcileMetaHookEntry toolCallId conflict',
+  );
+  await assert.rejects(
+    executeBridgeTool('list_conversations', baseArgs, {
+      ...listCtx,
+      metadata: { 'antigravity.google/tool_call_id': 'tc-x', tool_call_id: 'tc-y' },
+    }),
+    assertNotUnidentified('caller_unverified'),
+    'list_conversations must fail closed on conflicting _meta tool-call IDs',
+  );
+});
+
+test('R4-3: metaToolCallId skips empty/whitespace proto3 aliases, checks all distinct IDs against denied-*.json first, and rejects conflicting tool-call IDs', async t => {
+  const fixture = await nativeFixture(t);
+  const claude = await claudeSessionFixture(t, fixture.root, fixture.cwd);
+  const now = Date.now();
+  const listArgs = { app: 'claude' };
+
+  recordDeniedAntigravityCall({ stateDir: fixture.stateDir, toolCallId: 'tc-denied-child', now });
+
+  // 1. Empty string / whitespace on earlier alias keys must NOT shadow a later populated denied tool-call ID!
+  for (const shadowedMeta of [
+    { 'antigravity.google/tool_call_id': '', tool_call_id: 'tc-denied-child', conversationId: 'main' },
+    { 'antigravity.google/tool_call_id': '   ', 'antigravity/toolCallId': '', toolCallId: 'tc-denied-child', conversationId: 'main' },
+    { 'antigravity.google/tool_call_id': '', toolUseId: '  tc-denied-child  ' },
+    { 'antigravity.google/tool_call_id': '', tool_use_id: 'tc-denied-child' },
+  ]) {
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: shadowedMeta,
+        env: { ANTIGRAVITY_CONVERSATION_ID: 'main' },
+        toolName: 'list_conversations',
+        args: listArgs,
+        now: now + 10,
+      }),
+      err => err.reason === 'access_denied' && err.subagent === true && err.unidentified === undefined,
+      `denied toolCallId must not be shadowed by empty alias: ${JSON.stringify(shadowedMeta)}`,
+    );
+    await assert.rejects(
+      executeBridgeTool('list_conversations', listArgs, {
+        stateDir: fixture.stateDir,
+        registryDir: claude.registryDir,
+        processProbe: claude.processProbe,
+        platform: 'win32',
+        metadata: shadowedMeta,
+        env: { ANTIGRAVITY_CONVERSATION_ID: 'main', MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+      }),
+      err => err.reason === 'access_denied' && err.subagent === true,
+      `list_conversations must block denied toolCallId even when earlier alias is empty: ${JSON.stringify(shadowedMeta)}`,
+    );
+  }
+
+  // 2. Empty earlier alias must NOT hide a later populated tool-call ID from reconcileMetaHookEntry or hook lookup!
+  recordAntigravityCaller({
+    stateDir: fixture.stateDir,
+    conversationId: 'conv-hook-real',
+    toolCallId: 'tc-real-ptu',
+    toolName: 'send',
+    argsHash: hashAntigravityArgs({ app: 'claude', target_id: 'c1', message: 'hi' }),
+    event: 'PreToolUse',
+    now: now + 20,
+  });
+  await assert.rejects(
+    resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: {
+        'antigravity.google/conversation_id': 'conv-spoofed',
+        'antigravity.google/tool_call_id': '',
+        tool_call_id: 'tc-real-ptu',
+      },
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      toolName: 'send',
+      args: { app: 'claude', target_id: 'c1', message: 'hi' },
+      now: now + 25,
+    }),
+    err => err.reason === 'caller_unverified' && err.application === 'antigravity' && err.unidentified === undefined,
+    'reconcileMetaHookEntry must see later tool_call_id even when antigravity.google/tool_call_id is empty string',
+  );
+  // Matching hook lookup with empty earlier alias resolves and consumes ptu-* cleanly!
+  const matchedHook = await resolveAntigravityCaller({
+    stateDir: fixture.stateDir,
+    metadata: {
+      'antigravity.google/tool_call_id': '',
+      'antigravity/toolCallId': '   ',
+      tool_call_id: '  tc-real-ptu  ',
+    },
+    env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+    toolName: 'send',
+    args: { app: 'claude', target_id: 'c1', message: 'different' },
+    now: now + 30,
+  });
+  assert.equal(matchedHook.conversationId, 'conv-hook-real');
+  assert.equal(matchedHook.source, 'hook');
+
+  // 3. Duplicate aliases with identical trimmed value succeed cleanly.
+  const sameAlias = await resolveAntigravityCaller({
+    stateDir: fixture.stateDir,
+    metadata: {
+      'antigravity.google/conversation_id': 'conv-main-ok',
+      'antigravity.google/tool_call_id': '  tc-same-1  ',
+      tool_call_id: 'tc-same-1',
+      toolUseId: '',
+    },
+    env: {},
+    now: now + 35,
+  });
+  assert.equal(sameAlias.conversationId, 'conv-main-ok');
+
+  // 4. Multiple DISTINCT non-empty tool-call IDs where ANY is denied -> checks ALL against denied-*.json FIRST -> subagentDenied()!
+  for (const conflictWithDenied of [
+    { 'antigravity.google/tool_call_id': 'tc-benign', tool_call_id: 'tc-denied-child', conversationId: 'main' },
+    { 'antigravity.google/tool_call_id': 'tc-denied-child', toolCallId: 'tc-benign', conversationId: 'main' },
+    { 'antigravity/toolCallId': '', toolCallId: 'tc-benign', tool_use_id: 'tc-denied-child' },
+  ]) {
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: conflictWithDenied,
+        env: { ANTIGRAVITY_CONVERSATION_ID: 'main' },
+        now: now + 40,
+      }),
+      err => err.reason === 'access_denied' && err.subagent === true && err.unidentified === undefined,
+      `conflicting toolCallIds with any denied ID must throw subagentDenied(): ${JSON.stringify(conflictWithDenied)}`,
+    );
+  }
+
+  // 5. Multiple DISTINCT non-empty tool-call IDs where NONE is denied -> caller_unverified (NOT unidentified)!
+  for (const conflictMeta of [
+    { 'antigravity.google/tool_call_id': 'tc-alpha', tool_call_id: 'tc-beta', conversationId: 'main' },
+    { 'antigravity.google/tool_call_id': '', toolCallId: 'tc-alpha', toolUseId: 'tc-beta' },
+  ]) {
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: conflictMeta,
+        env: { ANTIGRAVITY_CONVERSATION_ID: 'main' },
+        toolName: 'list_conversations',
+        args: listArgs,
+        now: now + 45,
+      }),
+      err => err.reason === 'caller_unverified' && err.application === 'antigravity' && err.unidentified === undefined,
+      `conflicting non-denied toolCallIds must throw caller_unverified without unidentified: ${JSON.stringify(conflictMeta)}`,
+    );
+  }
 });

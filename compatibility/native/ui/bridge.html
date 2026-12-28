@@ -562,18 +562,20 @@
     }
   }
   const draftKey = () => 'bridge:frozen-drafts:' + state.owner;
-  function consumeRestored(key, pending = state.sends.get(key)) {
+  function consumeRestored(key, pending = state.sends.get(key), { draft = true } = {}) {
     if (!restoredKeys.has(key)) return;
     try {
       const storeKey = draftKey(), saved = JSON.parse(window.sessionStorage.getItem(storeKey));
-      if (!saved) return;
+      if (!saved) { restoredKeys.delete(key); return; }
       // Only consume the selected entry. A second panel may already have saved newer text.
-      const text = state.drafts.get(key);
-      saved.drafts = (saved.drafts ?? []).filter(([id, value]) => storedChatKey(id) !== key || value !== text);
-      saved.pending = (saved.pending ?? []).filter(([id, p]) => storedChatKey(id) !== key || p.id !== pending?.id || p.message !== pending?.message);
+      const text = state.drafts.get(key) || pending?.message;
+      const drafts = Array.isArray(saved.drafts) ? saved.drafts : [];
+      const pendingList = Array.isArray(saved.pending) ? saved.pending : [];
+      saved.drafts = draft ? drafts.filter(([id, value]) => storedChatKey(id) !== key || value !== text) : drafts;
+      saved.pending = pendingList.filter(([id, p]) => storedChatKey(id) !== key || p.id !== pending?.id || p.message !== pending?.message);
       if (saved.drafts.length || saved.pending.length) window.sessionStorage.setItem(storeKey, JSON.stringify(saved));
       else window.sessionStorage.removeItem(storeKey);
-      restoredKeys.delete(key);
+      if (draft || !saved.drafts.some(([id]) => storedChatKey(id) === key)) restoredKeys.delete(key);
     } catch { /* leave unconsumed entries available on reopen */ }
   }
   function saveFrozenDrafts() {
@@ -673,7 +675,7 @@
     } catch (error) {
       if (generation !== catalogGeneration) return;
       if (!append) throw error;
-      state.catalogWarnings = [error.message];
+      if (!state.stopped && !state.ownerChanged) state.catalogWarnings = [error.message];
     } finally {
       if (generation === catalogGeneration) {
         state.catalogLoading = false;
@@ -928,7 +930,7 @@
     const inspecting = unknownSend(key), readVersion = receiptVersion, order = state.historyOrder;
     try {
       const { data } = await callTool('panel_history', panelArgs(chat, { limit: 100, ...(state.historyOrder ? { history_order: state.historyOrder } : {}) }));
-      if (state.ownerChanged || state.histories.get(key) !== cache) return;
+      if (state.stopped || state.ownerChanged || state.histories.get(key) !== cache) return;
       if (order !== state.historyOrder) { cache.again = true; return; }
       const changed = applyNewest(chat, cache, data, inspecting, readVersion);
       if (state.selected === key) {
@@ -936,6 +938,7 @@
         renderComposer(); if (changed.alert) renderAlert();
       }
     } catch (error) {
+      if (state.stopped || state.ownerChanged || state.histories.get(key) !== cache) return;
       cache.error = error.message; cache.loaded = true;
       if (state.selected === key) { renderTimeline({ preserve: true }); renderAlert(); }
       if (!quiet) announce('Could not load history.');
@@ -954,7 +957,7 @@
     let added = false;
     try {
       const { data } = await callTool('panel_history', panelArgs(chat, { limit: 100, cursor }));
-      if (state.ownerChanged || state.histories.get(key) !== cache || cache.generation !== generation || cache.cursor !== cursor) return;
+      if (state.stopped || state.ownerChanged || state.histories.get(key) !== cache || cache.generation !== generation || cache.cursor !== cursor) return;
       checkPage(chat, data);
       cache.olderWarnings = [...new Set(cache.olderWarnings.concat(strings(data.warnings), strings([data.warning])))];
       if (data.incomplete === true || (data.incomplete === undefined && !data.messages.length && data.next_cursor === cursor)) {
@@ -969,7 +972,7 @@
         cache.cursor = typeof data.next_cursor === 'string' ? data.next_cursor : null; cache.hasMore = data.has_more === true && Boolean(cache.cursor);
       }
     } catch (error) {
-      if (cache.generation === generation && cache.cursor === cursor) {
+      if (!state.stopped && !state.ownerChanged && cache.generation === generation && cache.cursor === cursor) {
         // Released 1.0.6 has no typed errors and rejects a v2 cursor with this exact message.
         if (error.outcome?.reason === 'invalid_argument' || error.message === 'Invalid conversation cursor.') restartBoundary(cache);
         cache.olderError = error.message;
@@ -1074,7 +1077,7 @@
     if (!pending || pending.reason === 'id_conflict' || state.sends.get(key) !== pending) return false;
     const confirmed = rows.find(row => row.direction === p.direction && row.id === pending.id && row.message === pending.message && row.status === 'submitted');
     if (confirmed) {
-      if (state.drafts.get(key) === pending.message || !state.drafts.get(key)) consumeRestored(key, pending);
+      consumeRestored(key, pending, { draft: state.drafts.get(key) === pending.message || !state.drafts.get(key) });
       handOff(chat, pending, { ...confirmed }); return true;
     }
     const firstCheck = !pending.inspected; pending.inspected = true; return firstCheck;
@@ -1350,7 +1353,7 @@
     const chat = state.chats.get(state.selected); if (!chat) return;
     const p = providerFor(chat.app);
     const pending = state.sends.get(chat.key);
-    if (chat.live && state.ready && !state.ownerChanged && !state.stopped) consumeRestored(chat.key);
+    if (chat.live && !pending && state.ready && !state.ownerChanged && !state.stopped) consumeRestored(chat.key);
     const showDraft = Boolean(state.drafts.get(chat.key));
     $('composer').hidden = !chat.live && !showDraft; $('composer-inactive').hidden = chat.live || showDraft;
     $('inactive-title').textContent = 'Not available for sending';
@@ -1415,7 +1418,7 @@
     }
     state.refreshing = quiet ? 'poll' : 'manual'; if (!quiet) $('refresh').classList.add('spin');
     try { await loadCatalog({ quiet, initial }); if (state.selected) await loadHistory(state.selected, { quiet }); }
-    catch (error) { if (!quiet || !state.ready) showConnectionError(error.message); }
+    catch (error) { if (!state.stopped && !state.ownerChanged && (!quiet || !state.ready)) showConnectionError(error.message); }
     finally {
       state.refreshing = false; $('refresh').classList.remove('spin');
       if (state.refreshQueued) { state.refreshQueued = false; await refresh(); }

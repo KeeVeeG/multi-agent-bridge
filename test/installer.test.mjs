@@ -695,25 +695,39 @@ test('primary staging finally and undoStage retry transient sharing errors when 
     assert.deepEqual(fs.readdirSync(pluginsDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), []);
   }
 
-  // 2. Primary undoStage retries transient EPERM/EACCES on temporary cleanup and finishes rollback cleanly.
+  // 2. Primary undoStage retries transient EPERM/EACCES during per-file deletion and root rmdirSync, surviving partial deletion cleanly.
   {
     const { homeDir } = fixture(t);
     const pluginsDir = path.join(homeDir, 'plugins');
     const first = prepareInstallation({ sourceRoot: root, homeDir, codex: false, claude: true, env: {} });
     const originalPackageJson = fs.readFileSync(path.join(first.destination, 'package.json'), 'utf8');
-    const remove = fs.rmSync;
+    const unlink = fs.unlinkSync;
+    const rmdir = fs.rmdirSync;
     let inRollback = false;
-    let undoRmFailures = 0;
-    const seenOpts = [];
-    fs.rmSync = (target, opts) => {
-      if (inRollback && path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`)) {
-        seenOpts.push(opts);
-        if (undoRmFailures < 2) {
-          undoRmFailures++;
-          throw Object.assign(new Error('transient lock on primary undoStage temporary'), { code: undoRmFailures === 1 ? 'EPERM' : 'EACCES' });
+    let unlinkedEarlierInStage = 0;
+    let sawPartialDeletionBeforeRetry = false;
+    let undoUnlinkFailures = 0;
+    let undoRmdirFailures = 0;
+    fs.unlinkSync = target => {
+      const targetStr = String(target);
+      if (inRollback && targetStr.includes(`.${PLUGIN_NAME}.stage-`)) {
+        if (targetStr.endsWith(path.join('scripts', 'mcp.mjs')) && undoUnlinkFailures < 2) {
+          if (unlinkedEarlierInStage > 0) sawPartialDeletionBeforeRetry = true;
+          undoUnlinkFailures++;
+          throw Object.assign(new Error('transient lock on primary undoStage file'), { code: undoUnlinkFailures === 1 ? 'EPERM' : 'EACCES' });
         }
+        const result = unlink(target);
+        unlinkedEarlierInStage++;
+        return result;
       }
-      return remove(target, opts);
+      return unlink(target);
+    };
+    fs.rmdirSync = (target, opts) => {
+      if (inRollback && path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`) && undoRmdirFailures < 1) {
+        undoRmdirFailures++;
+        throw Object.assign(new Error('transient lock on primary undoStage root dir'), { code: 'EBUSY' });
+      }
+      return rmdir(target, opts);
     };
     try {
       await assert.rejects(
@@ -731,12 +745,133 @@ test('primary staging finally and undoStage retry transient sharing errors when 
         error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
       );
     } finally {
-      fs.rmSync = remove;
+      fs.unlinkSync = unlink;
+      fs.rmdirSync = rmdir;
     }
-    assert.equal(undoRmFailures, 2);
-    assert.equal(seenOpts.length, 3);
-    assert.ok(seenOpts.every(opts => opts?.recursive === true && opts?.force === true));
+    assert.equal(sawPartialDeletionBeforeRetry, true, 'earlier files must have been unlinked before mid-tree sharing retry');
+    assert.equal(undoUnlinkFailures, 2);
+    assert.equal(undoRmdirFailures, 1);
     assert.equal(fs.readFileSync(path.join(first.destination, 'package.json'), 'utf8'), originalPackageJson);
     assert.deepEqual(fs.readdirSync(pluginsDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), []);
+  }
+});
+
+test('R4 P1-1: primary removeMoved fails closed on ENOTEMPTY when a concurrent file is added mid-cleanup', async t => {
+  const { homeDir } = fixture(t);
+  const pluginsDir = path.join(homeDir, 'plugins');
+  const first = prepareInstallation({ sourceRoot: root, homeDir, codex: false, claude: true, env: {} });
+  const unlink = fs.unlinkSync;
+  let inRollback = false;
+  let injectedFile = null;
+  fs.unlinkSync = target => {
+    const resolved = path.resolve(String(target));
+    if (inRollback && !injectedFile && resolved.includes(`.${PLUGIN_NAME}.stage-`)) {
+      const stageDir = resolved.slice(0, resolved.indexOf(`.${PLUGIN_NAME}.stage-`) + path.basename(resolved.slice(resolved.indexOf(`.${PLUGIN_NAME}.stage-`)).split(path.sep)[0]).length);
+      injectedFile = path.join(stageDir, 'concurrent-note.txt');
+      fs.writeFileSync(injectedFile, 'keep concurrent file');
+    }
+    return unlink(target);
+  };
+  try {
+    await assert.rejects(
+      main(['--claude'], {
+        ...installationOptions(homeDir),
+        execute(app, args) {
+          if (app === 'claude' && args[1] === 'install') {
+            inRollback = true;
+            throw new Error('simulated claude install failure');
+          }
+          return '[]';
+        },
+      }),
+      error => /Rollback could not finish/.test(error.message) && /ENOTEMPTY/.test(error.message),
+    );
+  } finally {
+    fs.unlinkSync = unlink;
+  }
+  assert.ok(injectedFile && fs.existsSync(injectedFile), 'concurrent file added mid-cleanup must be preserved');
+  assert.equal(fs.readFileSync(injectedFile, 'utf8'), 'keep concurrent file');
+  assert.equal(fs.existsSync(first.destination), true);
+  assert.equal(fs.readdirSync(pluginsDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)).length, 1);
+});
+
+test('R4 P2-5: claude plugin marketplace add rollback uses selectsStage known_marketplaces.json fallback', async t => {
+  // 1. Positive case: marketplace list omits inline source.path, known_marketplaces.json identifies our stage -> rollback removes it cleanly.
+  {
+    const { homeDir } = fixture(t);
+    const claudeConfigDir = path.join(homeDir, 'custom-claude-config');
+    const knownPath = path.join(claudeConfigDir, 'plugins', 'known_marketplaces.json');
+    let marketPresent = false;
+    let removeCalls = 0;
+    await assert.rejects(
+      main(['--claude'], {
+        homeDir,
+        env: { CLAUDE_CONFIG_DIR: claudeConfigDir },
+        log() {},
+        execute(app, args) {
+          if (args[0] === '--version') return '1';
+          if (app === 'claude' && args[1] === 'marketplace') {
+            if (args[2] === 'list') return JSON.stringify(marketPresent ? [{ name: 'multi-agent-local' }] : []);
+            if (args[2] === 'add') {
+              marketPresent = true;
+              fs.mkdirSync(path.dirname(knownPath), { recursive: true });
+              fs.writeFileSync(knownPath, JSON.stringify({
+                'multi-agent-local': { installLocation: args[3] },
+              }));
+              throw new Error('simulated marketplace add failure after writing known_marketplaces.json');
+            }
+            if (args[2] === 'remove') {
+              removeCalls++;
+              marketPresent = false;
+              return '{}';
+            }
+          }
+          return '[]';
+        },
+      }),
+      error => /claude plugin marketplace add failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
+    );
+    assert.equal(removeCalls, 1, 'rollback must remove marketplace verified via known_marketplaces.json fallback');
+    assert.equal(marketPresent, false);
+  }
+
+  // 2. Negative case: known_marketplaces.json points elsewhere -> rollback refuses with ownership uncertain and leaves it alone.
+  {
+    const { homeDir } = fixture(t);
+    const claudeConfigDir = path.join(homeDir, 'custom-claude-config');
+    const knownPath = path.join(claudeConfigDir, 'plugins', 'known_marketplaces.json');
+    const foreignDir = path.join(homeDir, 'foreign-marketplace');
+    fs.mkdirSync(foreignDir, { recursive: true });
+    let marketPresent = false;
+    let removeCalls = 0;
+    await assert.rejects(
+      main(['--claude'], {
+        homeDir,
+        env: { CLAUDE_CONFIG_DIR: claudeConfigDir },
+        log() {},
+        execute(app, args) {
+          if (args[0] === '--version') return '1';
+          if (app === 'claude' && args[1] === 'marketplace') {
+            if (args[2] === 'list') return JSON.stringify(marketPresent ? [{ name: 'multi-agent-local' }] : []);
+            if (args[2] === 'add') {
+              marketPresent = true;
+              fs.mkdirSync(path.dirname(knownPath), { recursive: true });
+              fs.writeFileSync(knownPath, JSON.stringify({
+                'multi-agent-local': { installLocation: foreignDir },
+              }));
+              throw new Error('simulated marketplace add failure');
+            }
+            if (args[2] === 'remove') {
+              removeCalls++;
+              return '{}';
+            }
+          }
+          return '[]';
+        },
+      }),
+      error => /Rollback could not finish/.test(error.message) && /Marketplace ownership is uncertain/.test(error.message),
+    );
+    assert.equal(removeCalls, 0, 'rollback must not remove a marketplace whose known_marketplaces.json points elsewhere');
+    assert.equal(marketPresent, true);
   }
 });

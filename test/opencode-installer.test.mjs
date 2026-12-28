@@ -1297,11 +1297,13 @@ test('OpenCode R1 fixes: truncated backup rejection, locked empty subdirs & empt
       }
       return original(from, to);
     });
-    const unhookRm = hookFs('rmSync', original => (target, opts) => {
-      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
-        throw Object.assign(new Error('locked oc backup EBUSY'), { code: 'EBUSY' });
+    let backupLockHits = 0;
+    const unhookUnlink = hookFs('unlinkSync', original => target => {
+      if (String(target).includes(`.${PLUGIN_NAME}.backup-`)) {
+        backupLockHits++;
+        throw Object.assign(new Error('locked oc backup file EBUSY'), { code: 'EBUSY' });
       }
-      return original(target, opts);
+      return original(target);
     });
 
     // Rollback must restore original casing AND ignore post-restore backupDirectory lock without failing rollback.
@@ -1318,8 +1320,9 @@ test('OpenCode R1 fixes: truncated backup rejection, locked empty subdirs & empt
       }),
       error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
-    unhookRm();
+    unhookUnlink();
 
+    assert.ok(backupLockHits >= 1, 'locked oc backupDirectory unlink must have been triggered during undoInPlace');
     assert.equal(fs.readdirSync(path.join(ocDestination, 'lib')).includes('Diagnostics.mjs'), true);
     assert.equal(fs.readdirSync(path.join(ocDestination, 'lib', 'providers')).includes('OpenCode'), true);
     assert.equal(opencodeStageKind(ocDestination), 'owned');
@@ -1541,15 +1544,32 @@ test('OpenCode R2 fixes: case-renamed dir remapping on case-sensitive FS, retrie
     assert.equal(readJson(path.join(ocDestination, 'package.json')).version, '1.0.1');
     assert.deepEqual(fs.readdirSync(configDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), []);
 
-    // 2c. Atomic undoOcStage retry.
+    // 2c. Atomic undoOcStage retry (per-file mid-deletion and root rmdirSync).
     blockDirRename = false;
     unhookRename();
     inRollback = false;
-    let atomicUndoRmFailures = 0;
-    const unhookRmAtomic = hookFs('rmSync', original => (target, opts) => {
-      if (inRollback && path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`) && atomicUndoRmFailures < 2) {
-        atomicUndoRmFailures++;
-        throw Object.assign(new Error('transient lock on atomic undo ocTemporary'), { code: 'EACCES' });
+    let unlinkedEarlierInOcStage = 0;
+    let sawPartialOcDelete = false;
+    let atomicUndoUnlinkFailures = 0;
+    let atomicUndoRmdirFailures = 0;
+    const unhookUnlinkAtomic = hookFs('unlinkSync', original => target => {
+      const targetStr = String(target);
+      if (inRollback && targetStr.includes(`.${PLUGIN_NAME}.stage-`)) {
+        if (targetStr.endsWith(path.join('scripts', 'mcp.mjs')) && atomicUndoUnlinkFailures < 2) {
+          if (unlinkedEarlierInOcStage > 0) sawPartialOcDelete = true;
+          atomicUndoUnlinkFailures++;
+          throw Object.assign(new Error('transient lock on atomic undo ocTemporary file'), { code: 'EACCES' });
+        }
+        const result = original(target);
+        unlinkedEarlierInOcStage++;
+        return result;
+      }
+      return original(target);
+    });
+    const unhookRmdirAtomic = hookFs('rmdirSync', original => (target, opts) => {
+      if (inRollback && path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`) && atomicUndoRmdirFailures < 1) {
+        atomicUndoRmdirFailures++;
+        throw Object.assign(new Error('transient lock on atomic undo ocTemporary root'), { code: 'EBUSY' });
       }
       return original(target, opts);
     });
@@ -1561,7 +1581,7 @@ test('OpenCode R2 fixes: case-renamed dir remapping on case-sensitive FS, retrie
         execute(app, args) {
           if (app === 'claude' && args[1] === 'install') {
             inRollback = true;
-            throw new Error('simulated claude failure for oc atomic undo rmSync retry');
+            throw new Error('simulated claude failure for oc atomic undo cleanup retry');
           }
           return '[]';
         },
@@ -1569,8 +1589,11 @@ test('OpenCode R2 fixes: case-renamed dir remapping on case-sensitive FS, retrie
       }),
       error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
-    unhookRmAtomic();
-    assert.equal(atomicUndoRmFailures, 2);
+    unhookRmdirAtomic();
+    unhookUnlinkAtomic();
+    assert.equal(sawPartialOcDelete, true);
+    assert.equal(atomicUndoUnlinkFailures, 2);
+    assert.equal(atomicUndoRmdirFailures, 1);
     assert.equal(readJson(path.join(ocDestination, 'package.json')).version, '1.0.1');
     assert.deepEqual(fs.readdirSync(configDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), []);
   }
@@ -1620,5 +1643,126 @@ test('OpenCode R2 fixes: case-renamed dir remapping on case-sensitive FS, retrie
     assert.deepEqual(unlinkedRelPaths.slice(0, expectedManifestPrefix.length), expectedManifestPrefix);
     assert.ok(unlinkedRelPaths.length > expectedManifestPrefix.length + 1);
     assert.equal(unlinkedRelPaths.at(-1), '.bridge-installed', '.bridge-installed must be unlinked strictly last');
+  }
+});
+
+test('OpenCode R4 fixes: vacant dir empty subdirs, transient publish cleanup retry without leaks, and non-silent dual .stage/.backup lock', async t => {
+  const hookFs = (methodName, wrap) => {
+    const original = fs[methodName];
+    fs[methodName] = wrap(original);
+    const restore = () => { fs[methodName] = original; };
+    t.after(restore);
+    return restore;
+  };
+
+  // 1. P1-2: Locked vacant ocDestination with pre-existing empty colliding/obsolete subdirs installs cleanly.
+  {
+    const { homeDir } = installerFixture(t);
+    const ocDestination = path.join(homeDir, '.config', 'opencode', PLUGIN_NAME);
+    const collidingDir = path.join(ocDestination, 'package.json');
+    const obsoleteDir = path.join(ocDestination, 'obsolete-oc-empty');
+    fs.mkdirSync(collidingDir, { recursive: true });
+    fs.mkdirSync(obsoleteDir, { recursive: true });
+
+    let vacantPhase = true;
+    const unhookRmdir = hookFs('rmdirSync', original => (target, opts) => {
+      const resolved = path.resolve(String(target));
+      if (resolved === path.resolve(ocDestination)) {
+        throw Object.assign(new Error('root vacant oc dir EBUSY'), { code: 'EBUSY' });
+      }
+      if (vacantPhase && resolved.startsWith(path.resolve(ocDestination) + path.sep)) {
+        vacantPhase = false;
+        throw Object.assign(new Error('transient vacant subdir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+
+    const installed = await main(['--opencode'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+      liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 100 },
+    });
+    unhookRmdir();
+
+    assert.equal(installed.opencodeInPlaceReplaced, true);
+    assert.equal(fs.lstatSync(path.join(ocDestination, 'package.json')).isFile(), true);
+    assert.equal(fs.existsSync(obsoleteDir), false);
+    assert.equal(opencodeStageKind(ocDestination), 'owned');
+  }
+
+  // 2. P2-3: Transient publish cleanup() failure retries cleanly and dual .stage-*/.backup-* lock fails loudly instead of wedging silently.
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const ocDestination = first.opencodeDestination;
+    const configDir = first.opencodeConfigDir;
+    fs.writeFileSync(path.join(ocDestination, 'scripts', 'mcp.mjs'), '// prior oc\n');
+
+    let stageRmCalls = 0;
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination)) {
+        throw Object.assign(new Error('persistent oc dir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRm = hookFs('rmSync', original => (target, opts) => {
+      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        stageRmCalls++;
+        if (stageRmCalls === 1) throw Object.assign(new Error('transient oc stage cleanup lock'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+
+    await assert.rejects(
+      main(['--opencode'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      /EBUSY.*restored/i,
+    );
+    unhookRm();
+
+    assert.equal(stageRmCalls, 2);
+    assert.equal(fs.readFileSync(path.join(ocDestination, 'scripts', 'mcp.mjs'), 'utf8'), '// prior oc\n');
+    assert.deepEqual(
+      fs.readdirSync(configDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`) || name.startsWith(`.${PLUGIN_NAME}.backup-`)),
+      [],
+    );
+
+    // Dual persistent lock on BOTH .stage-* and .backup-* must report rollback cleanup failure naming both directories.
+    const unhookRmBoth = hookFs('rmSync', original => (target, opts) => {
+      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        throw Object.assign(new Error('persistent oc stage lock'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+    const unhookUnlinkBoth = hookFs('unlinkSync', original => target => {
+      if (String(target).includes(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('persistent oc backup lock'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+
+    await assert.rejects(
+      main(['--opencode'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      error => /rollback cleanup could not finish/i.test(error.message) &&
+        error.message.includes(`.${PLUGIN_NAME}.stage-`) &&
+        error.message.includes(`.${PLUGIN_NAME}.backup-`) &&
+        !error.message.includes(homeDir),
+    );
+    unhookUnlinkBoth();
+    unhookRmBoth();
+    unhookRename();
   }
 });

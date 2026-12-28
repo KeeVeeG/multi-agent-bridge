@@ -161,6 +161,10 @@ export function retainSettlement(session, record, terminal) {
 export function checkSettlementCapacity() {
   if (deferred.size >= 256) throw failure('Bridge storage has unsaved delivery receipts. Restore write access and inspect the pending deliveries before sending.', 'state_unavailable');
 }
+const projectSaved = saved => {
+  const interrupted = store.interruptedSend(saved);
+  return { ...saved, status: interrupted ? 'uncertain' : saved.status, interrupted, retryable: store.retryableFailure(saved) };
+};
 export async function repairSettlement(session, prior, signal) {
   if (!session || !prior) return prior;
   const key = pendingKey(session, prior.route, prior.id), pending = deferred.get(key);
@@ -170,20 +174,20 @@ export async function repairSettlement(session, prior, signal) {
     // The lookup may predate a retry. Only a fresh read can retire a different attempt's receipt.
     const saved = await storedAttempt(session, prior, signal);
     if (!saved) throw failure('The prior reservation is no longer present. Inspect the recipient and sender history.', 'prior_uncertain');
-    prior = { ...saved, retryable: store.retryableFailure(saved) };
+    prior = projectSaved(saved);
   }
   if (pending.record.attemptId !== prior.attemptId || !['sending','uncertain'].includes(prior.status)) { clear(); return prior; }
   async function repair() {
     try {
       const repaired = await finishMessage(session, prior.id, pending.terminal); clear();
-      return { ...repaired, retryable: store.retryableFailure(repaired) };
+      return projectSaved(repaired);
     } catch { /* a competing settlement can win a rename */ }
     // A detached settlement or another inspector may have committed while this repair waited for the lock.
     try {
       const saved = await storedAttempt(session, prior);
       if (saved && (saved.attemptId !== prior.attemptId || !['sending', 'uncertain'].includes(saved.status) || saved.status === pending.terminal.status)) {
         clear();
-        return { ...saved, retryable: store.retryableFailure(saved) };
+        return projectSaved(saved);
       }
     } catch { /* keep the positive transport evidence below */ }
     throw new Error();

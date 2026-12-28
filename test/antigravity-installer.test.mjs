@@ -1666,11 +1666,13 @@ test('R1 P2-2: post-restore backupDirectory lock in undoInPlace does not falsely
       }
       return original(from, to);
     });
-    const unhookRm = hookFs(t, 'rmSync', original => (target, opts) => {
-      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
-        throw Object.assign(new Error('backup dir locked EBUSY'), { code: 'EBUSY' });
+    let backupLockHits = 0;
+    const unhookUnlink = hookFs(t, 'unlinkSync', original => target => {
+      if (String(target).includes(`.${PLUGIN_NAME}.backup-`)) {
+        backupLockHits++;
+        throw Object.assign(new Error('backup file locked EBUSY'), { code: 'EBUSY' });
       }
-      return original(target, opts);
+      return original(target);
     });
 
     await assert.rejects(
@@ -1686,9 +1688,10 @@ test('R1 P2-2: post-restore backupDirectory lock in undoInPlace does not falsely
       }),
       error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
-    unhookRm();
+    unhookUnlink();
     unhookRename();
 
+    assert.ok(backupLockHits >= 1, 'locked backupDirectory unlink must have been triggered during undoInPlace');
     assert.equal(readJson(path.join(agDestination, 'plugin.json')).version, '1.0.0');
     assert.equal(antigravityStageKind(agDestination), 'owned');
     assert.deepEqual(fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), [], 'undo temporary stage must be removed so next install does not false-trigger crash recovery');
@@ -1977,7 +1980,7 @@ test('R2 P1-2: transient sharing errors on agTemporary rmSync are retried across
     assert.deepEqual(fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), []);
   }
 
-  // 3. Atomic undoAgStage cleanup retries transient EACCES/EBUSY on agTemporary.
+  // 3. Atomic undoAgStage cleanup retries transient EACCES/EBUSY mid-deletion (after earlier files are already unlinked) and on root rmdirSync.
   {
     const { homeDir } = installerFixture(t);
     const agConfigDir = path.join(homeDir, '.gemini', 'config');
@@ -1986,11 +1989,28 @@ test('R2 P1-2: transient sharing errors on agTemporary rmSync are retried across
     seedPriorAntigravityRelease(agDestination, { version: '1.0.0' });
 
     let inRollback = false;
-    let atomicUndoRmFailures = 0;
-    const unhookRm = hookFs(t, 'rmSync', original => (target, opts) => {
-      if (inRollback && path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`) && atomicUndoRmFailures < 2) {
-        atomicUndoRmFailures++;
-        throw Object.assign(new Error('transient lock on atomic undo agTemporary'), { code: atomicUndoRmFailures === 1 ? 'EACCES' : 'EBUSY' });
+    let unlinkedEarlierInStage = 0;
+    let sawPartialDeleteBeforeRetry = false;
+    let atomicUndoUnlinkFailures = 0;
+    let atomicUndoRmdirFailures = 0;
+    const unhookUnlink = hookFs(t, 'unlinkSync', original => target => {
+      const targetStr = String(target);
+      if (inRollback && targetStr.includes(`.${PLUGIN_NAME}.stage-`)) {
+        if (targetStr.endsWith(path.join('scripts', 'mcp.mjs')) && atomicUndoUnlinkFailures < 2) {
+          if (unlinkedEarlierInStage > 0) sawPartialDeleteBeforeRetry = true;
+          atomicUndoUnlinkFailures++;
+          throw Object.assign(new Error('transient lock on atomic undo agTemporary file'), { code: atomicUndoUnlinkFailures === 1 ? 'EACCES' : 'EBUSY' });
+        }
+        const result = original(target);
+        unlinkedEarlierInStage++;
+        return result;
+      }
+      return original(target);
+    });
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => (target, opts) => {
+      if (inRollback && path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`) && atomicUndoRmdirFailures < 1) {
+        atomicUndoRmdirFailures++;
+        throw Object.assign(new Error('transient lock on atomic undo agTemporary root'), { code: 'EBUSY' });
       }
       return original(target, opts);
     });
@@ -2003,7 +2023,7 @@ test('R2 P1-2: transient sharing errors on agTemporary rmSync are retried across
         execute(app, args) {
           if (app === 'claude' && args[1] === 'install') {
             inRollback = true;
-            throw new Error('simulated claude failure for atomic undo rmSync retry');
+            throw new Error('simulated claude failure for atomic undo cleanup retry');
           }
           return '[]';
         },
@@ -2011,9 +2031,12 @@ test('R2 P1-2: transient sharing errors on agTemporary rmSync are retried across
       }),
       error => /claude plugin install failed/.test(error.message) && !/Rollback could not finish/.test(error.message),
     );
-    unhookRm();
+    unhookRmdir();
+    unhookUnlink();
 
-    assert.equal(atomicUndoRmFailures, 2, 'atomic undoAgStage cleanup must have retried transient rmSync failures');
+    assert.equal(sawPartialDeleteBeforeRetry, true, 'earlier files must have been unlinked before mid-tree sharing retry');
+    assert.equal(atomicUndoUnlinkFailures, 2, 'atomic undoAgStage cleanup must have retried transient unlink failures');
+    assert.equal(atomicUndoRmdirFailures, 1, 'atomic undoAgStage cleanup must have retried transient root rmdirSync failure');
     assert.equal(readJson(path.join(agDestination, 'plugin.json')).version, '1.0.0');
     assert.deepEqual(fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`)), []);
   }
@@ -2276,5 +2299,490 @@ test('R2 P2-5: isMainModule matches Windows 8.3 short paths, \\\\?\\ device path
   const shortPath = shortResult.status === 0 ? shortResult.stdout.trim() : '';
   if (shortPath && fs.existsSync(shortPath)) {
     assert.equal(isMainModule(scriptUrl, shortPath), true);
+  }
+});
+
+test('R4 P1-1: discardRestoredBackup survives partial-deletion sharing retries and fails closed on tampering or ENOTEMPTY', async t => {
+  // 1. Mid-deletion EBUSY/EPERM on a file and root rmdirSync inside discardRestoredBackup retries cleanly after earlier files were unlinked.
+  {
+    const { homeDir } = installerFixture(t);
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    seedPriorAntigravityRelease(agDestination, {
+      version: '1.0.0',
+      extraEdits: { 'scripts/mcp.mjs': '// prior 1.0.0\n' },
+    });
+
+    const lockedTarget = path.resolve(agDestination, 'scripts', 'mcp.mjs');
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination)) {
+        throw Object.assign(new Error('persistent dir EBUSY'), { code: 'EBUSY' });
+      }
+      if (path.resolve(String(to)) === lockedTarget) {
+        throw Object.assign(new Error('persistent forward file EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    let unlinkedEarlierInBackup = 0;
+    let sawPartialBackupDelete = false;
+    let backupUnlinkRetries = 0;
+    let backupRmdirRetries = 0;
+    const unhookUnlink = hookFs(t, 'unlinkSync', original => target => {
+      const targetStr = String(target);
+      if (targetStr.includes(`.${PLUGIN_NAME}.backup-`)) {
+        if (targetStr.endsWith(path.join('scripts', 'mcp.mjs')) && backupUnlinkRetries < 2) {
+          if (unlinkedEarlierInBackup > 0) sawPartialBackupDelete = true;
+          backupUnlinkRetries++;
+          throw Object.assign(new Error('transient backup unlink lock'), { code: backupUnlinkRetries === 1 ? 'EBUSY' : 'EPERM' });
+        }
+        const result = original(target);
+        unlinkedEarlierInBackup++;
+        return result;
+      }
+      return original(target);
+    });
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => (target, opts) => {
+      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.backup-`) && backupRmdirRetries < 1) {
+        backupRmdirRetries++;
+        throw Object.assign(new Error('transient backup root rmdir lock'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 500 },
+      }),
+      error => /scripts[\\/]mcp\.mjs/.test(error.message) && /restored/i.test(error.message) && !/cleanup could not finish/.test(error.message),
+    );
+    unhookRmdir();
+    unhookUnlink();
+    unhookRename();
+
+    assert.equal(sawPartialBackupDelete, true, 'earlier backup files must be unlinked before mid-tree sharing retry');
+    assert.equal(backupUnlinkRetries, 2);
+    assert.equal(backupRmdirRetries, 1);
+    assert.equal(readJson(path.join(agDestination, 'plugin.json')).version, '1.0.0');
+    assert.deepEqual(
+      fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.backup-`) || name.startsWith(`.${PLUGIN_NAME}.stage-`)),
+      [],
+    );
+  }
+
+  // 2. Concurrent edit during discardRestoredBackup retry AND concurrent file addition (ENOTEMPTY) preserve user files.
+  for (const mode of ['edit-during-retry', 'added-file-enotempty']) {
+    const { homeDir } = installerFixture(t);
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    seedPriorAntigravityRelease(agDestination, {
+      version: '1.0.0',
+      extraEdits: { 'scripts/mcp.mjs': '// prior 1.0.0\n' },
+    });
+
+    const lockedTarget = path.resolve(agDestination, 'scripts', 'mcp.mjs');
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination)) {
+        throw Object.assign(new Error('persistent dir EBUSY'), { code: 'EBUSY' });
+      }
+      if (path.resolve(String(to)) === lockedTarget) {
+        throw Object.assign(new Error('persistent forward file EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    let preservedPath = null;
+    const unhookUnlink = hookFs(t, 'unlinkSync', original => target => {
+      const targetStr = String(target);
+      if (targetStr.includes(`.${PLUGIN_NAME}.backup-`) && !preservedPath) {
+        if (mode === 'edit-during-retry' && targetStr.endsWith(path.join('scripts', 'mcp.mjs'))) {
+          preservedPath = targetStr;
+          fs.writeFileSync(preservedPath, 'edited during backup retry');
+          throw Object.assign(new Error('transient lock'), { code: 'EBUSY' });
+        }
+        if (mode === 'added-file-enotempty') {
+          const backupName = targetStr.slice(targetStr.indexOf(`.${PLUGIN_NAME}.backup-`)).split(path.sep)[0];
+          preservedPath = path.join(agConfigDir, backupName, 'user-added.txt');
+          fs.writeFileSync(preservedPath, 'keep new file');
+        }
+      }
+      return original(target);
+    });
+
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 30, fileTimeoutMs: 500 },
+      }),
+      /restored/i,
+    );
+    unhookUnlink();
+    unhookRename();
+
+    assert.ok(preservedPath && fs.existsSync(preservedPath), `${mode}: concurrent change inside backup must be preserved`);
+    assert.equal(
+      fs.readFileSync(preservedPath, 'utf8'),
+      mode === 'edit-during-retry' ? 'edited during backup retry' : 'keep new file',
+    );
+  }
+});
+
+test('R4 P1-2: locked vacant directory publish tracks pre-existing empty subdirs for collision, case-rename, pruning, rollback cleanup, and TOCTOU file rejection', async t => {
+  // 1. Pre-existing empty subdirs surviving removeVacantDirectory are resolved for file collision, case-rename, and obsolete pruning.
+  {
+    const { homeDir } = installerFixture(t);
+    const agDestination = path.join(homeDir, '.gemini', 'config', 'plugins', PLUGIN_NAME);
+    const collidingDir = path.join(agDestination, 'README.md');
+    const casedLibDir = path.join(agDestination, 'Lib');
+    const obsoleteEmptyDir = path.join(agDestination, 'obsolete-empty-sub');
+    fs.mkdirSync(collidingDir, { recursive: true });
+    fs.mkdirSync(casedLibDir, { recursive: true });
+    fs.mkdirSync(obsoleteEmptyDir, { recursive: true });
+
+    let vacantPhase = true;
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => (target, opts) => {
+      const resolved = path.resolve(String(target));
+      if (resolved === path.resolve(agDestination)) {
+        throw Object.assign(new Error('root vacant dir EBUSY'), { code: 'EBUSY' });
+      }
+      if (vacantPhase && resolved.startsWith(path.resolve(agDestination) + path.sep)) {
+        // Hold subdirs locked during removeVacantDirectory, then release before inPlace.publish() runs.
+        vacantPhase = false;
+        throw Object.assign(new Error('transient vacant subdir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+
+    const installed = await main(['--antigravity'], {
+      homeDir,
+      env: {},
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+      liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 100 },
+    });
+    unhookRmdir();
+
+    assert.equal(installed.antigravityInPlaceReplaced, true);
+    assert.equal(fs.lstatSync(path.join(agDestination, 'README.md')).isFile(), true, 'colliding empty subdir must be replaced by regular README.md');
+    assert.equal(fs.existsSync(obsoleteEmptyDir), false, 'pre-existing obsolete empty subdir must be pruned');
+    if (process.platform === 'win32' || process.platform === 'darwin') {
+      assert.equal(fs.readdirSync(agDestination).includes('lib'), true, 'case-differing Lib/ must be renamed to lib/');
+    }
+    assert.equal(antigravityStageKind(agDestination), 'owned');
+  }
+
+  // 2. Rollback cleanup removes pre-existing empty subdirs on mid-publish failure.
+  {
+    const { homeDir } = installerFixture(t);
+    const agDestination = path.join(homeDir, '.gemini', 'config', 'plugins', PLUGIN_NAME);
+    const preExistingEmpty = path.join(agDestination, 'preexisting-empty');
+    fs.mkdirSync(preExistingEmpty, { recursive: true });
+
+    let releaseSubdir = false;
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => (target, opts) => {
+      const resolved = path.resolve(String(target));
+      if (resolved === path.resolve(agDestination)) {
+        throw Object.assign(new Error('root vacant dir EBUSY'), { code: 'EBUSY' });
+      }
+      if (!releaseSubdir && resolved === path.resolve(preExistingEmpty)) {
+        releaseSubdir = true;
+        throw Object.assign(new Error('vacant subdir locked during initial remove'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(to)) === path.resolve(agDestination, 'scripts', 'mcp.mjs')) {
+        throw Object.assign(new Error('locked mcp.mjs during fresh publish'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      /Partial installation.*was removed/,
+    );
+    unhookRename();
+    unhookRmdir();
+
+    assert.equal(fs.existsSync(preExistingEmpty), false, 'rollback cleanup must remove tracked pre-existing empty subdirs');
+  }
+
+  // 3. TOCTOU concurrent file created right after removeVacantDirectory returns and before inPlace.publish() starts is rejected before writing any staged files.
+  {
+    const { homeDir } = installerFixture(t);
+    const agDestination = path.join(homeDir, '.gemini', 'config', 'plugins', PLUGIN_NAME);
+    fs.mkdirSync(agDestination, { recursive: true });
+    const concurrentFile = path.join(agDestination, 'concurrent.txt');
+
+    let sawVacantRmdirBusy = false;
+    let injected = false;
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => (target, opts) => {
+      if (path.resolve(String(target)) === path.resolve(agDestination)) {
+        sawVacantRmdirBusy = true;
+        throw Object.assign(new Error('root vacant dir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+    const unhookReaddir = hookFs(t, 'readdirSync', original => (target, opts) => {
+      const result = original(target, opts);
+      if (sawVacantRmdirBusy && !injected && path.resolve(String(target)) === path.resolve(agDestination)) {
+        injected = true;
+        // Write concurrent file right after removeVacantDirectory's post-EBUSY vacancy check succeeds,
+        // before inPlace.publish() calls collectRegularTree(destination).
+        fs.writeFileSync(concurrentFile, 'created before publish');
+      }
+      return result;
+    });
+    const writtenTargets = [];
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(to)).startsWith(path.resolve(agDestination) + path.sep)) {
+        writtenTargets.push(to);
+      }
+      return original(from, to);
+    });
+
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      error => /The stage changed during the update/.test(error.message),
+    );
+    unhookRename();
+    unhookReaddir();
+    unhookRmdir();
+
+    assert.equal(injected, true, 'TOCTOU file must have been injected right before publish()');
+    assert.deepEqual(writtenTargets, [], 'must reject TOCTOU file before writing any staged file');
+    assert.equal(fs.readFileSync(concurrentFile, 'utf8'), 'created before publish');
+  }
+});
+
+test('R4 P2-3: inPlacePublisher removes .restore-* scratchDir, retries cleanup after failed publish cleanup, and never silently discards backup failure while .stage-* remains', async t => {
+  // 1. Transient cleanup() failure at end of publish() cleans up .restore-* and retries .stage-* cleanup cleanly with zero leaks.
+  {
+    const { homeDir } = installerFixture(t);
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    seedPriorAntigravityRelease(agDestination, {
+      version: '1.0.0',
+      extraEdits: { 'scripts/mcp.mjs': '// prior 1.0.0\n' },
+    });
+
+    let stageRmCalls = 0;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination)) {
+        throw Object.assign(new Error('persistent dir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRm = hookFs(t, 'rmSync', original => (target, opts) => {
+      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        stageRmCalls++;
+        if (stageRmCalls === 1) {
+          throw Object.assign(new Error('transient end-of-publish cleanup lock'), { code: 'EBUSY' });
+        }
+      }
+      return original(target, opts);
+    });
+
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      /EBUSY.*restored/i,
+    );
+    unhookRm();
+    unhookRename();
+
+    assert.equal(stageRmCalls, 2, 'cleanup() must retry after first removeTemporaryStage failure');
+    assert.equal(readJson(path.join(agDestination, 'plugin.json')).version, '1.0.0');
+    assert.deepEqual(
+      fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`) || name.startsWith(`.${PLUGIN_NAME}.backup-`)),
+      [],
+      'zero .stage-* or .backup-* entries may leak after transient publish cleanup failure',
+    );
+  }
+
+  // 2. Failed inPlace.restore() removes .restore-* scratchDir inside preserved .stage-*.
+  {
+    const { homeDir } = installerFixture(t);
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    seedPriorAntigravityRelease(agDestination, {
+      version: '1.0.0',
+      extraEdits: { 'scripts/mcp.mjs': '// prior\n', 'lib/bridge-service.mjs': '// prior\n' },
+    });
+
+    let failedForward = false;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      const resolvedFrom = path.resolve(String(from));
+      const resolvedTo = path.resolve(String(to));
+      if (resolvedFrom === path.resolve(agDestination)) {
+        throw Object.assign(new Error('persistent dir EBUSY'), { code: 'EBUSY' });
+      }
+      if (resolvedTo === path.resolve(agDestination, 'scripts', 'mcp.mjs')) {
+        failedForward = true;
+        throw Object.assign(new Error('forward file EBUSY'), { code: 'EBUSY' });
+      }
+      if (failedForward && resolvedTo === path.resolve(agDestination, 'lib', 'bridge-service.mjs')) {
+        throw Object.assign(new Error('restore file EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      /Rollback could not finish/,
+    );
+    unhookRename();
+
+    const stages = fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`));
+    assert.equal(stages.length, 1);
+    const restoreLeaks = fs.readdirSync(path.join(agConfigDir, stages[0])).filter(name => name.startsWith('.restore-'));
+    assert.deepEqual(restoreLeaks, [], 'restore() finally must clean up .restore-* even when restore fails');
+  }
+
+  // 3. When BOTH .stage-* cleanup AND discardRestoredBackup fail, error is reported (never silently wedging future installs).
+  {
+    const { homeDir } = installerFixture(t);
+    const agConfigDir = path.join(homeDir, '.gemini', 'config');
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    seedPriorAntigravityRelease(agDestination, {
+      version: '1.0.0',
+      extraEdits: { 'scripts/mcp.mjs': '// prior\n' },
+    });
+
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination)) {
+        throw Object.assign(new Error('persistent dir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRm = hookFs(t, 'rmSync', original => (target, opts) => {
+      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        throw Object.assign(new Error('persistent .stage-* lock'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+    const unhookUnlink = hookFs(t, 'unlinkSync', original => target => {
+      if (String(target).includes(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('persistent .backup-* lock'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      error => /rollback cleanup could not finish/i.test(error.message) &&
+        error.message.includes(`.${PLUGIN_NAME}.stage-`) &&
+        error.message.includes(`.${PLUGIN_NAME}.backup-`) &&
+        !error.message.includes(homeDir),
+    );
+    unhookUnlink();
+    unhookRm();
+    unhookRename();
+
+    const stages = fs.readdirSync(agConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.stage-`));
+    assert.equal(stages.length, 1);
+    assert.deepEqual(
+      fs.readdirSync(path.join(agConfigDir, stages[0])).filter(name => name.startsWith('.restore-')),
+      [],
+      '.restore-* scratchDir must be removed even when .stage-* remains locked',
+    );
+  }
+});
+
+test('R4 P2-4: Antigravity upgrade logs the actual ~/.gemini/config/<backup> path rather than nonexistent plugins/<backup>', async t => {
+  const { homeDir } = installerFixture(t);
+  await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+  const logs = [];
+  const upgraded = await main(['--antigravity'], {
+    homeDir,
+    env: {},
+    log: line => logs.push(line),
+    execute() { assert.fail('must not run CLIs'); },
+  });
+  assert.ok(upgraded.antigravityBackupDirectory);
+  const backupName = path.basename(upgraded.antigravityBackupDirectory);
+  assert.equal(fs.existsSync(path.join(homeDir, '.gemini', 'config', backupName)), true);
+  assert.equal(fs.existsSync(path.join(homeDir, '.gemini', 'config', 'plugins', backupName)), false);
+  const output = logs.join('\n');
+  assert.ok(
+    output.includes(`Previous Antigravity plugin files: ~/.gemini/config/${backupName}`),
+    `expected ~/.gemini/config/${backupName} in logs, got:\n${output}`,
+  );
+  assert.equal(
+    output.includes(`~/.gemini/config/plugins/${backupName}`),
+    false,
+    'must never log nonexistent ~/.gemini/config/plugins/<backup>',
+  );
+});
+
+test('R4: releaseOwnCwd does not chdir work/unrelated-subdir under pluginRoot while releasing hooks/ and sidecars/...', { skip: process.platform !== 'win32' }, t => {
+  const { homeDir } = installerFixture(t);
+  const pluginDir = path.join(homeDir, 'plugin-root');
+  const workSubdir = path.join(pluginDir, 'work', 'unrelated-subdir');
+  const hooksDir = path.join(pluginDir, 'hooks');
+  const sidecarDir = path.join(pluginDir, 'sidecars', 'multi-agent-bridge-host');
+  for (const dir of [path.join(pluginDir, 'scripts'), workSubdir, hooksDir, sidecarDir]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const moduleUrl = pathToFileURL(path.join(pluginDir, 'scripts', 'mcp.mjs')).href;
+  const expectedDriveRoot = path.parse(fs.realpathSync.native(pluginDir)).root.toLowerCase();
+  const saved = process.cwd();
+  try {
+    process.chdir(workSubdir);
+    releaseOwnCwd(moduleUrl);
+    assert.equal(
+      fs.realpathSync.native(process.cwd()).toLowerCase(),
+      fs.realpathSync.native(workSubdir).toLowerCase(),
+      'work/unrelated-subdir under pluginRoot must NOT be chdir-ed',
+    );
+
+    process.chdir(hooksDir);
+    releaseOwnCwd(moduleUrl);
+    assert.equal(process.cwd().toLowerCase(), expectedDriveRoot, 'hooks/ under pluginRoot MUST be chdir-ed to drive root');
+
+    process.chdir(sidecarDir);
+    releaseOwnCwd(moduleUrl);
+    assert.equal(process.cwd().toLowerCase(), expectedDriveRoot, 'sidecars/... under pluginRoot MUST be chdir-ed to drive root');
+  } finally {
+    process.chdir(saved);
   }
 });

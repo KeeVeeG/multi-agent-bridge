@@ -666,10 +666,14 @@ function claimPtuFile(filePath) {
   }
 }
 
+function normalizeToolCallId(value) {
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, 256) : '';
+}
+
 // Denials must never participate in argument/session fallback, including on old
 // readers. Keep them outside the positive PreToolUse namespace through retries.
 export function recordDeniedAntigravityCall({ stateDir, toolCallId, toolName, argsHash, now = Date.now() } = {}) {
-  const normalizedToolCallId = typeof toolCallId === 'string' && toolCallId.trim() ? toolCallId.trim().slice(0, 256) : undefined;
+  const normalizedToolCallId = normalizeToolCallId(toolCallId) || undefined;
   const normalizedTool = normalizeBridgeToolName(toolName) || undefined;
   const normalizedArgsHash = typeof argsHash === 'string' && /^[a-f0-9]{64}$/.test(argsHash) ? argsHash : undefined;
   if (!normalizedToolCallId && !(normalizedTool && normalizedArgsHash)) return;
@@ -711,10 +715,11 @@ export function recordAntigravityCaller({
 
   const { dir } = ensureCallersDir(stateDir);
   const recordedAt = Number.isSafeInteger(now) && now > 0 ? now : Date.now();
+  const normalizedToolCallId = isPtu ? normalizeToolCallId(toolCallId) : '';
   const entry = {
     schemaVersion: 1,
     conversationId: validId,
-    ...(isPtu && typeof toolCallId === 'string' && toolCallId.trim() ? { toolCallId: toolCallId.trim().slice(0, 256) } : {}),
+    ...(normalizedToolCallId ? { toolCallId: normalizedToolCallId } : {}),
     ...(isPtu && normalizedTool ? { toolName: normalizedTool } : {}),
     ...(isPtu && typeof argsHash === 'string' && /^[a-f0-9]{64}$/.test(argsHash) ? { argsHash } : {}),
     ...(typeof cwd === 'string' && cwd.trim() ? { cwd: cwd.trim().slice(0, 1024) } : {}),
@@ -823,7 +828,7 @@ function resolveToolArgsDenialCollision(matchingDenials, matchingPtu, consume) {
   for (const candidate of matchingDenials) {
     if (claimPtuFile(candidate.filePath)) return true;
   }
-  return false;
+  throw ambiguousSubagentToolArgs();
 }
 
 export function lookupAntigravityCaller({
@@ -840,7 +845,7 @@ export function lookupAntigravityCaller({
   throwIfStopped(signal);
   const entries = callerEntriesAtReceipt(stateDir, signal, now, receivedAt);
   const ptuEntries = entries.filter(entry => entry.kind === 'ptu');
-  const requestedToolCallId = typeof toolCallId === 'string' && toolCallId.trim() ? toolCallId.trim() : '';
+  const requestedToolCallId = normalizeToolCallId(toolCallId);
   const toolArgsNow = Number.isFinite(receivedAt) && receivedAt > 0 ? Math.min(receivedAt, now) : now;
 
   // 1. Exact toolCallId match (atomic single-use consumption on match)
@@ -917,8 +922,8 @@ function metaToolCallId(metadata, { stateDir, signal, now, receivedAt } = {}) {
   const ids = new Set();
   for (const key of TOOL_CALL_ID_KEYS) {
     if (!Object.hasOwn(metadata, key)) continue;
-    const value = metadata[key];
-    if (typeof value === 'string' && value.trim()) ids.add(value.trim());
+    const id = normalizeToolCallId(metadata[key]);
+    if (id) ids.add(id);
   }
   if (ids.size === 0) return undefined;
   if (callerEntriesAtReceipt(stateDir, signal, now, receivedAt, true).some(entry => entry.toolCallId && ids.has(entry.toolCallId))) {
@@ -955,7 +960,7 @@ function reconcileMetaHookEntry({
   if (entries.length === 0) return;
   const ptuEntries = entries.filter(entry => entry.kind === 'ptu');
   if (ptuEntries.length === 0) return;
-  const requestedToolCallId = typeof toolCallId === 'string' && toolCallId.trim() ? toolCallId.trim() : '';
+  const requestedToolCallId = normalizeToolCallId(toolCallId);
   const toolArgsNow = Number.isFinite(receivedAt) && receivedAt > 0 ? Math.min(receivedAt, now) : now;
 
   // 1. Exact toolCallId conflict check & single-use consumption.
@@ -1006,7 +1011,7 @@ function consumeMatchingDeniedCall({ stateDir, toolCallId, toolName, argsHash, n
   if (typeof toolName !== 'string' || !toolName.trim() || typeof argsHash !== 'string' || !argsHash) return false;
   const normalizedTool = normalizeBridgeToolName(toolName);
   if (!normalizedTool) return false;
-  const requestedToolCallId = typeof toolCallId === 'string' && toolCallId.trim() ? toolCallId.trim() : '';
+  const requestedToolCallId = normalizeToolCallId(toolCallId);
   const toolArgsNow = Number.isFinite(receivedAt) && receivedAt > 0 ? Math.min(receivedAt, now) : now;
   const denials = callerEntriesAtReceipt(stateDir, signal, now, receivedAt, true);
   if (denials.length === 0) return false;
@@ -1069,8 +1074,11 @@ export async function resolveAntigravityCaller({
     source = 'meta';
   }
 
-  const argsHash = toolName && args && typeof args === 'object' && !Array.isArray(args) ? hashAntigravityArgs(args) : undefined;
-  const denialArgsHash = argsHash ?? (toolName && args === undefined ? hashAntigravityArgs({}) : undefined);
+  const argsHash = toolName
+    ? (args && typeof args === 'object' && !Array.isArray(args)
+      ? hashAntigravityArgs(args)
+      : (args === undefined || args === null ? hashAntigravityArgs({}) : undefined))
+    : undefined;
   const effectiveSessionFallback = allowSessionFallback ?? !SESSION_FALLBACK_DISALLOWED_TOOLS.has(toolName);
 
   // Priority 2: Hook correlation store (only when explicitly configured as Antigravity client or LS env present)
@@ -1084,42 +1092,38 @@ export async function resolveAntigravityCaller({
   if (!conversationId && toolCallId && (allowHookStore || env.ANTIGRAVITY_CONVERSATION_ID)) {
     const ptuEntries = callerEntriesAtReceipt(stateDir, signal, now, receivedAt, false)
       .filter(entry => entry.kind === 'ptu');
-    if (allowHookStore) {
-      const exactResult = matchExactToolCallId(ptuEntries, toolCallId, toolName, true);
-      if (exactResult.matched) {
-        assertHookMatchesEnvId(env, exactResult.matched.conversationId);
+    const exactResult = matchExactToolCallId(ptuEntries, toolCallId, toolName, true);
+    if (exactResult.matched) {
+      assertHookMatchesEnvId(env, exactResult.matched.conversationId);
+      if (allowHookStore) {
         conversationId = exactResult.matched.conversationId;
         source = 'hook';
-      } else if (exactResult.consumedByRace) {
-        exactToolCallConsumedByRace = true;
-      }
-    } else {
-      const matches = exactToolMatches(ptuEntries, toolCallId, toolName);
-      const distinct = [...new Set(matches.map(entry => entry.conversationId))];
-      if (distinct.length > 1) {
-        throw failure('Conflicting Antigravity conversations matched this tool call ID.', 'caller_unverified', { application: 'antigravity' });
-      }
-      if (distinct.length === 1) {
-        const matchedId = validateConversationOwner(distinct[0]);
-        assertHookMatchesEnvId(env, matchedId);
-        for (const candidate of matches) {
-          if (claimPtuFile(candidate.filePath)) break;
-        }
+      } else {
         exactToolCallVerifiedForEnv = true;
       }
+    } else if (exactResult.consumedByRace) {
+      exactToolCallConsumedByRace = true;
     }
   }
 
-  if (!conversationId && !exactToolCallConsumedByRace && !exactToolCallVerifiedForEnv && consumeMatchingDeniedCall({
+  if (!conversationId && !exactToolCallVerifiedForEnv && consumeMatchingDeniedCall({
     stateDir,
     toolCallId,
     toolName,
-    argsHash: denialArgsHash,
+    argsHash,
     now,
     receivedAt,
     signal,
   })) {
     throw subagentDenied();
+  }
+
+  if (exactToolCallConsumedByRace) {
+    throw failure(
+      'This Antigravity tool call ID was already consumed by a concurrent call; caller identity could not be verified.',
+      'caller_unverified',
+      { application: 'antigravity' },
+    );
   }
 
   if (source === 'meta' && allowHookStore) {

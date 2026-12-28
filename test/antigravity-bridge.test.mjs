@@ -4591,3 +4591,151 @@ test('R6 P2-4: resolveHookStateDir preserves pinned state dir on Windows when du
   );
   assert.equal(lookupAntigravityCaller({ stateDir: overrideDir, allowSessionFallback: true })?.conversationId, 'ag-win-override-1');
 });
+
+test('R6v2 P1-1 / P1-2 / P2-1 / P2-2: denial claim-race fails closed, exact toolCallId claim-race never falls through to env/unidentified, args null/undefined hash symmetrically, and >256-char toolCallId normalizes consistently', async t => {
+  // 1. R6v2 P1-1: Concurrent denial claim exhaustion fails closed with caller_unverified (no unidentified: true, no ses-*/env impersonation).
+  {
+    const fixture = await nativeFixture(t);
+    const now = Date.now();
+    const args = { app: 'claude' };
+    const argsHash = hashAntigravityArgs(args);
+    recordAntigravityCaller({ stateDir: fixture.stateDir, conversationId: 'conv-main-p1', event: 'SessionStart', now });
+    recordDeniedAntigravityCall({ stateDir: fixture.stateDir, toolName: 'list_conversations', argsHash, now: now + 1 });
+
+    // Simulate a concurrent winner claiming denied-*.json right before claimPtuFile's fs.renameSync runs.
+    const origRename = fs.renameSync;
+    const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (path.basename(String(from)).startsWith('denied-')) {
+        fs.unlinkSync(from);
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return origRename(from, to);
+    });
+    try {
+      await assert.rejects(
+        resolveAntigravityCaller({
+          stateDir: fixture.stateDir,
+          env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-main-p1' },
+          toolName: 'list_conversations',
+          args,
+          now: now + 5,
+        }),
+        err => err.reason === 'caller_unverified' && err.unidentified !== true,
+      );
+    } finally { mock.mock.restore(); }
+  }
+
+  // 2. R6v2 P1-2: Exact toolCallId claim race (both allowHookStore=true and env-only) runs denial check and never falls through to env or unidentified:true.
+  for (const [label, env, withDenial] of [
+    ['allowHookStore + env + no denial', { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-main-p2' }, false],
+    ['env-only + denial', { ANTIGRAVITY_CONVERSATION_ID: 'conv-main-p2' }, true],
+    ['allowHookStore + no env + no denial', { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' }, false],
+  ]) {
+    const fixture = await nativeFixture(t);
+    const now = Date.now();
+    const args = { app: 'claude', target_id: 'c1', message: 'race-check' };
+    const argsHash = hashAntigravityArgs(args);
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'conv-main-p2',
+      toolCallId: 'tc-race-1',
+      toolName: 'send',
+      argsHash,
+      event: 'PreToolUse',
+      now,
+    });
+    if (withDenial) {
+      recordDeniedAntigravityCall({ stateDir: fixture.stateDir, toolName: 'send', argsHash, now: now + 1 });
+    }
+    const origRename = fs.renameSync;
+    const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (path.basename(String(from)).startsWith('ptu-')) {
+        fs.unlinkSync(from);
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return origRename(from, to);
+    });
+    try {
+      await assert.rejects(
+        resolveAntigravityCaller({
+          stateDir: fixture.stateDir,
+          metadata: { 'antigravity.google/tool_call_id': 'tc-race-1' },
+          env,
+          toolName: 'send',
+          args,
+          now: now + 5,
+        }),
+        err => (withDenial ? err.reason === 'access_denied' : err.reason === 'caller_unverified') && err.unidentified !== true,
+        `expected fail-closed on exact toolCallId race (${label})`,
+      );
+    } finally { mock.mock.restore(); }
+  }
+
+  // 3. R6v2 P2-1: args === null and args === undefined hash identically to {} for both denial matching and main ptu-*.json matching.
+  {
+    const fixture = await nativeFixture(t);
+    const now = Date.now();
+    const emptyHash = hashAntigravityArgs({});
+    recordAntigravityCaller({ stateDir: fixture.stateDir, conversationId: 'conv-main-null', event: 'SessionStart', now });
+    recordDeniedAntigravityCall({ stateDir: fixture.stateDir, toolName: 'bridge_doctor', argsHash: emptyHash, now: now + 1 });
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-main-null' },
+        toolName: 'bridge_doctor',
+        args: null,
+        now: now + 5,
+      }),
+      err => err.reason === 'access_denied',
+      'subagent args:null must match empty-object denial hash',
+    );
+
+    // Main call with args:undefined consumes its {} ptu-*.json cleanly on list_deliveries.
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'conv-main-undef',
+      toolName: 'list_deliveries',
+      argsHash: emptyHash,
+      event: 'PreToolUse',
+      now: now + 10,
+    });
+    const resolved = await resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+      toolName: 'list_deliveries',
+      args: undefined,
+      now: now + 15,
+    });
+    assert.equal(resolved.conversationId, 'conv-main-undef');
+    assert.equal(resolved.source, 'hook');
+    const remainingPtu = fs.readdirSync(path.join(fixture.stateDir, 'antigravity-callers')).filter(name => name.startsWith('ptu-'));
+    assert.deepEqual(remainingPtu, []);
+  }
+
+  // 4. R6v2 P2-2: >256-char toolCallId normalizes consistently across recordDeniedAntigravityCall, metaToolCallId, and lookup.
+  {
+    const fixture = await nativeFixture(t);
+    const now = Date.now();
+    const longId = `tc-${'x'.repeat(300)}`;
+    recordAntigravityCaller({ stateDir: fixture.stateDir, conversationId: 'conv-main-long', event: 'SessionStart', now });
+    recordDeniedAntigravityCall({
+      stateDir: fixture.stateDir,
+      toolCallId: longId,
+      toolName: 'bridge_doctor',
+      argsHash: hashAntigravityArgs({}),
+      now: now + 1,
+    });
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: { 'antigravity.google/tool_call_id': longId },
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'conv-main-long' },
+        toolName: 'bridge_doctor',
+        args: {},
+        now: now + 5,
+      }),
+      err => err.reason === 'access_denied',
+      '>256-char toolCallId must match truncated denied-*.json record',
+    );
+  }
+});

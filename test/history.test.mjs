@@ -418,3 +418,105 @@ test('CA03: the unchanged first page and v1 continuation use civil order, indepe
   assert.deepEqual((await page({cursor:legacy.next_cursor,historyOrder:'commit',limit:5})).messages.map(r=>r.id),['a','b','c']);
   assert.deepEqual((await page({cursor:commit.next_cursor,limit:5})).messages.map(r=>r.id),['a','c','d']);
 });
+
+test('R9 [C6 P2-4]: root directory change or access loss mid-project-scan aborts scanNative immediately with only a root warning', async t => {
+  // 1. Root directory replaced/removed during project scan aborts immediately without looping remaining projects or emitting project warning.
+  {
+    const fixture = await nativeFixture(t);
+    const projectsDir = path.join(fixture.root, 'projects-r9-root-gone');
+    const outsideDir = path.join(fixture.root, 'outside-r9-root');
+    fs.mkdirSync(projectsDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    for (let i = 0; i < 12; i++) {
+      writeHistory(path.join(projectsDir, `proj-${String(i).padStart(2, '0')}`), randomUUID(), [
+        { type: 'custom-title', customTitle: `Title ${i}`, cwd: fixture.cwd },
+      ]);
+    }
+
+    let rootSwapped = false;
+    const openedProjects = [];
+    const origOpendir = fsPromises.opendir;
+    const mock = t.mock.method(fsPromises, 'opendir', async (directory, ...args) => {
+      if (directory !== projectsDir) {
+        openedProjects.push(path.basename(directory));
+        if (!rootSwapped) {
+          rootSwapped = true;
+          fs.renameSync(projectsDir, path.join(fixture.root, 'original-r9-root'));
+          fs.symlinkSync(outsideDir, projectsDir, process.platform === 'win32' ? 'junction' : 'dir');
+        }
+      }
+      return origOpendir.call(fsPromises, directory, ...args);
+    });
+    try {
+      const result = await listClaudeConversations({
+        projectsDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-r9-root',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.equal(rootSwapped, true);
+      assert.deepEqual(result.conversations, []);
+      assert.ok(result.warnings.includes('The Claude project metadata directory changed during the read; native metadata was skipped. Refresh to retry.'));
+      assert.equal(
+        result.warnings.some(w => /Some Claude project metadata directories/.test(w)),
+        false,
+        `changed root must not emit spurious project warning; got ${JSON.stringify(result.warnings)}`,
+      );
+      assert.ok(openedProjects.length <= 4, `scanNative must abort after first window instead of looping remaining projects, opened ${openedProjects.length}`);
+    } finally {
+      mock.mock.restore();
+    }
+  }
+
+  // 2. Root directory becoming unreadable (EACCES) mid-project-scan also aborts immediately with only a root warning.
+  {
+    const fixture = await nativeFixture(t);
+    const projectsDir = path.join(fixture.root, 'projects-r9-root-eacces');
+    fs.mkdirSync(projectsDir, { recursive: true });
+    for (let i = 0; i < 12; i++) {
+      writeHistory(path.join(projectsDir, `proj-${String(i).padStart(2, '0')}`), randomUUID(), [
+        { type: 'custom-title', customTitle: `Title ${i}`, cwd: fixture.cwd },
+      ]);
+    }
+
+    let rootDenied = false;
+    const openedProjects = [];
+    const origOpendir = fsPromises.opendir;
+    const origLstat = fsPromises.lstat;
+    const opendirMock = t.mock.method(fsPromises, 'opendir', async (directory, ...args) => {
+      if (directory !== projectsDir) {
+        openedProjects.push(path.basename(directory));
+        rootDenied = true;
+      }
+      return origOpendir.call(fsPromises, directory, ...args);
+    });
+    const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...args) => {
+      if (rootDenied && String(target) === projectsDir) {
+        throw Object.assign(new Error('root access denied'), { code: 'EACCES' });
+      }
+      return origLstat.call(fsPromises, target, ...args);
+    });
+    try {
+      const result = await listClaudeConversations({
+        projectsDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-r9-eacces',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.equal(rootDenied, true);
+      assert.deepEqual(result.conversations, []);
+      assert.ok(result.warnings.includes('The Claude project metadata directory could not be verified; native metadata was skipped. Check read access, then retry.'));
+      assert.equal(
+        result.warnings.some(w => /Some Claude project metadata directories/.test(w)),
+        false,
+        `unreadable root must not emit spurious project warning; got ${JSON.stringify(result.warnings)}`,
+      );
+      assert.ok(openedProjects.length <= 4, `scanNative must abort on unreadable root, opened ${openedProjects.length}`);
+    } finally {
+      lstatMock.mock.restore();
+      opendirMock.mock.restore();
+    }
+  }
+});

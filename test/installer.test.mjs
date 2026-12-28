@@ -1501,3 +1501,228 @@ test('R8 C10 P2-4: writeTemporaryNoFollow uses bigint stats to detect inode mism
   assert.equal(sawBigIntLstat, true, 'writeTemporaryNoFollow must pass { bigint: true } to lstatSync');
   assert.equal(fs.existsSync(target), false);
 });
+
+test('R9 C10 P1-1: grantClaudeSendPermission rolls back settings.json on post-publish failure and wraps rollback failure naming Claude settings.json', t => {
+  // 1. Existing settings.json: settings.json publishes, then backup rename throws -> restores exact original bytes and rethrows original error.
+  {
+    const { homeDir } = fixture(t);
+    const settingsPath = path.join(homeDir, '.claude', 'settings.json');
+    const original = `${JSON.stringify({ permissions: { allow: ['Read'] }, model: 'keep' }, null, 4)}\r\n`;
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+    fs.writeFileSync(settingsPath, original);
+
+    const origRename = fs.renameSync;
+    let backupRenameFailed = false;
+    fs.renameSync = (from, to) => {
+      if (path.basename(String(to)) === 'settings.json.previous') {
+        backupRenameFailed = true;
+        throw Object.assign(new Error('simulated backup rename failure'), { code: 'EIO' });
+      }
+      return origRename(from, to);
+    };
+    try {
+      assert.throws(
+        () => grantClaudeSendPermission({ homeDir, env: {} }),
+        err => err?.code === 'EIO',
+      );
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(backupRenameFailed, true);
+    assert.equal(fs.readFileSync(settingsPath, 'utf8'), original, 'settings.json must be rolled back to exact original bytes');
+  }
+
+  // 2. Absent settings.json: linkSync throws post-publish after inode landed -> rollback retries EBUSY unlink and removes settings.json.
+  {
+    const { homeDir } = fixture(t);
+    const settingsPath = path.join(homeDir, '.claude', 'settings.json');
+    const origLink = fs.linkSync;
+    const origUnlink = fs.unlinkSync;
+    let linkInjected = false;
+    let unlinkAttempts = 0;
+
+    fs.linkSync = (from, to) => {
+      origLink(from, to);
+      if (path.resolve(String(to)) === path.resolve(settingsPath)) {
+        linkInjected = true;
+        throw Object.assign(new Error('post-publish link EBUSY'), { code: 'EBUSY' });
+      }
+    };
+    fs.unlinkSync = target => {
+      if (path.resolve(String(target)) === path.resolve(settingsPath)) {
+        unlinkAttempts++;
+        if (unlinkAttempts === 1) throw Object.assign(new Error('transient rollback unlink EBUSY'), { code: 'EBUSY' });
+      }
+      return origUnlink(target);
+    };
+    try {
+      assert.throws(
+        () => grantClaudeSendPermission({ homeDir, env: {}, liveUpgrade: { enabled: true, fileTimeoutMs: 500 } }),
+        err => err?.code === 'EBUSY' && err.message === 'post-publish link EBUSY',
+      );
+    } finally {
+      fs.linkSync = origLink;
+      fs.unlinkSync = origUnlink;
+    }
+    assert.equal(linkInjected, true);
+    assert.equal(unlinkAttempts, 2, 'rollback unlinkSync must retry transient sharing lock');
+    assert.equal(fs.existsSync(settingsPath), false, 'newly created settings.json must be removed on post-publish rollback');
+  }
+
+  // 3. Rollback failure (external modification after publish) wraps error in InstallerError naming Claude settings.json and preserves external edit.
+  {
+    const { homeDir } = fixture(t);
+    const settingsPath = path.join(homeDir, '.claude', 'settings.json');
+    const original = '{"permissions":{"allow":["Read"]}}\n';
+    const externalEdit = '{"permissions":{"allow":["Read"],"deny":["Bash"]}}\n';
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+    fs.writeFileSync(settingsPath, original);
+
+    const origRename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (path.basename(String(to)) === 'settings.json.previous') {
+        fs.writeFileSync(settingsPath, externalEdit);
+        throw Object.assign(new Error('simulated backup rename failure'), { code: 'EIO' });
+      }
+      return origRename(from, to);
+    };
+    try {
+      assert.throws(
+        () => grantClaudeSendPermission({ homeDir, env: {} }),
+        /Claude settings\.json.*changed externally/i,
+      );
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(fs.readFileSync(settingsPath, 'utf8'), externalEdit, 'external settings edit must be preserved');
+  }
+});
+
+test('R9 C10 P1-2, P2-1, P2-2: privateBackupFolder marker failure cleanup, writeTextAtomic finally retry, undoCatalog unlink retry, and prepareInstallation cleanup error non-masking', t => {
+  // 1. privateBackupFolder removes empty newly created backup dir if marker write fails so future installs are not wedged.
+  {
+    const { homeDir } = fixture(t);
+    const target = path.join(homeDir, 'marker-fail', 'settings.json');
+    const backupDir = path.join(path.dirname(target), '.multi-agent-bridge-backups');
+    const markerPath = path.join(backupDir, '.bridge-installed');
+    const origWrite = fs.writeFileSync;
+    let failedOnce = false;
+
+    fs.writeFileSync = (file, ...args) => {
+      if (!failedOnce && path.resolve(String(file)) === path.resolve(markerPath)) {
+        failedOnce = true;
+        throw Object.assign(new Error('simulated marker write EIO'), { code: 'EIO' });
+      }
+      return origWrite(file, ...args);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { ok: true }, { expectedPrevious: null }),
+        err => err?.code === 'EIO',
+      );
+    } finally {
+      fs.writeFileSync = origWrite;
+    }
+    assert.equal(failedOnce, true);
+    assert.equal(fs.existsSync(backupDir), false, 'unmarked newly created backup dir must be removed on marker write failure');
+    writeJsonAtomic(target, { ok: true }, { expectedPrevious: null });
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { ok: true });
+  }
+
+  // 2. writeTextAtomic finally retries transient EBUSY when unlinking temporary staging file.
+  {
+    const { homeDir } = fixture(t);
+    const target = path.join(homeDir, 'finally-unlink-retry', 'config.json');
+    const backupDir = path.join(path.dirname(target), '.multi-agent-bridge-backups');
+    const origUnlink = fs.unlinkSync;
+    let tmpUnlinkAttempts = 0;
+
+    fs.unlinkSync = file => {
+      const name = path.basename(String(file));
+      if (name.startsWith('config.json.tmp-') && !name.endsWith('.prev')) {
+        tmpUnlinkAttempts++;
+        if (tmpUnlinkAttempts <= 2) throw Object.assign(new Error('transient AV lock on tmp'), { code: 'EBUSY' });
+      }
+      return origUnlink(file);
+    };
+    try {
+      writeJsonAtomic(target, { retried: true }, { expectedPrevious: null, retryOptions: { enabled: true, timeoutMs: 2000 } });
+    } finally {
+      fs.unlinkSync = origUnlink;
+    }
+    assert.equal(tmpUnlinkAttempts, 3, 'writeTextAtomic finally must retry transient EBUSY unlinks');
+    assert.deepEqual(fs.readdirSync(backupDir), ['.bridge-installed'], 'no stale .tmp-* file may remain');
+  }
+
+  // 3. undoCatalog retries transient EBUSY on fs.unlinkSync(marketplacePath) when priorCatalog === null.
+  {
+    const { homeDir, marketplacePath } = fixture(t);
+    const prepared = prepareInstallation({
+      sourceRoot: root,
+      homeDir,
+      env: {},
+      codex: true,
+      claude: false,
+      log() {},
+      liveUpgrade: { enabled: true, fileTimeoutMs: 500 },
+    });
+    assert.equal(fs.existsSync(marketplacePath), true);
+    const origUnlink = fs.unlinkSync;
+    let unlinkAttempts = 0;
+    fs.unlinkSync = file => {
+      if (path.resolve(String(file)) === path.resolve(marketplacePath)) {
+        unlinkAttempts++;
+        if (unlinkAttempts === 1) throw Object.assign(new Error('transient marketplace unlink EBUSY'), { code: 'EBUSY' });
+      }
+      return origUnlink(file);
+    };
+    try {
+      prepared.undo();
+    } finally {
+      fs.unlinkSync = origUnlink;
+    }
+    assert.equal(unlinkAttempts, 2, 'undoCatalog must retry transient EBUSY on marketplacePath unlink');
+    assert.equal(fs.existsSync(marketplacePath), false);
+  }
+
+  // 4. prepareInstallation cleanup EBUSY on temporary stage does NOT mask original staging error.
+  {
+    const { homeDir } = fixture(t);
+    const pluginsDir = path.join(homeDir, 'plugins');
+    const origRename = fs.renameSync;
+    const origRm = fs.rmSync;
+    let rmBlocked = false;
+
+    fs.renameSync = (from, to) => {
+      if (path.basename(String(from)).startsWith(`.${PLUGIN_NAME}.stage-`) && path.dirname(String(to)) === pluginsDir) {
+        throw Object.assign(new Error('original primary stage publish EIO'), { code: 'EIO' });
+      }
+      return origRename(from, to);
+    };
+    fs.rmSync = (target, opts) => {
+      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        rmBlocked = true;
+        throw Object.assign(new Error('cleanup EBUSY must not mask original error'), { code: 'EBUSY' });
+      }
+      return origRm(target, opts);
+    };
+    try {
+      assert.throws(
+        () => prepareInstallation({
+          sourceRoot: root,
+          homeDir,
+          env: {},
+          codex: false,
+          claude: true,
+          log() {},
+          liveUpgrade: { enabled: true, fileTimeoutMs: 50 },
+        }),
+        err => err?.code === 'EIO' && err.message === 'original primary stage publish EIO',
+      );
+    } finally {
+      fs.renameSync = origRename;
+      fs.rmSync = origRm;
+    }
+    assert.equal(rmBlocked, true, 'finally must attempt removeTemporaryStage without masking staging failure');
+  }
+});

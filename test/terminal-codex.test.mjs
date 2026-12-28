@@ -1300,3 +1300,185 @@ test('R8 C4-P2-3: missing configured MULTI_AGENT_BRIDGE_CODEX_BIN (any case on W
   assert.deepEqual(cleanRes.warnings, []);
   assert.deepEqual(cleanRes[DIAG_LIST_COUNTS], { warnings: 0, issues: 0 });
 });
+
+test('R9 C3-P2-4: resolveTerminalTarget clears stale held.connection across retries/fallbacks and terminalPlan guards held.closed on kept proxy', async t => {
+  const fixture = await nativeFixture(t);
+  const threadId = randomUUID();
+
+  function wsTextFrame(obj) {
+    const b = Buffer.from(JSON.stringify(obj));
+    const h = b.length < 126 ? Buffer.from([0x81, b.length]) : Buffer.from([0x81, 126, b.length >> 8, b.length & 255]);
+    return Buffer.concat([h, b]);
+  }
+
+  let spawnCount = 0;
+  const spawnedChildren = [];
+  let onThreadReadBehavior = () => {};
+  const origSpawn = childProcess.spawn;
+  const mockSpawn = t.mock.method(childProcess, 'spawn', (cmd, args, opts) => {
+    if (cmd !== 'mock-r9-held') return origSpawn(cmd, args, opts);
+    spawnCount++;
+    const idx = spawnCount;
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.closed = false;
+    child.kill = () => {
+      child.closed = true;
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      queueMicrotask(() => child.emit('close', 0, 'SIGTERM'));
+      return true;
+    };
+    spawnedChildren.push(child);
+    const decoder = new FrameDecoder({ upgraded: true, clientFrames: true });
+    let buf = Buffer.alloc(0);
+    let upgraded = false;
+    child.stdin.on('data', chunk => {
+      let data = chunk;
+      if (!upgraded) {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        upgraded = true;
+        const key = /Sec-WebSocket-Key: (.+)\r\n/i.exec(buf.subarray(0, end).toString('latin1'))[1].trim();
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+        data = buf.subarray(end + 4);
+        if (!data.length) return;
+      }
+      for (const ev of decoder.push(data)) {
+        if (ev.type !== 'text') continue;
+        const req = JSON.parse(ev.text);
+        if (req.method === 'initialize') {
+          child.stdout.write(wsTextFrame({ id: req.id, result: { userAgent: 'r9-held' } }));
+        } else if (req.method === 'thread/read') {
+          onThreadReadBehavior(idx, req, child, wsTextFrame);
+        } else if (req.method === 'turn/start') {
+          child.stdout.write(wsTextFrame({ id: req.id, result: { turn: { id: 'turn-r9' } } }));
+        }
+      }
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mockSpawn.mock.restore(); syncBuiltinESMExports(); });
+
+  // 1. Stale held.connection retained on attempt 1 (when attempt 1 expires right after keep) is closed at start of attempt 2 / before returning queueRoute.
+  let readCalls = 0;
+  let fakeNow = 10_000;
+  t.mock.method(performance, 'now', () => fakeNow);
+  const queue = await fakeQueue(t, { mode: 'ok' });
+  onThreadReadBehavior = (_idx, req, child, frame) => {
+    readCalls++;
+    if (readCalls === 1) {
+      // Return loaded thread so keep() sets held.connection, then advance clock past attempt deadline so inquire retries attempt 2.
+      child.stdout.write(frame({ id: req.id, result: { thread: { id: threadId, status: { type: 'idle' } } } }));
+      // Advance clock right after keep runs (on microtask after readTerminalThread resolves).
+      queueMicrotask(() => { fakeNow += 20_000; });
+    } else {
+      // Attempt 2 sees notLoaded -> returns queueRoute: true.
+      child.stdout.write(frame({ id: req.id, result: { thread: { id: threadId, status: { type: 'notLoaded' } } } }));
+    }
+  };
+  const queuedResult = await codexProvider.deliver({
+    target: { transport: 'terminal' },
+    route: { from: { kind: 'opencode', id: 'sender' }, to: { id: threadId } },
+    who: { kind: 'opencode' },
+    messageId: 'm-r9-stale-held',
+    message: 'hello',
+    config: {
+      stateDir: fixture.stateDir,
+      env: { MULTI_AGENT_BRIDGE_DAEMON: '' },
+      daemon: { command: 'mock-r9-held', args: [], timeoutMs: 1_000 },
+      queue: queue.queue,
+    },
+  });
+  assert.equal(queuedResult.method, 'queue');
+  assert.ok(spawnedChildren.length >= 2, 'expected retry on attempt 2');
+  assert.equal(spawnedChildren[0].closed, true, 'attempt 1 stale held.connection must be closed on retry / before queueRoute');
+  assert.equal(spawnedChildren[1].closed, true, 'attempt 2 connection must be closed');
+
+  // 2. terminalPlan held.closed race on the kept branch: aborting right as kept thread/read resolves closes kept and never leaks it.
+  t.mock.restoreAll();
+  const mockSpawn2 = t.mock.method(childProcess, 'spawn', (cmd, args, opts) => {
+    if (cmd !== 'mock-r9-held') return origSpawn(cmd, args, opts);
+    spawnCount++;
+    const idx = spawnCount;
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.closed = false;
+    child.kill = () => {
+      child.closed = true;
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      queueMicrotask(() => child.emit('close', 0, 'SIGTERM'));
+      return true;
+    };
+    spawnedChildren.push(child);
+    const decoder = new FrameDecoder({ upgraded: true, clientFrames: true });
+    let buf = Buffer.alloc(0);
+    let upgraded = false;
+    child.stdin.on('data', chunk => {
+      let data = chunk;
+      if (!upgraded) {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        upgraded = true;
+        const key = /Sec-WebSocket-Key: (.+)\r\n/i.exec(buf.subarray(0, end).toString('latin1'))[1].trim();
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+        data = buf.subarray(end + 4);
+        if (!data.length) return;
+      }
+      for (const ev of decoder.push(data)) {
+        if (ev.type !== 'text') continue;
+        const req = JSON.parse(ev.text);
+        if (req.method === 'initialize') {
+          child.stdout.write(wsTextFrame({ id: req.id, result: { userAgent: 'r9-held' } }));
+        } else if (req.method === 'thread/read') {
+          onThreadReadBehavior(idx, req, child, wsTextFrame);
+        }
+      }
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mockSpawn2.mock.restore(); syncBuiltinESMExports(); });
+
+  spawnedChildren.length = 0;
+  let planReads = 0;
+  const ac = new AbortController();
+  onThreadReadBehavior = (_idx, req, child, frame) => {
+    planReads++;
+    child.stdout.write(frame({ id: req.id, result: { thread: { id: threadId, status: { type: 'idle' } } } }));
+    if (planReads === 2) {
+      // Abort right when terminalPlan's kept thread/read responds so deliver()'s finally sets held.closed = true.
+      ac.abort();
+    }
+  };
+  await assert.rejects(
+    codexProvider.deliver({
+      target: { transport: 'auto' },
+      route: { from: { kind: 'opencode', id: 'sender' }, to: { id: threadId } },
+      who: { kind: 'opencode' },
+      messageId: 'm-r9-kept-closed',
+      message: 'hello',
+      signal: ac.signal,
+      config: {
+        stateDir: fixture.stateDir,
+        env: { MULTI_AGENT_BRIDGE_DAEMON: '' },
+        daemon: { command: 'mock-r9-held', args: [] },
+      },
+    }),
+    err => err.name === 'AbortError' || err.code === 'ABORT_ERR',
+  );
+  assert.equal(spawnedChildren.length, 1);
+  assert.equal(spawnedChildren[0].closed, true, 'kept proxy must be closed even on terminalPlan abort race');
+});

@@ -6,11 +6,13 @@ import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
+  clearAntigravityHostLsExited,
   computeLsKey,
   findLiveAntigravityHostForLs,
   getAntigravityConversation,
@@ -4724,5 +4726,320 @@ test('R8-7 & R8-9: host server raises TLS/header timeouts, pre-write HTTP 408 ma
     } finally {
       poisonLookup.mock.restore();
     }
+  }
+});
+
+test('R9 C1 P1-1 / P2-1 / P2-2 / P2-3: sidecar stdin error guard, unlink sharing retry, busy-LS dedup, and coalescedList retry', async t => {
+  const fixture = await nativeFixture(t);
+  const csrfToken = `csrf-r9-c1-${crypto.randomUUID()}`;
+  const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version.split('+')[0];
+
+  // 1. C1 P1-1: Broken stdin error emitted during await host.close() never crashes sidecar before removing
+  //    antigravity-host.json; shutdown() pauses/unrefs stdin immediately; error guard detaches after setImmediate.
+  {
+    const dir = path.join(fixture.root, 'r9-p1-1-stdin');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const hostFile = path.join(dir, 'antigravity-host.json');
+    const ls = await mockLsServer(t, { csrfToken, conversations: new Map() });
+    const stdin = new PassThrough();
+    const stderr = new PassThrough();
+    let pauseCalls = 0;
+    let unrefCalls = 0;
+    let pausedBeforeUnlink = false;
+    let unrefdBeforeUnlink = false;
+    const origPause = stdin.pause.bind(stdin);
+    stdin.pause = () => { pauseCalls++; return origPause(); };
+    stdin.unref = () => { unrefCalls++; return stdin; };
+
+    const sidecarDone = runAntigravityHostSidecar({
+      env: { MULTI_AGENT_BRIDGE_STATE_DIR: dir, ANTIGRAVITY_LS_ADDRESS: ls.lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken },
+      argv: ['--exit-on-stdin-close'],
+      stdin,
+      stderr,
+      livenessIntervalMs: 0,
+    });
+    const waitUp = Date.now() + 5_000;
+    while (!fs.existsSync(hostFile) && Date.now() < waitUp) await delay(20);
+    assert.equal(fs.existsSync(hostFile), true);
+
+    // Emit an async stdin pipe error during host.close()'s unlinkSync of antigravity-host.json!
+    const origUnlink = fs.unlinkSync;
+    let injectedStdinError = false;
+    const mockUnlink = t.mock.method(fs, 'unlinkSync', (target, ...rest) => {
+      if (path.resolve(String(target)) === path.resolve(hostFile) && !injectedStdinError) {
+        injectedStdinError = true;
+        pausedBeforeUnlink = pauseCalls > 0;
+        unrefdBeforeUnlink = unrefCalls > 0;
+        stdin.emit('error', Object.assign(new Error('broken pipe during host.close'), { code: 'EPIPE' }));
+      }
+      return origUnlink(target, ...rest);
+    });
+    try {
+      stdin.end();
+      const exitCode = await sidecarDone;
+      assert.equal(exitCode, 0, 'sidecar must exit 0 cleanly despite stdin error during host.close()');
+      // Even a nextTick error right after return is absorbed before setImmediate detaches the guard.
+      stdin.emit('error', Object.assign(new Error('late EPIPE'), { code: 'EPIPE' }));
+    } finally {
+      mockUnlink.mock.restore();
+    }
+    assert.equal(injectedStdinError, true, 'expected stdin error injection during host.close()');
+    assert.equal(pausedBeforeUnlink, true, 'shutdown() must call stdin.pause() before host.close() finishes');
+    assert.equal(unrefdBeforeUnlink, true, 'shutdown() must call stdin.unref() before host.close() finishes');
+    assert.equal(fs.existsSync(hostFile), false, 'antigravity-host.json must be removed even if stdin errors during close()');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(stdin.listenerCount('error'), 0, 'ignoreStdinError must detach on setImmediate after sidecar return');
+  }
+
+  // 2. C1 P2-1: unlinkWithSharingRetry retries transient Windows sharing errors in close() and clearAntigravityHostLsExited(),
+  //    and ignores ENOENT cleanly on all platforms.
+  {
+    const dir = path.join(fixture.root, 'r9-p2-1-unlink');
+    const ls = await mockLsServer(t, { csrfToken, conversations: new Map() });
+    const host = await startAntigravityHostServer({ stateDir: dir, lsAddress: ls.lsAddress, csrfToken, env: {} });
+    const hostFile = path.join(dir, 'antigravity-host.json');
+    const callersDir = path.join(dir, 'antigravity-callers');
+    const lsExitedFile = path.join(callersDir, 'ls-exited.json');
+    fs.mkdirSync(callersDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(lsExitedFile, JSON.stringify({ schemaVersion: 1, exitedAt: Date.now(), reason: 'ls_unreachable' }));
+
+    const origUnlink = fs.unlinkSync;
+    let hostUnlinkAttempts = 0;
+    let exitedUnlinkAttempts = 0;
+    const mockUnlink = t.mock.method(fs, 'unlinkSync', (target, ...rest) => {
+      const resolved = path.resolve(String(target));
+      if (process.platform === 'win32' && resolved === path.resolve(lsExitedFile)) {
+        exitedUnlinkAttempts++;
+        if (exitedUnlinkAttempts <= 2) throw Object.assign(new Error('sharing lock'), { code: 'EBUSY' });
+      }
+      if (process.platform === 'win32' && resolved === path.resolve(hostFile)) {
+        hostUnlinkAttempts++;
+        if (hostUnlinkAttempts <= 2) throw Object.assign(new Error('sharing lock'), { code: 'EPERM' });
+      }
+      return origUnlink(target, ...rest);
+    });
+    try {
+      clearAntigravityHostLsExited(dir);
+      assert.equal(fs.existsSync(lsExitedFile), false, 'clearAntigravityHostLsExited must remove ls-exited.json after transient sharing errors');
+      if (process.platform === 'win32') {
+        assert.equal(exitedUnlinkAttempts, 3, 'clearAntigravityHostLsExited must retry EBUSY until unlink succeeds');
+      }
+      // Calling again when ENOENT is a clean no-op.
+      assert.doesNotThrow(() => clearAntigravityHostLsExited(dir));
+      await host.close();
+      assert.equal(fs.existsSync(hostFile), false, 'close() must remove antigravity-host.json after transient sharing errors');
+      if (process.platform === 'win32') {
+        assert.equal(hostUnlinkAttempts, 3, 'close() must retry EPERM until antigravity-host.json unlink succeeds');
+      }
+    } finally {
+      mockUnlink.mock.restore();
+    }
+  }
+
+  // 3. C1 P2-2: findLiveAntigravityHostForLs treats authenticated callerRoles:true same-lsKey host reporting
+  //    transient LS timeout (lsReason: 'route_unverified') as live for dedup, while superseding other lsReasons & legacy hosts.
+  {
+    const dirBusy = path.join(fixture.root, 'r9-p2-2-busy');
+    await registerTestHost(t, {
+      stateDir: dirBusy,
+      lsAddress: '127.0.0.1:45571',
+      csrfToken,
+      respond(req, res) {
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, callerRoles: true, lsReachable: false, lsReason: 'route_unverified', version }));
+        });
+      },
+    });
+    const busyRec = JSON.parse(fs.readFileSync(path.join(dirBusy, 'antigravity-host.json'), 'utf8'));
+    const foundBusy = await findLiveAntigravityHostForLs({ stateDir: dirBusy, lsAddress: '127.0.0.1:45571', csrfToken });
+    assert.ok(foundBusy && foundBusy.generation === busyRec.generation, 'callerRoles:true host with lsReason=route_unverified must be deduplicated as live');
+
+    const dirDead = path.join(fixture.root, 'r9-p2-2-unavail');
+    await registerTestHost(t, {
+      stateDir: dirDead,
+      lsAddress: '127.0.0.1:45572',
+      csrfToken,
+      respond(req, res) {
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, callerRoles: true, lsReachable: false, lsReason: 'route_unavailable', version }));
+        });
+      },
+    });
+    assert.equal(
+      await findLiveAntigravityHostForLs({ stateDir: dirDead, lsAddress: '127.0.0.1:45572', csrfToken }),
+      null,
+      'lsReason=route_unavailable must still be superseded',
+    );
+
+    const dirLegacy = path.join(fixture.root, 'r9-p2-2-legacy');
+    await registerTestHost(t, {
+      stateDir: dirLegacy,
+      lsAddress: '127.0.0.1:45573',
+      csrfToken,
+      respond(req, res) {
+        req.resume();
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, lsReachable: false, lsReason: 'route_unverified', version }));
+        });
+      },
+    });
+    assert.equal(
+      await findLiveAntigravityHostForLs({ stateDir: dirLegacy, lsAddress: '127.0.0.1:45573', csrfToken }),
+      null,
+      'legacy host without callerRoles:true must still be superseded even on route_unverified',
+    );
+  }
+
+  // 4. C1 P2-3: Coalesced /list caller that joined an expiring in-flight scan retries once when >= 1_000ms of its
+  //    own budget remain, does not loop on second route_unverified, and does not retry when < 1_000ms remain.
+  {
+    let listAttempt = 0;
+    let stallSecondToo = false;
+    const ls = http.createServer((req, res) => {
+      req.resume();
+      req.on('end', () => {
+        if (req.url === '/product.v1.ConversationService/ListConversations') {
+          listAttempt++;
+          if (listAttempt === 1 || stallSecondToo) {
+            // Hang past the 1_400ms first caller budget so the coalesced scan rejects with route_unverified.
+            const timer = setTimeout(() => {
+              if (!res.destroyed && !res.writableEnded) {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ conversations: [] }));
+              }
+            }, 5_000);
+            timer.unref?.();
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            conversations: [
+              { id: 'conv-r9-retry-win', annotations: { title: 'Retry Win' }, state: { runState: 'RUN_STATE_IDLE' } },
+            ],
+          }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      });
+    });
+    await new Promise(resolve => ls.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => ls.close(resolve)));
+    const lsAddress = `127.0.0.1:${ls.address().port}`;
+    const dir = path.join(fixture.root, 'r9-p2-3-coalesce');
+    const host = await startAntigravityHostServer({ stateDir: dir, lsAddress, csrfToken, env: {} });
+    t.after(() => host.close());
+    const hostRec = JSON.parse(fs.readFileSync(path.join(dir, 'antigravity-host.json'), 'utf8'));
+    const postList = payload => new Promise((resolve, reject) => {
+      const data = Buffer.from(JSON.stringify(payload), 'utf8');
+      const psk = Buffer.from(hostRec.token, 'hex');
+      const req = https.request({
+        host: '127.0.0.1',
+        port: hostRec.port,
+        method: 'POST',
+        path: '/list',
+        minVersion: 'TLSv1.2',
+        maxVersion: 'TLSv1.2',
+        ciphers: 'PSK-AES128-GCM-SHA256',
+        pskCallback: () => ({ identity: hostRec.generation, psk }),
+        checkServerIdentity: () => undefined,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': data.length,
+          'x-bridge-generation': hostRec.generation,
+        },
+      }, res => {
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.on('end', () => {
+          try {
+            resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+          } catch (err) {
+            reject(err);
+          }
+        });
+      });
+      req.on('error', reject);
+      req.end(data);
+    });
+
+    // Caller A starts a 1_500ms scan at t=0; Caller B joins at t=1_200ms with 1_500ms budget -> ~1_200ms left when A times out -> retries once and wins!
+    const callA = postList({ limit: 10, budgetMs: 1_500 });
+    await delay(1_200);
+    const callB = postList({ limit: 10, budgetMs: 1_500 });
+    const [resA, resB] = await Promise.all([callA, callB]);
+    assert.equal(resA.body.ok, false, 'initial non-coalesced caller A must reject without retrying');
+    assert.equal(resA.body.reason, 'route_unverified');
+    assert.equal(resB.body.ok, true, 'coalesced caller B must retry once with remaining budget and succeed');
+    assert.deepEqual(resB.body.result.conversations.map(c => c.conversation_id), ['conv-r9-retry-win']);
+    assert.equal(listAttempt, 2, 'coalesced retry must issue exactly one fresh ListConversations attempt');
+
+    // Fresh host (empty lastSnapshot) for remaining < 1_000ms (no retry) and allowRetry:false (at most 1 retry).
+    const dir2 = path.join(fixture.root, 'r9-p2-3-coalesce-2');
+    const host2 = await startAntigravityHostServer({ stateDir: dir2, lsAddress, csrfToken, env: {} });
+    t.after(() => host2.close());
+    const hostRec2 = JSON.parse(fs.readFileSync(path.join(dir2, 'antigravity-host.json'), 'utf8'));
+    const postList2 = payload => new Promise((resolve, reject) => {
+      const data = Buffer.from(JSON.stringify(payload), 'utf8');
+      const psk = Buffer.from(hostRec2.token, 'hex');
+      const req = https.request({
+        host: '127.0.0.1',
+        port: hostRec2.port,
+        method: 'POST',
+        path: '/list',
+        minVersion: 'TLSv1.2',
+        maxVersion: 'TLSv1.2',
+        ciphers: 'PSK-AES128-GCM-SHA256',
+        pskCallback: () => ({ identity: hostRec2.generation, psk }),
+        checkServerIdentity: () => undefined,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': data.length,
+          'x-bridge-generation': hostRec2.generation,
+        },
+      }, res => {
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.on('end', () => {
+          try {
+            resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+          } catch (err) {
+            reject(err);
+          }
+        });
+      });
+      req.on('error', reject);
+      req.end(data);
+    });
+
+    // When remaining budget < 1_000ms (Caller D joins near t=100ms on a 1_400ms scan), Caller D does NOT retry!
+    listAttempt = 0;
+    stallSecondToo = true;
+    const callC = postList2({ limit: 10, budgetMs: 1_400 });
+    await delay(100);
+    const callD = postList2({ limit: 10, budgetMs: 1_400 });
+    const [resC, resD] = await Promise.all([callC, callD]);
+    assert.equal(resC.body.ok, false);
+    assert.equal(resC.body.reason, 'route_unverified');
+    assert.equal(resD.body.ok, false);
+    assert.equal(resD.body.reason, 'route_unverified');
+    assert.equal(listAttempt, 1, 'coalesced caller with <1000ms remaining must not trigger a retry');
+
+    // When retry ALSO times out with route_unverified, allowRetry:false ensures at most 1 retry (never loops)!
+    listAttempt = 0;
+    const callE = postList2({ limit: 10, budgetMs: 1_400 });
+    await delay(1_150);
+    const callF = postList2({ limit: 10, budgetMs: 1_400 });
+    const [resE, resF] = await Promise.all([callE, callF]);
+    assert.equal(resE.body.ok, false);
+    assert.equal(resE.body.reason, 'route_unverified');
+    assert.equal(resF.body.ok, false);
+    assert.equal(resF.body.reason, 'route_unverified');
+    assert.equal(listAttempt, 2, 'coalesced retry with allowRetry:false must stop after one retry');
   }
 });

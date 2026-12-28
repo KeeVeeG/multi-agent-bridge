@@ -3068,3 +3068,390 @@ test('C9-P2-5: _meta-stripped bridge_panel RPC responses never drop previously v
   await flush();
   assert.ok(h.node('chat-list').children.some(n => n.dataset.sessionId === 'c'), 'manual refresh with stripped _meta must keep archived chat c');
 });
+
+test('C9-P1-2: confirmed and aged-out outbox receipts never jump to the bottom of the timeline, while unsettled receipts still overlay when paged back in', async () => {
+  // 1. Settled outbox entry (status + notice_status submitted) is pruned on confirmation and never jumps to the bottom when aged off page 1.
+  {
+    const h = await live();
+    await h.choose('a', []);
+    type(h, 'First sent');
+    h.node('composer').dispatch('submit');
+    await flush();
+    const send = h.requests('panel_send').at(-1);
+    const id = send.message.params.arguments.message_id;
+    h.reply(send, {
+      delivery: delivery(id, 'First sent', { manual: true, created_at: 1000 }),
+      manual: true,
+      notice_status: 'submitted',
+      outcome: { delivered: true, reason: 'submitted', retry: 'no' },
+      notice_outcome: { delivered: true, reason: 'submitted', retry: 'no' },
+    });
+    await flush();
+    // Server confirms both status and notice_status as submitted.
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record(id, 'First sent', { manual: true, created_at: 1000, notice_status: 'submitted' })],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['First sent']);
+
+    // Later poll slides past First sent (now behind has_more: true).
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), launcher());
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record('m2', 'Newer 2', { created_at: 2000 }), record('m3', 'Newer 3', { created_at: 3000 })],
+      has_more: true,
+      next_cursor: 'older-1',
+      warnings: [],
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Newer 2', 'Newer 3'], 'aged-out settled outbox row must not jump to the bottom');
+  }
+
+  // 2. Confirmed receipt retained in outbox (e.g. notice_note: settlement_failed) does NOT jump to the bottom when aged off page 1,
+  //    yet restores its overlay in place when paged back via Load earlier messages.
+  {
+    const h = await live();
+    await h.choose('a', []);
+    type(h, 'Unrecorded copy');
+    h.node('composer').dispatch('submit');
+    await flush();
+    const send = h.requests('panel_send').at(-1);
+    const id = send.message.params.arguments.message_id;
+    h.reply(send, {
+      delivery: delivery(id, 'Unrecorded copy', { manual: true, created_at: 1000 }),
+      manual: true,
+      notice_status: 'submitted',
+      outcome: { delivered: true, reason: 'submitted', retry: 'no' },
+      notice_outcome: { delivered: true, reason: 'settlement_failed', retry: 'no' },
+    });
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record(id, 'Unrecorded copy', { manual: true, created_at: 1000, notice_status: 'pending' })],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+    assert.match(h.node('timeline').textContent, /bridge could not record that/);
+
+    // Poll jumps ahead to newer page -> confirmed row must NOT append to bottom.
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), launcher());
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record('m2', 'Newer 2', { created_at: 2000 }), record('m3', 'Newer 3', { created_at: 3000 })],
+      has_more: true,
+      next_cursor: 'older-page',
+      warnings: [],
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Newer 2', 'Newer 3']);
+
+    // Load earlier messages restores it at the top with its retained settlement_failed note intact!
+    timelineButton(h, 'Load earlier messages').dispatch('click');
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record(id, 'Unrecorded copy', { manual: true, created_at: 1000, notice_status: 'pending' })],
+      has_more: false,
+      next_cursor: null,
+      warnings: [],
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Unrecorded copy', 'Newer 2', 'Newer 3']);
+    assert.match(h.node('timeline').textContent, /bridge could not record that/);
+  }
+
+  // 3. Unconfirmed outbox row older than cache.rows[0] while hasMore is true does NOT jump to bottom,
+  //    while a newer unconfirmed outbox row still renders immediately at the bottom.
+  {
+    const h = await live();
+    await h.choose('a', []);
+    type(h, 'Old unconfirmed');
+    h.node('composer').dispatch('submit');
+    await flush();
+    const oldSend = h.requests('panel_send').at(-1);
+    h.reply(oldSend, {
+      delivery: delivery(oldSend.message.params.arguments.message_id, 'Old unconfirmed', { manual: true, created_at: 1000 }),
+      manual: true,
+      notice_status: 'submitted',
+    });
+    await flush();
+    // Follow-up history already jumped ahead past timestamp 1000 with has_more: true (never saw Old unconfirmed).
+    h.reply(h.requests('panel_history').at(-1), {
+      session_id: 'a',
+      messages: [record('m2', 'Recent 2', { created_at: 2000 }), record('m3', 'Recent 3', { created_at: 3000 })],
+      has_more: true,
+      next_cursor: 'older-1',
+      warnings: [],
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Recent 2', 'Recent 3'], 'unconfirmed row older than oldest shown row behind hasMore must not append');
+
+    // A newer unconfirmed send (created_at >= cache.rows[0].created_at) DOES append immediately before history catches up.
+    type(h, 'Fresh unconfirmed');
+    h.node('composer').dispatch('submit');
+    await flush();
+    const freshSend = h.requests('panel_send').at(-1);
+    h.reply(freshSend, {
+      delivery: delivery(freshSend.message.params.arguments.message_id, 'Fresh unconfirmed', { manual: true, created_at: 4000 }),
+      manual: true,
+      notice_status: 'submitted',
+    });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Recent 2', 'Recent 3', 'Fresh unconfirmed']);
+  }
+});
+
+test('C9-P1-3: quiet polling caps unbounded history growth, advances cursor, prunes stale nodes while reusing overlapping nodes, and honors reading scroll/expanded state up to ceiling', async () => {
+  const poll = async (h, page) => {
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), launcher());
+    await flush();
+    h.reply(h.requests('panel_history').at(-1), { session_id: 'a', warnings: [], ...page });
+    await flush();
+  };
+
+  // 1. Near bottom & !expanded: sliding quiet poll trims older rows, reuses overlapping DOM nodes, evicts trimmed node, and advances cursor!
+  {
+    const h = await live();
+    await h.choose('a', [
+      record('m1', 'One', { created_at: 1000 }),
+      record('m2', 'Two', { created_at: 2000 }),
+      record('m3', 'Three', { created_at: 3000 }),
+    ], { has_more: true, next_cursor: 'c1' });
+    const [b1, b2, b3] = bubbles(h);
+
+    await poll(h, {
+      messages: [
+        record('m2', 'Two', { created_at: 2000 }),
+        record('m3', 'Three', { created_at: 3000 }),
+        record('m4', 'Four', { created_at: 4000 }),
+      ],
+      has_more: true,
+      next_cursor: 'c2',
+    });
+    const after = bubbles(h);
+    assert.deepEqual(after.map(n => n.textContent), ['Two', 'Three', 'Four'], 'quiet poll near bottom must trim dropped rows instead of growing unboundedly');
+    assert.equal(after[0], b2, 'overlapping row Two must reuse its DOM node');
+    assert.equal(after[1], b3, 'overlapping row Three must reuse its DOM node');
+
+    // Load earlier messages must use the advanced cursor 'c2', and reloaded One must be a fresh DOM node (proving stale node was pruned).
+    timelineButton(h, 'Load earlier messages').dispatch('click');
+    await flush();
+    const olderReq = h.requests('panel_history').at(-1);
+    assert.equal(olderReq.message.params.arguments.cursor, 'c2');
+    h.reply(olderReq, { session_id: 'a', messages: [record('m1', 'One', { created_at: 1000 })], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['One', 'Two', 'Three', 'Four']);
+    assert.notEqual(bubbles(h)[0], b1, 'trimmed row node must have been removed from cache.nodes');
+  }
+
+  // 2. Scrolled up while !expanded: quiet poll below hard ceiling preserves reading rows; once back near bottom, next quiet poll trims cleanly.
+  {
+    const h = await live();
+    const initial = Array.from({ length: 6 }, (_, i) => record(`m${i + 1}`, `Msg ${i + 1}`, { created_at: (i + 1) * 1000 }));
+    await h.choose('a', initial, { has_more: true, next_cursor: 'c1' });
+    const pane = h.node('timeline');
+    pane.scrollTop = 10; // Scrolled up away from bottom.
+
+    await poll(h, {
+      messages: Array.from({ length: 6 }, (_, i) => record(`m${i + 3}`, `Msg ${i + 3}`, { created_at: (i + 3) * 1000 })),
+      has_more: true,
+      next_cursor: 'c2',
+    });
+    assert.equal(bubbles(h).length, 8, 'scrolled-up reader below ceiling keeps earlier rows');
+    assert.equal(pane.scrollTop, 10, 'reading scroll position stays intact');
+
+    // Scroll back near bottom -> next quiet poll trims to the newest page and advances cursor.
+    pane.scrollTop = pane.scrollHeight;
+    await poll(h, {
+      messages: Array.from({ length: 6 }, (_, i) => record(`m${i + 5}`, `Msg ${i + 5}`, { created_at: (i + 5) * 1000 })),
+      has_more: true,
+      next_cursor: 'c3',
+    });
+    assert.deepEqual(bubbles(h).map(n => n.textContent), ['Msg 5', 'Msg 6', 'Msg 7', 'Msg 8', 'Msg 9', 'Msg 10']);
+    timelineButton(h, 'Load earlier messages').dispatch('click');
+    await flush();
+    assert.equal(h.requests('panel_history').at(-1).message.params.arguments.cursor, 'c3');
+  }
+
+  // 3. Hard ceiling (> 500 rows): even after Load earlier (expanded === true), exceeding 500 rows trims back to newest page and advances cursor.
+  {
+    const h = await live();
+    const mkRange = (start, count) => Array.from({ length: count }, (_, i) => record(`r${start + i}`, `Row ${start + i}`, { created_at: (start + i) * 1000 }));
+    await h.choose('a', mkRange(401, 100), { has_more: true, next_cursor: 'p4' });
+    for (let step = 4; step >= 1; step--) {
+      timelineButton(h, 'Load earlier messages').dispatch('click');
+      await flush();
+      h.reply(h.requests('panel_history').at(-1), {
+        session_id: 'a',
+        messages: mkRange((step - 1) * 100 + 1, 100),
+        has_more: step > 1,
+        next_cursor: step > 1 ? `p${step - 1}` : null,
+        warnings: [],
+      });
+      await flush();
+    }
+    assert.equal(bubbles(h).length, 500);
+
+    // Sliding poll adds 5 newer rows (merged = 505 > 500 hard ceiling) -> trims back to 100-row newest page!
+    await poll(h, { messages: mkRange(406, 100), has_more: true, next_cursor: 'p5_trimmed' });
+    assert.equal(bubbles(h).length, 100, 'exceeding 500-row ceiling must trim back to newest page');
+    assert.equal(bubbles(h)[0].textContent, 'Row 406');
+    assert.equal(bubbles(h).at(-1).textContent, 'Row 505');
+    timelineButton(h, 'Load earlier messages').dispatch('click');
+    await flush();
+    assert.equal(h.requests('panel_history').at(-1).message.params.arguments.cursor, 'p5_trimmed');
+  }
+});
+
+test('C9-P2-1: freezeOwner clears poll interval and cancels non-keepOnStop RPCs, and failed/frozen startup never starts poll interval', async () => {
+  // 1. Live panel freezes on owner change while both a non-keepOnStop RPC (bridge_panel) and a keepOnStop RPC (panel_send) are in-flight.
+  {
+    const values = new Map(), storage = { getItem: k => values.get(k) ?? null, setItem: (k, v) => values.set(k, v), removeItem: k => values.delete(k) };
+    const h = await live(harness('', { storage }));
+    assert.equal(h.intervals.length, 1);
+    assert.deepEqual(h.cleared, []);
+    await h.choose('a', []);
+    type(h, 'In-flight send');
+    h.node('composer').dispatch('submit');
+    await flush();
+    const sendReq = h.requests('panel_send').at(-1);
+    const sendId = sendReq.message.params.arguments.message_id;
+
+    // Also start a manual refresh (non-keepOnStop bridge_panel RPC).
+    h.node('refresh').dispatch('click');
+    await flush();
+    const refreshReq = h.requests('bridge_panel').at(-1);
+    assert.ok(h.timers.size >= 2, 'both panel_send and bridge_panel must hold pending timers');
+
+    // Trigger owner change -> freezeOwner() clears poll interval, cancels bridge_panel, clears ALL timers, keeps panel_send settlement alive!
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { owner: 'other-owner' }) });
+    await flush();
+    assert.deepEqual(h.cleared, [1], 'freezeOwner must clear the 12s poll interval');
+    assert.equal(h.timers.size, 0, 'freezeOwner must clear all rpcPending timeout timers');
+    assert.equal(h.node('connection-label').textContent, 'Disconnected');
+
+    // Late reply to the cancelled bridge_panel RPC is ignored cleanly.
+    h.result(refreshReq, launcher(panel.sessions));
+    await flush();
+    assert.equal(h.node('connection-label').textContent, 'Disconnected');
+
+    // Late reply to the keepOnStop panel_send still settles the frozen snapshot cleanly!
+    h.reply(sendReq, { delivery: delivery(sendId, 'In-flight send', { manual: true }), manual: true, notice_status: 'submitted' });
+    await flush();
+    assert.equal(values.has('bridge:frozen-drafts:codex-owner'), false, 'keepOnStop panel_send must still settle frozen snapshot');
+  }
+
+  // 2. Failed ui/initialize never starts the 12s poll interval (hostOrigin is null).
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, error: { code: -32000, message: 'Init failed.' } });
+    await flush();
+    await h.bootstrap;
+    assert.equal(h.intervals.length, 0, 'failed ui/initialize must not start poll interval');
+  }
+
+  // 3. Owner change before bootstrap completes cancels pending continuation RPC and never starts the 12s poll interval.
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26' } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { cursor: 'p2' }) });
+    await flush();
+    assert.ok(h.timers.size >= 1, 'continuation bridge_panel RPC timer must be active');
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { owner: 'other-owner' }) });
+    await flush();
+    await h.bootstrap;
+    assert.equal(h.timers.size, 0, 'freezeOwner during bootstrap must clear pending continuation RPC timer');
+    assert.equal(h.intervals.length, 0, 'frozen bootstrap must not start poll interval');
+    assert.equal(h.node('connection-label').textContent, 'Disconnected');
+  }
+});
+
+test('C9-P2-3: initial catalog error clears Connecting… label and evicted chat loadHistory never resurrects via cache.again', async () => {
+  // 1. Initial catalog failure after ui/initialize succeeds transitions #connection-label from Connecting… to Not connected,
+  //    then recovers to Desktop connected on retry; post-ready refresh errors keep Desktop connected.
+  {
+    const h = harness();
+    h.node('connection-label').textContent = 'Connecting…';
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    for (const timer of [...h.timers.values()]) if (timer.ms === 250) timer.callback();
+    await flush();
+    const initialCall = h.requests('bridge_panel').at(-1);
+    h.emit({ jsonrpc: '2.0', id: initialCall.message.id, error: { message: 'Catalog RPC failed.' } });
+    await flush();
+    await h.bootstrap;
+    assert.equal(h.node('connection-label').textContent, 'Not connected', 'initial catalog failure must not stay stuck on Connecting…');
+
+    // Recover via Refresh -> Desktop connected.
+    h.node('refresh').dispatch('click');
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), launcher());
+    await flush();
+    assert.equal(h.node('connection-label').textContent, 'Desktop connected');
+
+    // Subsequent manual refresh failure while already ready keeps Desktop connected.
+    h.node('refresh').dispatch('click');
+    await flush();
+    h.emit({ jsonrpc: '2.0', id: h.requests('bridge_panel').at(-1).message.id, error: { message: 'Transient refresh error.' } });
+    await flush();
+    assert.equal(h.node('connection-label').textContent, 'Desktop connected');
+  }
+
+  // 2. Evicted chat with an in-flight loadHistory and cache.again === true does NOT resurrect itself or evict an active cached chat.
+  {
+    const sessions = Array.from({ length: 8 }, (_, index) => ({
+      session_id: `s${index}`,
+      title: `Session ${index}`,
+      cwd: `C:/p/${index}`,
+      live: true,
+      last_contact_at: 1000 + index,
+      last_activity_at: 1000 + index,
+    }));
+    const h = await live(undefined, sessions);
+
+    // Click s0 -> starts loadHistory('s0') and leave its RPC pending.
+    const row = id => h.node('chat-list').children.find(c => c.dataset.sessionId === id);
+    row('s0').dispatch('click');
+    await flush();
+    const s0FirstReq = h.requests('panel_history').at(-1);
+    assert.equal(s0FirstReq.message.params.arguments.session_id, 's0');
+
+    // Trigger a second loadHistory('s0') while still loading (sets cache0.again = true) via history_order switch.
+    const commitUpdate = launcher(sessions);
+    commitUpdate._meta[CATALOG].history_order = 'commit';
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: commitUpdate });
+    await flush();
+    assert.equal(h.requests('panel_history').length, 1, 'in-flight s0 queues cache.again instead of issuing a concurrent call');
+
+    // Visit s1..s6 (6 chats === KEEP_HISTORIES), evicting s0 from state.histories!
+    for (let i = 1; i <= 6; i++) {
+      await h.choose(`s${i}`, [record(`m${i}`, `Msg ${i}`)]);
+    }
+    const callsBeforeSettle = h.requests('panel_history').length;
+
+    // Settle s0's stale in-flight RPC -> finally sees state.histories.get(s0) !== cache0 and MUST NOT re-invoke loadHistory('s0')!
+    h.reply(s0FirstReq, { session_id: 's0', messages: [record('m0', 'Stale 0')], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+    assert.equal(h.requests('panel_history').length, callsBeforeSettle, 'evicted chat must not re-fire loadHistory from finally');
+
+    // Confirm s1 (oldest surviving cached chat) was NOT evicted by a resurrected s0!
+    row('s1').dispatch('click');
+    await flush();
+    assert.equal(h.requests('panel_history').length, callsBeforeSettle, 's1 must still be cached in memory');
+  }
+});

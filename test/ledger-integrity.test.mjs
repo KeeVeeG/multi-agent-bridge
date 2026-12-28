@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { Worker } from 'node:worker_threads';
 import test from 'node:test';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
 import { listMessages, lookupMessage, repairSettlement, retainSettlement, routedRecord, saveJson } from '../lib/call-store.mjs';
@@ -191,4 +192,120 @@ test('a stale lookup cannot discard the retained outcome of a newer attempt', as
     fs.writeFileSync(session.stateFile, JSON.stringify(saved));
     await repairSettlement(session, restored);
   }
+});
+
+test('R9 C7-P1-4: ledger-worker preserves warm cache across pre-load deadline/cancel, invalid_argument, id_conflict, and read-only errors, while invalidating on mutating/storage/state_unavailable errors', async t => {
+  const { owner, session, add } = await setup(t);
+  const { message } = add('cached-msg');
+  const ledgerWorkerUrl = new URL('../lib/ledger-worker.mjs', import.meta.url).href;
+  // ctrl[0]: openSync counter for session.stateFile; ctrl[1]: storage error injection mode (1 = throw EACCES on lstatSync).
+  const ctrlBuf = new SharedArrayBuffer(8);
+  const ctrl = new Int32Array(ctrlBuf);
+  const evalCode = `
+    const fs = require('node:fs');
+    const { syncBuiltinESMExports } = require('node:module');
+    const { workerData } = require('node:worker_threads');
+    const ctrl = new Int32Array(workerData.ctrlBuf);
+    const origOpen = fs.openSync;
+    const origLstat = fs.lstatSync;
+    fs.openSync = function(target, ...rest) {
+      if (target === workerData.stateFile) Atomics.add(ctrl, 0, 1);
+      return origOpen.call(this, target, ...rest);
+    };
+    fs.lstatSync = function(target, ...rest) {
+      if (target === workerData.stateFile && Atomics.load(ctrl, 1) === 1) {
+        throw Object.assign(new Error('Simulated storage read failure'), { syscall: 'lstat', code: 'EACCES' });
+      }
+      return origLstat.call(this, target, ...rest);
+    };
+    syncBuiltinESMExports();
+    import(${JSON.stringify(ledgerWorkerUrl)});
+  `;
+  const w = new Worker(evalCode, { eval: true, workerData: { stateFile: session.stateFile, ctrlBuf } });
+  t.after(() => w.terminate());
+  const nextMessage = () => new Promise((resolve, reject) => {
+    const onMsg = msg => { cleanup(); resolve(msg); };
+    const onErr = err => { cleanup(); reject(err); };
+    const cleanup = () => { w.off('message', onMsg); w.off('error', onErr); };
+    w.on('message', onMsg);
+    w.on('error', onErr);
+  });
+  assert.deepEqual(await nextMessage(), { ready: true });
+
+  const future = () => Number(process.hrtime.bigint()) / 1e6 + 30_000;
+  const sender = { stateDir: owner.stateDir, threadId: owner.threadId };
+  const draft = { id: message.id, route: message.route, direction: 'to_claude', message: message.message };
+  const conflictDraft = { ...draft, message: 'conflicting-body' };
+  let seq = 0;
+  const call = (method, args, { until = future(), stop } = {}) => {
+    w.postMessage({ id: ++seq, method, args, until, stop });
+    return nextMessage();
+  };
+
+  // 1. Warm the cache with one lookup -> opens file once.
+  const warm = await call('lookup', [sender, draft]);
+  assert.equal(warm.error, undefined);
+  assert.equal(warm.value.prior.id, 'cached-msg');
+  assert.equal(Atomics.load(ctrl, 0), 1);
+
+  // 2. Verify cache hit on second lookup -> still 1 open.
+  const hit = await call('lookup', [sender, draft]);
+  assert.equal(hit.error, undefined);
+  assert.equal(Atomics.load(ctrl, 0), 1);
+
+  // 3. Pre-load deadline & cancel errors on record, finish, and lookup must NOT clear cache.
+  const stopFlag = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.store(stopFlag, 0, 1);
+  assert.equal((await call('record', [session, draft, 2], { until: 0 })).error.code, 'BRIDGE_DEADLINE');
+  assert.equal((await call('finish', [session, message.id, { status: 'submitted', route: message.route }], { until: 0 })).error.code, 'BRIDGE_DEADLINE');
+  assert.equal((await call('lookup', [sender, draft], { until: 0 })).error.code, 'BRIDGE_DEADLINE');
+  assert.equal((await call('record', [session, draft, 2], { stop: stopFlag })).error.code, 'ABORT_ERR');
+  assert.equal((await call('finish', [session, message.id, { status: 'submitted', route: message.route }], { stop: stopFlag })).error.code, 'ABORT_ERR');
+  assert.equal((await call('list', [session, 5, undefined], { stop: stopFlag })).error.code, 'ABORT_ERR');
+
+  // 4. Pre-load invalid_argument errors on record, finish, and list must NOT clear cache.
+  assert.equal((await call('record', [session, { ...draft, message: '   ' }, 2])).error.reason, 'invalid_argument');
+  assert.equal((await call('finish', [session, message.id, { status: 'bogus', route: message.route }])).error.reason, 'invalid_argument');
+  assert.equal((await call('list', [session, -1, undefined])).error.reason, 'invalid_argument');
+
+  // 5. id_conflict on lookup and record, plus read-only/unknown errors must NOT clear cache.
+  assert.equal((await call('lookup', [sender, conflictDraft])).error.reason, 'id_conflict');
+  assert.equal((await call('record', [session, conflictDraft, 2])).error.reason, 'id_conflict');
+  assert.equal((await call('bogus_op', [])).error.reason, undefined);
+
+  // Confirm cache remained warm across EVERY error in steps 3-5!
+  const stillWarm = await call('lookup', [sender, draft]);
+  assert.equal(stillWarm.error, undefined);
+  assert.equal(stillWarm.value.prior.id, 'cached-msg');
+  assert.equal(Atomics.load(ctrl, 0), 1, 'non-mutating/pre-load errors must never wipe the warm snapshot cache');
+
+  // 6. Post-load mutating error on finish (wrong message ID) MUST clear cache.
+  const finishErr = await call('finish', [session, 'unknown-id', { status: 'submitted', route: message.route }]);
+  assert.ok(finishErr.error);
+  const afterFinishErr = await call('lookup', [sender, draft]);
+  assert.equal(afterFinishErr.error, undefined);
+  assert.equal(Atomics.load(ctrl, 0), 2, 'post-load error during finish must invalidate cached snapshot');
+
+  // 7. Post-load mutating error on record (prior_uncertain) MUST clear cache.
+  const recordErr = await call('record', [session, { ...draft, id: 'missing-id', reconcileOnly: true }, undefined]);
+  assert.equal(recordErr.error.reason, 'prior_uncertain');
+  const afterRecordErr = await call('lookup', [sender, draft]);
+  assert.equal(afterRecordErr.error, undefined);
+  assert.equal(Atomics.load(ctrl, 0), 3, 'post-load error during record must invalidate cached snapshot');
+
+  // 8. state_unavailable error (attemptId mismatch on finish) MUST clear cache.
+  const mismatchErr = await call('finish', [session, message.id, { status: 'submitted', route: message.route, attemptId: 'wrong-attempt' }]);
+  assert.equal(mismatchErr.error.reason, 'state_unavailable');
+  const afterMismatch = await call('lookup', [sender, draft]);
+  assert.equal(afterMismatch.error, undefined);
+  assert.equal(Atomics.load(ctrl, 0), 4, 'state_unavailable error must invalidate cached snapshot');
+
+  // 9. Storage error during read-only lookup MUST clear cache.
+  Atomics.store(ctrl, 1, 1);
+  const storageErr = await call('lookup', [sender, draft]);
+  Atomics.store(ctrl, 1, 0);
+  assert.equal(storageErr.error.reason, 'state_unavailable');
+  const afterStorage = await call('lookup', [sender, draft]);
+  assert.equal(afterStorage.error, undefined);
+  assert.equal(Atomics.load(ctrl, 0), 5, 'storage error must invalidate cached snapshot');
 });

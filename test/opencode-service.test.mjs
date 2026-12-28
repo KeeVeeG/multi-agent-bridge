@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { EventEmitter, getEventListeners } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { startCall } from '../lib/call-time.mjs';
 import { findOpenCodeBinary, resolveOpenCodeConfigDir } from '../lib/providers/opencode/binary.mjs';
+import { sendOpenCodePrompt } from '../lib/providers/opencode/client.mjs';
 import {
   basicAuthHeader,
   discoverOpenCodeRegistrations,
@@ -1235,5 +1238,148 @@ test('R2-C5#2: readServiceRegistrationOnce uses bigint stats, checks 64-bit NTFS
     });
     assert.equal(res.registrations.length, 0);
     assert.equal(res.issues[0]?.reason, 'state_unavailable');
+  }
+});
+
+test('R9 [C7 P2-6]: requestBounded tags pre-dispatch abort/budget errors with deliveryUnknown=false and cleans up timers/listeners on synchronous req.end throws', async t => {
+  // 1. Pre-dispatch cancelled signal attaches deliveryUnknown: false and reason: 'cancelled'.
+  {
+    const ac = new AbortController();
+    ac.abort(new Error('user-cancel'));
+    await assert.rejects(
+      requestBounded('http://127.0.0.1:4096/api/session/ses_1/prompt', {
+        method: 'POST',
+        body: '{}',
+        signal: ac.signal,
+      }),
+      err => err.name === 'AbortError' && err.reason === 'cancelled' && err.deliveryUnknown === false,
+    );
+  }
+
+  // 2. Pre-dispatch expired call deadline attaches deliveryUnknown: false and reason: 'deadline'.
+  {
+    const expired = startCall({ deadlineMs: 0 });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 15));
+      await assert.rejects(
+        requestBounded('http://127.0.0.1:4096/api/session/ses_1/prompt', {
+          method: 'POST',
+          body: '{}',
+          signal: expired.signal,
+        }),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.deliveryUnknown === false,
+      );
+    } finally {
+      expired.dispose();
+    }
+  }
+
+  // 3. !(budget >= 1) (timeoutMs <= 0 with healthy signal) attaches deliveryUnknown: false and reason: 'deadline', never touching http.request.
+  {
+    let fetchCalled = false;
+    for (const badTimeout of [0, -10, Number.NaN]) {
+      await assert.rejects(
+        requestBounded('http://127.0.0.1:4096/api/session/ses_1/prompt', {
+          method: 'POST',
+          body: '{}',
+          timeoutMs: badTimeout,
+          fetchImpl: async () => { fetchCalled = true; return { status: 200 }; },
+        }),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.deliveryUnknown === false,
+        `timeoutMs=${String(badTimeout)} must reject pre-dispatch with deliveryUnknown=false & reason=deadline`,
+      );
+    }
+    assert.equal(fetchCalled, false);
+  }
+
+  // 4. sendOpenCodePrompt preserves non-delivery (deliveryUnknown: false, reason: 'deadline') when POST requestBounded fails pre-dispatch budget check.
+  {
+    let postAttempted = false;
+    const opencode = {
+      url: 'http://127.0.0.1:4351',
+      fetch: async (url, { method }) => {
+        if (url.endsWith('/api/info')) return Response.json({ version: '2.6.0', pid: process.pid });
+        if (method === 'POST') postAttempted = true;
+        return Response.json({});
+      },
+    };
+    const stubCall = startCall({ deadlineMs: 10_000 });
+    try {
+      // Simulate a timeoutMs of 0 reaching POST after /api/info succeeded via mocked timeoutMs:
+      let infoCalls = 0;
+      const origMin = Math.min;
+      const minMock = t.mock.method(Math, 'min', (...args) => {
+        // Trigger !(budget >= 1) specifically on the POST requestBounded call after /api/info succeeded.
+        if (infoCalls === 1 && args.length === 2 && args[0] === 15_000) return 0;
+        return origMin(...args);
+      });
+      try {
+        await assert.rejects(
+          sendOpenCodePrompt({
+            sessionId: 'ses_budget_pre',
+            messageId: 'msg-budget-pre',
+            text: 'Never sent',
+            signal: stubCall.signal,
+            opencode: {
+              url: opencode.url,
+              fetch: async (url, opts) => {
+                if (url.endsWith('/api/info')) {
+                  infoCalls++;
+                  return Response.json({ version: '2.6.0', pid: process.pid });
+                }
+                return opencode.fetch(url, opts);
+              },
+            },
+          }),
+          err => err.reason === 'deadline' && err.deliveryUnknown === false,
+        );
+      } finally {
+        minMock.mock.restore();
+      }
+      assert.equal(postAttempted, false);
+    } finally {
+      stubCall.dispose();
+    }
+  }
+
+  // 5. Synchronous req.end(bodyBuf) and req.end() throws clean up timeout timer and abort listener via finish().
+  {
+    for (const [method, body] of [['POST', JSON.stringify({ id: 'msg_1' })], ['GET', undefined]]) {
+      let destroyed = false;
+      let clearedTimer = false;
+      const origClearTimeout = globalThis.clearTimeout;
+      const clearMock = t.mock.method(globalThis, 'clearTimeout', id => {
+        clearedTimer = true;
+        return origClearTimeout(id);
+      });
+      const reqMock = t.mock.method(http, 'request', () => {
+        const req = new EventEmitter();
+        req.destroy = () => { destroyed = true; };
+        req.end = () => {
+          throw Object.assign(new Error(`sync end failure (${method})`), { code: 'ERR_SYNC_END' });
+        };
+        return req;
+      });
+      const ac = new AbortController();
+      try {
+        await assert.rejects(
+          requestBounded('http://127.0.0.1:4352/api/test', {
+            method,
+            ...(body !== undefined ? { body } : {}),
+            signal: ac.signal,
+            timeoutMs: 5_000,
+          }),
+          err => method === 'POST'
+            ? (err.reason === 'route_unavailable' && err.deliveryUnknown === false)
+            : err.code === 'ERR_SYNC_END',
+        );
+        assert.equal(destroyed, true, `${method}: req.destroy() must run in finish()`);
+        assert.equal(clearedTimer, true, `${method}: timeout timer must be cleared in finish()`);
+        assert.equal(getEventListeners(ac.signal, 'abort').length, 0, `${method}: abort listener must be removed in finish()`);
+      } finally {
+        reqMock.mock.restore();
+        clearMock.mock.restore();
+      }
+    }
   }
 });

@@ -1390,7 +1390,7 @@ test('R8 C8-P2-4: rollover probe lstatSync errors invalidate segment cache and r
     { comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'seed_seg_00' },
     { stateDir, env, now: () => fixedNow },
   );
-  const diagDir = path.join(stateDir, 'diagnostics');
+  const diagDir = fs.realpathSync.native(path.join(stateDir, 'diagnostics'));
   const nextSegPath = path.join(diagDir, 'bridge-20261228-01.jsonl');
 
   // 2. Unexpected lstatSync error on segment 01 rollover probe invalidates cache and falls through to rescan cleanly.
@@ -1439,4 +1439,144 @@ test('R8 C8-P2-4: rollover probe lstatSync errors invalidate segment cache and r
   assert.ok(readdirHits >= 1);
   const seg01Lines = fs.readFileSync(nextSegPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.deepEqual(seg01Lines.map(ev => ev.detail), ['external_seg_01', 'landed_in_seg_01']);
+});
+
+test('R9 C8-P1-4: appendPayloadToFileSink passes create:createdNew, rescans on missing without resurrecting pruned segments, and bounds read-only loops', t => {
+  const fixedNow = Date.UTC(2026, 11, 28, 14, 0, 0);
+  const env = { MULTI_AGENT_BRIDGE_LOG: 'debug' };
+
+  // 1. Pruned tail segment 02 disappears between listSegmentsInDir and tryAppendBuffer while peers advanced to 04:
+  //    must NOT resurrect 02 (create: false) and must rescan straight to live tail 04.
+  {
+    const stateDir = makeTempDir(t);
+    const diagDir = path.join(stateDir, 'diagnostics');
+    fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+    const realDiag = fs.realpathSync.native(diagDir);
+    const seg02 = path.join(realDiag, 'bridge-20261228-02.jsonl');
+    const seg04 = path.join(realDiag, 'bridge-20261228-04.jsonl');
+    fs.writeFileSync(seg02, `${JSON.stringify({ v: 1, ts: '2026-12-28T14:00:00.000Z', pid: 1, comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'old_02' })}\n`, { mode: 0o600 });
+
+    const origLstat = fs.lstatSync;
+    let simulatedPrune = false;
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      if (!simulatedPrune && path.resolve(String(target)) === path.resolve(seg02)) {
+        simulatedPrune = true;
+        fs.unlinkSync(seg02);
+        fs.writeFileSync(seg04, `${JSON.stringify({ v: 1, ts: '2026-12-28T14:00:01.000Z', pid: 1, comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'peer_04' })}\n`, { mode: 0o600 });
+        if (process.platform === 'win32') {
+          throw Object.assign(new Error('STATUS_DELETE_PENDING'), { code: 'EPERM' });
+        }
+      }
+      return origLstat(target, opts);
+    });
+
+    diagEvent({ comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'jumped_to_04' }, { stateDir, env, now: () => fixedNow });
+    fs.lstatSync.mock.restore();
+    assert.equal(simulatedPrune, true);
+    assert.equal(fs.existsSync(seg02), false, 'pruned segment 02 must NEVER be resurrected behind newer segment 04');
+    const seg04Lines = fs.readFileSync(seg04, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.deepEqual(seg04Lines.map(ev => ev.detail), ['peer_04', 'jumped_to_04']);
+  }
+
+  // 2. If diagnostics/ is manually cleared between scan and open, bounded rescan discovers empty dir and creates 00.
+  {
+    const stateDir = makeTempDir(t);
+    const diagDir = path.join(stateDir, 'diagnostics');
+    fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+    const realDiag = fs.realpathSync.native(diagDir);
+    const seg02 = path.join(realDiag, 'bridge-20261228-02.jsonl');
+    const seg00 = path.join(realDiag, 'bridge-20261228-00.jsonl');
+    fs.writeFileSync(seg02, `${JSON.stringify({ v: 1, ts: '2026-12-28T14:00:00.000Z', pid: 1, comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'cleared_02' })}\n`, { mode: 0o600 });
+
+    const origLstat = fs.lstatSync;
+    let cleared = false;
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      if (!cleared && path.resolve(String(target)) === path.resolve(seg02)) {
+        cleared = true;
+        fs.unlinkSync(seg02);
+      }
+      return origLstat(target, opts);
+    });
+
+    diagEvent({ comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'restarted_at_00' }, { stateDir, env, now: () => fixedNow });
+    fs.lstatSync.mock.restore();
+    assert.equal(cleared, true);
+    assert.equal(fs.existsSync(seg02), false, 'cleared segment 02 must not be recreated');
+    assert.equal(fs.existsSync(seg00), true, 'must create segment 00 with createdNew=true after clear');
+    const seg00Lines = fs.readFileSync(seg00, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.deepEqual(seg00Lines.map(ev => ev.detail), ['restarted_at_00']);
+  }
+
+  // 3. Read-only directory: bounded rescans (<=2) fall back to candidateIndex++ (createdNew=true) and fail open without looping 100x.
+  {
+    const stateDir = makeTempDir(t);
+    const diagDir = path.join(stateDir, 'diagnostics');
+    fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+    const realDiag = fs.realpathSync.native(diagDir);
+    const seg00 = path.join(realDiag, 'bridge-20261228-00.jsonl');
+    fs.writeFileSync(seg00, `${JSON.stringify({ v: 1, ts: '2026-12-28T14:00:00.000Z', pid: 1, comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'ro_00' })}\n`, { mode: 0o600 });
+
+    const origOpen = fs.openSync;
+    let openAttempts = 0;
+    t.mock.method(fs, 'openSync', (target, flags, ...rest) => {
+      if (String(target).startsWith(realDiag)) {
+        openAttempts++;
+        throw Object.assign(new Error('Read-only access denied'), { code: 'EACCES' });
+      }
+      return origOpen(target, flags, ...rest);
+    });
+
+    assert.doesNotThrow(() => {
+      diagEvent({ comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'should_not_loop_100x' }, { stateDir, env, now: () => fixedNow });
+    });
+    fs.openSync.mock.restore();
+    assert.ok(openAttempts >= 1 && openAttempts <= 4, `expected bounded open attempts (<=4), got ${openAttempts}`);
+  }
+});
+
+test('R9 C8-P2-5: pruneSegments never pushes deletion into the newest maxSegments window when activeName is older', t => {
+  const stateDir = makeTempDir(t);
+  const fixedNow = Date.UTC(2026, 11, 28, 15, 0, 0);
+  const env = { MULTI_AGENT_BRIDGE_LOG: 'debug' };
+  const diagDir = path.join(stateDir, 'diagnostics');
+  fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+  const realDiag = fs.realpathSync.native(diagDir);
+
+  // Trigger a write that creates segment 00 (activeName = bridge-20261228-00.jsonl, createdNew = true),
+  // and immediately before pruneSegments runs, simulate peers creating segments 01, 02, 03 (total 4 > maxSegments 3).
+  const origWriteSync = fs.writeSync;
+  let peersSeeded = false;
+  t.mock.method(fs, 'writeSync', (fd, ...rest) => {
+    const written = origWriteSync(fd, ...rest);
+    if (!peersSeeded) {
+      peersSeeded = true;
+      for (const idx of ['01', '02', '03']) {
+        fs.writeFileSync(
+          path.join(realDiag, `bridge-20261228-${idx}.jsonl`),
+          `${JSON.stringify({ v: 1, ts: '2026-12-28T15:00:01.000Z', pid: 1, comp: 'mcp', lvl: 'info', op: 'rpc', detail: `peer_${idx}` })}\n`,
+          { mode: 0o600 },
+        );
+      }
+    }
+    return written;
+  });
+
+  diagEvent(
+    { comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'lagging_00' },
+    { stateDir, env, now: () => fixedNow, maxSegments: 3 },
+  );
+  fs.writeSync.mock.restore();
+  assert.equal(peersSeeded, true);
+
+  const remaining = fs.readdirSync(realDiag).sort();
+  assert.deepEqual(
+    remaining,
+    [
+      'bridge-20261228-00.jsonl',
+      'bridge-20261228-01.jsonl',
+      'bridge-20261228-02.jsonl',
+      'bridge-20261228-03.jsonl',
+    ],
+    'active lagging segment 00 must NOT push pruning into newest maxSegments window [01, 02, 03]',
+  );
 });

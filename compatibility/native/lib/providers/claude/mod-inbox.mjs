@@ -3,10 +3,10 @@ import https from 'node:https';
 import path from 'node:path';
 import timers from 'node:timers/promises';
 import { constants, randomUUID } from 'node:crypto';
-import { beforeWrite, CallDeadlineError, deadlineOf, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
+import { beforeWrite, CallDeadlineError, cancelledError, deadlineOf, monotonicNow, remainingMs, startCall, stopError, throwIfStopped } from '../../call-time.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../../node-debug.mjs';
 import { ensureStateDirectory, resolveStateDirectory } from '../../state-directory.mjs';
-import { readBoundedJson, replaceTextSync } from '../../state-files.mjs';
+import { readBoundedJson, replaceTextSync, waitForSharingRetry } from '../../state-files.mjs';
 import { processAlive, withStateLockAsync } from '../../state-lock.mjs';
 import { errorOutcome, failure } from '../../outcome.mjs';
 
@@ -196,20 +196,41 @@ function publish(dir, record) {
 
 const ownershipBusy = () => failure('The previous Claude receiver still owns this window. Retry after it finishes.', 'target_busy');
 
-async function yieldPrevious(dir, endpoint, window, key) {
+async function yieldPrevious(dir, endpoint, window, key, { signal } = {}) {
+  throwIfStopped(signal);
   const prior = registration(dir, endpoint.pid);
   if (prior && prior.window === window && processAlive(prior.owner)) {
     await new Promise((resolve, reject) => {
+      let settled = false;
+      const done = error => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        if (error) reject(error); else resolve();
+      };
       const req = https.request({ ...transport, agent: false, host: HOST, port: prior.port, method: 'POST', path: '/yield',
         pskCallback: () => ({ identity: prior.generation, psk: key }), checkServerIdentity: () => undefined,
         headers: { 'X-Bridge-Window': window } }, res => {
+        clearTimeout(timer);
         res.resume();
-        if (res.statusCode === 204) resolve(); else reject(ownershipBusy());
+        done(res.statusCode === 204 ? null : ownershipBusy());
       });
       const timer = setTimeout(() => req.destroy(ownershipBusy()), 5000);
-      req.once('close', () => clearTimeout(timer));
-      req.once('error', error => error.code === 'ECONNREFUSED' ? resolve() : reject(ownershipBusy()));
-      req.end();
+      timer.unref?.();
+      const onAbort = () => {
+        done(stopError(signal));
+        req.destroy();
+      };
+      req.once('close', () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        if (!settled) done(ownershipBusy());
+      });
+      req.on('error', error => done(error.code === 'ECONNREFUSED' ? null : ownershipBusy()));
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+      else req.end();
     });
   }
   return prior;
@@ -235,11 +256,12 @@ export function createClaudeModInbox(stateDir, endpoint) {
   const window = windowIdentity(endpoint);
   const key = secret(endpoint);
   const generation = randomUUID();
+  const startAbort = new AbortController();
   const sockets = new Set();
   // Reserve in arrival order, including incomplete uploads in both capacity limits.
   const queue = new Set();
   let canJoinHandoff;
-  let dir, startup, server, waiter, shutdown, queueBytes = 0, lease = 0, closing = false, closed = false, yielded = false;
+  let dir, startup, server, waiter, shutdown, closeSignal, queueBytes = 0, lease = 0, closing = false, closed = false, yielded = false, published = false;
   const hasPending = () => Array.from(queue).some(slot => slot.taken || slot.text !== undefined);
 
   function offer() {
@@ -361,8 +383,11 @@ export function createClaudeModInbox(stateDir, endpoint) {
       req.on('end', () => {
         if (closed || res.destroyed || !queue.has(slot)) return;
         if (size !== length) { remove(slot); return reply(res, 400); }
-        try { slot.text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size)); }
+        let text;
+        try { text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size)); }
         catch { remove(slot); return reply(res, 400); }
+        if (closing && closeSignal?.aborted) { remove(slot); res.destroy(); return; }
+        slot.text = text;
         if (queuedReceipt) reply(res, 202);
         slot.wake?.();
         offer();
@@ -376,18 +401,20 @@ export function createClaudeModInbox(stateDir, endpoint) {
         server.listen(0, HOST, () => { server.off('error', reject); resolve(); });
       });
       server.unref();
-      const prior = await yieldPrevious(dir, endpoint, window, key);
+      const prior = await yieldPrevious(dir, endpoint, window, key, { signal: startAbort.signal });
       await withStateLockAsync(dir, () => {
-        if (!closed) {
+        if (!closing && !closed) {
           const current = registration(dir, endpoint.pid);
           if (current && current.generation !== prior?.generation) throw ownershipBusy();
           publish(dir, { pid: endpoint.pid, owner: process.pid, window, generation, port: server.address().port });
+          published = true;
           lease = performance.now() + LEASE_MS;
         }
-      });
+      }, { signal: startAbort.signal });
     } catch (error) {
       server.close();
       for (const socket of sockets) socket.destroy();
+      if (closing || closed) throw failure('The Claude mod receiver has closed.', 'target_changed');
       throw error.reason ? error : badState();
     }
   }
@@ -403,7 +430,30 @@ export function createClaudeModInbox(stateDir, endpoint) {
     async take({ signal } = {}) {
       throwIfStopped(signal);
       if (closing) return null;
-      await ready();
+      const starting = ready();
+      try {
+        if (signal) {
+          starting.catch(() => {});
+          let onAbort;
+          try {
+            await Promise.race([
+              starting,
+              new Promise((_, reject) => {
+                onAbort = () => reject(stopError(signal));
+                if (signal.aborted) onAbort();
+                else signal.addEventListener('abort', onAbort, { once: true });
+              }),
+            ]);
+          } finally {
+            signal.removeEventListener('abort', onAbort);
+          }
+        } else {
+          await starting;
+        }
+      } catch (error) {
+        if (closing && !signal?.aborted) return null;
+        throw error;
+      }
       throwIfStopped(signal);
       if (closing) return null;
       if (yielded) throw failure('Another Claude receiver is replacing this window.', 'caller_changed');
@@ -441,6 +491,8 @@ export function createClaudeModInbox(stateDir, endpoint) {
     close({ forward, signal, exposedId, isStopping } = {}) {
       if (closing) return shutdown;
       closing = true;
+      closeSignal = signal;
+      startAbort.abort(signal?.aborted ? signal.reason : undefined);
       waiter?.(null);
       return shutdown = (async () => {
         if (forward) {
@@ -454,11 +506,44 @@ export function createClaudeModInbox(stateDir, endpoint) {
         try { await startup; } catch { return; }
         server.close();
         for (const socket of sockets) socket.destroy();
-        await withStateLockAsync(dir, () => {
-          if (registration(dir, endpoint.pid)?.generation === generation) fs.unlinkSync(path.join(dir, `${endpoint.pid}.json`));
-        });
+        if (!published || signal?.aborted) return;
+        try {
+          await withStateLockAsync(dir, () => {
+            if (registration(dir, endpoint.pid)?.generation === generation) {
+              const file = path.join(dir, `${endpoint.pid}.json`);
+              const until = performance.now() + 1000;
+              for (;;) {
+                try { fs.unlinkSync(file); break; }
+                catch (error) {
+                  if (error.code === 'ENOENT') break;
+                  if (!waitForSharingRetry(error, until)) throw error;
+                }
+              }
+            }
+          }, { signal });
+        } catch (error) {
+          if (signal?.aborted) return;
+          throw error;
+        }
       })();
     },
+  };
+}
+
+function createVerifyScope(signal) {
+  const parentDeadline = deadlineOf(signal);
+  if (Number.isFinite(parentDeadline)) {
+    const startedAt = monotonicNow();
+    return startCall({ cancelSignal: signal, startedAt, deadlineMs: Math.max(0, parentDeadline - startedAt) });
+  }
+  const controller = new AbortController();
+  const onParent = () => controller.abort(signal.reason ?? cancelledError());
+  signal?.addEventListener('abort', onParent, { once: true });
+  if (signal?.aborted) onParent();
+  return {
+    signal: controller.signal,
+    cancel(reason) { controller.abort(reason ?? cancelledError()); },
+    dispose() { signal?.removeEventListener('abort', onParent); },
   };
 }
 
@@ -477,7 +562,7 @@ export async function sendToClaudeMod({ stateDir, endpoint, message, from, signa
   const length = Buffer.byteLength(message);
   if (!length || length > MAX_BYTES || !message.isWellFormed()) throw failure('Message exceeds the Claude mod inbox limits.', 'invalid_argument');
   return new Promise((resolve, reject) => {
-    let writing = false, finished = false, verifying = false, authenticated = false;
+    let writing = false, finished = false, verifying = false, authenticated = false, verifyScope;
     const req = https.request({ ...transport, agent: false, host: HOST, port: record.port, method: 'POST',
       pskCallback: () => ({ identity: record.generation, psk: key }),
       // PSK authentication proves the peer. There is intentionally no X.509 hostname/certificate.
@@ -507,6 +592,11 @@ export async function sendToClaudeMod({ stateDir, endpoint, message, from, signa
       finished = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
+      if (verifyScope) {
+        verifyScope.cancel(signal?.aborted ? signal.reason : undefined);
+        verifyScope.dispose();
+        verifyScope = undefined;
+      }
       req.destroy();
       if (error) reject(error); else resolve(value);
     }
@@ -528,7 +618,10 @@ export async function sendToClaudeMod({ stateDir, endpoint, message, from, signa
       if (finished || verifying) return;
       verifying = true;
       try {
-        await verify();
+        throwIfStopped(signal);
+        verifyScope = createVerifyScope(signal);
+        try { await verify(verifyScope.signal); }
+        finally { verifyScope?.dispose(); verifyScope = undefined; }
         if (finished) return;
         if (registration(dir, endpoint.pid)?.generation !== record.generation) throw failure('The Claude mod was reloaded before delivery.', 'target_changed');
         beforeWrite(signal);

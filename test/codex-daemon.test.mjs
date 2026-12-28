@@ -1303,3 +1303,204 @@ test('R7-10: defaultFileProbe falls back to lstatSync + F_OK for Windows MSIX Ap
     );
   }
 });
+
+test('R9 C4-P1-1 & C4-P2-1/2/3/5: daemon stream cleanup, stdout data guards, typed stream errors, stdin error, queue abort killed, and immediate stdin close', async t => {
+  function wsTextFrame(obj) {
+    const b = Buffer.from(JSON.stringify(obj));
+    const h = b.length < 126 ? Buffer.from([0x81, b.length]) : Buffer.from([0x81, 126, b.length >> 8, b.length & 255]);
+    return Buffer.concat([h, b]);
+  }
+
+  let nextChild;
+  const origSpawn = childProcess.spawn;
+  const mockSpawn = t.mock.method(childProcess, 'spawn', (cmd, args, opts) =>
+    cmd === 'mock-r9-daemon' ? nextChild(args, opts) : origSpawn(cmd, args, opts));
+  syncBuiltinESMExports();
+  t.after(() => { mockSpawn.mock.restore(); syncBuiltinESMExports(); });
+
+  function makeChild({ onInit, throwOnWrite = null, emitOnInit = null } = {}) {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kills = [];
+    child.unrefCalled = false;
+    child.unref = () => { child.unrefCalled = true; };
+    child.kill = sig => { child.kills.push(sig); return true; };
+    if (throwOnWrite) {
+      child.stdin.write = () => { throw throwOnWrite; };
+    }
+    const decoder = new FrameDecoder({ upgraded: true, clientFrames: true });
+    let buf = Buffer.alloc(0);
+    let upgraded = false;
+    child.stdin.on('data', chunk => {
+      let data = chunk;
+      if (!upgraded) {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        upgraded = true;
+        const key = /Sec-WebSocket-Key: (.+)\r\n/i.exec(buf.subarray(0, end).toString('latin1'))[1].trim();
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+        data = buf.subarray(end + 4);
+        if (!data.length) return;
+      }
+      for (const ev of decoder.push(data)) {
+        if (ev.type !== 'text') continue;
+        const req = JSON.parse(ev.text);
+        if (req.method === 'initialize') {
+          if (onInit) onInit(req, child, wsTextFrame);
+          else child.stdout.write(wsTextFrame({ id: req.id, result: { userAgent: 'r9-daemon' } }));
+          if (emitOnInit) emitOnInit(child);
+        }
+      }
+    });
+    return child;
+  }
+
+  // 1. C4-P1-1: Sync write error during upgrade maps via launchError and destroys all 3 streams + unrefs child.
+  for (const [errCode, check] of [
+    ['EACCES', err => err.reason === 'access_denied'],
+    ['EPIPE', err => err instanceof DaemonUnavailableError],
+  ]) {
+    let c;
+    nextChild = () => (c = makeChild({ throwOnWrite: Object.assign(new Error(errCode), { code: errCode }) }));
+    await assert.rejects(() => openDaemon({ command: 'mock-r9-daemon', args: [] }), check, errCode);
+    assert.equal(c.stdin.destroyed, true);
+    assert.equal(c.stdout.destroyed, true);
+    assert.equal(c.stderr.destroyed, true);
+    assert.equal(c.unrefCalled, true);
+    assert.equal(c.kills.length, 1);
+  }
+
+  // 2. C4-P1-1: Mid-chunk close frame stops loop and skips trailing invalid frame; post-close stdout data is ignored.
+  let cMid;
+  nextChild = () => (cMid = makeChild({
+    onInit(_req, child) {
+      // Coalesced close frame (1000) followed immediately by an invalid binary frame (0x82, 0x00).
+      child.stdout.write(Buffer.concat([Buffer.from([0x88, 2, 0x03, 0xe8]), Buffer.from([0x82, 0x00])]));
+    },
+  }));
+  await assert.rejects(
+    () => openDaemon({ command: 'mock-r9-daemon', args: [] }),
+    err => err instanceof DaemonUnavailableError && /closed the connection/.test(err.message),
+  );
+  assert.doesNotThrow(() => cMid.stdout.emit('data', Buffer.from([0x82, 0x00])));
+
+  // 3. C4-P2-1: Post-open child.stdin error triggers handleStdoutEnd() and fails pending RPC promptly instead of hanging.
+  let cStdin;
+  nextChild = () => (cStdin = makeChild());
+  const connStdin = await openDaemon({ command: 'mock-r9-daemon', args: [] });
+  t.after(() => connStdin.close());
+  const pendingStdin = connStdin.request('thread/read', { threadId: 't-stdin' }, { timeoutMs: 15_000 });
+  const tStdin = performance.now();
+  cStdin.stdin.emit('error', Object.assign(new Error('EPIPE'), { code: 'EPIPE' }));
+  await assert.rejects(
+    () => pendingStdin,
+    err => err.reason === 'route_unavailable' && err.code === ABNORMAL_CLOSE,
+  );
+  assert.ok(performance.now() - tStdin < 1500, 'post-open stdin error must settle via 250 ms grace timer');
+
+  // 4. C4-P2-2: stdout/stderr error handlers produce typed DaemonUnavailableError (pre-open) and failure+ABNORMAL_CLOSE (post-open).
+  for (const streamName of ['stdout', 'stderr']) {
+    let cPre;
+    nextChild = () => {
+      cPre = makeChild();
+      queueMicrotask(() => cPre[streamName].emit('error', new Error(`${streamName} boom`)));
+      return cPre;
+    };
+    await assert.rejects(
+      () => openDaemon({ command: 'mock-r9-daemon', args: [] }),
+      err => err instanceof DaemonUnavailableError && err.reason === 'route_unavailable',
+      `pre-open ${streamName} error`,
+    );
+
+    let cPost;
+    nextChild = () => (cPost = makeChild());
+    const connPost = await openDaemon({ command: 'mock-r9-daemon', args: [] });
+    t.after(() => connPost.close());
+    const req = connPost.request('thread/read', { threadId: 't-err' }, { timeoutMs: 15_000 });
+    cPost[streamName].emit('error', new Error(`${streamName} post boom`));
+    await assert.rejects(
+      () => req,
+      err => !(err instanceof DaemonUnavailableError) && err.reason === 'route_unavailable' && err.code === ABNORMAL_CLOSE,
+      `post-open ${streamName} error`,
+    );
+  }
+
+  // 5. C4-P2-3 & C4-P2-5: queueToTerminalThread aborts annotate killed: true + cli_killed/cli_timeout, and queue/versions close stdin immediately + check remainingMs(signal) <= 0.
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  const targetId = randomUUID();
+  const execStdinEnded = [];
+  const origExecFile = childProcess.execFile;
+  const mockExec = t.mock.method(childProcess, 'execFile', (file, args, opts, cb) => {
+    if (file === 'mock-r9-exec') {
+      const fake = new EventEmitter();
+      fake.stdin = new PassThrough();
+      const origEnd = fake.stdin.end.bind(fake.stdin);
+      fake.stdin.end = (...endArgs) => {
+        execStdinEnded.push(args[0]);
+        return origEnd(...endArgs);
+      };
+      if (args[0] === 'queue') {
+        opts.signal?.addEventListener('abort', () => {
+          cb(Object.assign(new Error('The operation was aborted'), { name: 'AbortError', code: 'ABORT_ERR' }), '', '');
+        }, { once: true });
+      } else {
+        queueMicrotask(() => cb(null, JSON.stringify({ cliVersion: '1.2.3', appServerVersion: '1.2.3' }), ''));
+      }
+      return fake;
+    }
+    return origExecFile(file, args, opts, cb);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mockExec.mock.restore(); syncBuiltinESMExports(); });
+
+  // 5a. User abort -> killed: true, detail: 'cli_killed'.
+  const cancelAc = new AbortController();
+  let cancelTrace;
+  const cancelPending = runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'send', app: 'codex' }, () => {
+    cancelTrace = currentTraceId();
+    return queueToTerminalThread({ threadId: targetId, text: 'hi', command: 'mock-r9-exec', signal: cancelAc.signal });
+  });
+  setImmediate(() => cancelAc.abort());
+  await assert.rejects(() => cancelPending, err => err.deliveryUnknown === true);
+  const cancelSpan = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: cancelTrace, limit: 50 })
+    .find(e => e.comp === 'codex' && e.phase === 'cli_exec');
+  assert.equal(cancelSpan.killed, true);
+  assert.equal(cancelSpan.detail, 'cli_killed');
+
+  // 5b. BRIDGE_DEADLINE abort -> killed: true, detail: 'cli_timeout'.
+  const deadlineCall = startCall({ deadlineMs: 10_000 });
+  t.after(() => deadlineCall.dispose());
+  let deadlineTrace;
+  const deadlinePending = runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'send', app: 'codex' }, () => {
+    deadlineTrace = currentTraceId();
+    return queueToTerminalThread({ threadId: targetId, text: 'hi', command: 'mock-r9-exec', signal: deadlineCall.signal });
+  });
+  setImmediate(() => deadlineCall.cancel(new CallDeadlineError(deadlineCall.signal)));
+  await assert.rejects(() => deadlinePending, err => err.deliveryUnknown === true);
+  const deadlineSpan = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: deadlineTrace, limit: 50 })
+    .find(e => e.comp === 'codex' && e.phase === 'cli_exec');
+  assert.equal(deadlineSpan.killed, true);
+  assert.equal(deadlineSpan.detail, 'cli_timeout');
+
+  // 5c. readDaemonVersions closes stdin immediately and returns null without spawning when remainingMs(signal) <= 0.
+  const ver = await readDaemonVersions({ command: 'mock-r9-exec', args: ['version'] });
+  assert.deepEqual(ver, { cli: '1.2.3', server: '1.2.3' });
+  assert.equal(execStdinEnded.includes('queue'), true, 'queueToTerminalThread must end child.stdin immediately');
+  assert.equal(execStdinEnded.includes('version'), true, 'readDaemonVersions must end child.stdin immediately');
+
+  let fakeNow = 90_000;
+  t.mock.method(performance, 'now', () => fakeNow);
+  const expiredVerCall = startCall({ deadlineMs: 100, startedAt: fakeNow });
+  t.after(() => expiredVerCall.dispose());
+  fakeNow += 200; // monotonic deadline elapsed before timer fires
+  assert.equal(expiredVerCall.signal.aborted, false);
+  const countBefore = execStdinEnded.length;
+  const skippedVer = await readDaemonVersions({ command: 'mock-r9-exec', args: ['version'], signal: expiredVerCall.signal });
+  assert.equal(skippedVer, null, 'readDaemonVersions must return null immediately when remainingMs(signal) <= 0');
+  assert.equal(execStdinEnded.length, countBefore, 'expired readDaemonVersions must not spawn a child');
+});

@@ -3177,3 +3177,242 @@ test('R7-8: diagnostics logs delivery_unconfirmed on deliveryUnknown, rescans on
   );
   assert.deepEqual(parseLogConfig({ multi_agent_bridge_log: 'debug' }, { platform: 'darwin' }), { level: 'warn', stderr: false });
 });
+
+test('R9 C8-P1-1: bridgeDoctor isolates per-provider sub-budget timeouts and unexpected errors, and aborts sibling probes on outer stop', async t => {
+  // 1. Sub-budget expiry on Antigravity & OpenCode produces inconclusive warning (route_unverified)
+  //    without discarding already-completed checks, and aborts hung provider signals.
+  {
+    const fixture = await nativeFixture(t);
+    let agSignal = null;
+    let ocSignal = null;
+    const report = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: path.join(fixture.root, 'absent-registry'),
+      parentPid: 2_147_483_647,
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+      doctorBudgets: { antigravityMs: 40, opencodeMs: 40 },
+      antigravity: {
+        probe({ signal }) {
+          agSignal = signal;
+          return new Promise(() => {});
+        },
+      },
+      opencode: {
+        probe({ signal }) {
+          ocSignal = signal;
+          return new Promise(() => {});
+        },
+      },
+    });
+    assert.equal(agSignal?.aborted, true, 'Antigravity sub-budget signal must be aborted on expiry');
+    assert.equal(ocSignal?.aborted, true, 'OpenCode sub-budget signal must be aborted on expiry');
+    assert.ok(report.checks.some(c => c.name === 'platform'), 'completed platform check preserved');
+    assert.ok(report.checks.some(c => c.name === 'state_directory'), 'completed state_directory check preserved');
+    assert.ok(report.checks.some(c => c.name === 'caller'), 'completed caller check preserved');
+    const agCheck = report.checks.find(c => c.name === 'antigravity_host');
+    const ocCheck = report.checks.find(c => c.name === 'opencode_service');
+    assert.equal(agCheck?.status, 'warning');
+    assert.equal(ocCheck?.status, 'warning');
+    assert.deepEqual(report.issues.find(i => i.check === 'antigravity_host'), {
+      check: 'antigravity_host', status: 'warning', reason: 'route_unverified',
+    });
+    assert.deepEqual(report.issues.find(i => i.check === 'opencode_service'), {
+      check: 'opencode_service', status: 'warning', reason: 'route_unverified',
+    });
+  }
+
+  // 2. Unexpected provider error is isolated into fail (internal_error) without leaking private details or discarding sibling checks.
+  {
+    const fixture = await nativeFixture(t);
+    const report = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: path.join(fixture.root, 'absent-registry'),
+      parentPid: 2_147_483_647,
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+      antigravity: {
+        async probe() {
+          throw new Error('private secret antigravity explosion');
+        },
+      },
+      opencode: {
+        binaryAvailable: true,
+        async probe() {
+          return { reachable: true, version: '2.5.0', detail: 'OpenCode v2 local service (v2.5.0) is reachable and verified.' };
+        },
+      },
+    });
+    assert.equal(report.checks.find(c => c.name === 'antigravity_host')?.status, 'fail');
+    assert.deepEqual(report.issues.find(i => i.check === 'antigravity_host'), {
+      check: 'antigravity_host', status: 'fail', reason: 'internal_error',
+    });
+    assert.equal(report.checks.find(c => c.name === 'opencode_service')?.status, 'pass', 'sibling provider checks preserved');
+    assert.doesNotMatch(JSON.stringify(report), /private secret antigravity explosion/);
+  }
+
+  // 3. Outer cancellation rethrows AbortError and aborts all linked provider signals via doctorAbort.
+  {
+    const fixture = await nativeFixture(t);
+    const ac = new AbortController();
+    let agSignal = null;
+    let ocSignal = null;
+    const doctorPromise = executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: path.join(fixture.root, 'absent-registry'),
+      parentPid: 2_147_483_647,
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+      signal: ac.signal,
+      antigravity: {
+        probe({ signal }) {
+          agSignal = signal;
+          ac.abort();
+          return new Promise(() => {});
+        },
+      },
+      opencode: {
+        probe({ signal }) {
+          ocSignal = signal;
+          return new Promise(() => {});
+        },
+      },
+    });
+    await assert.rejects(doctorPromise, { name: 'AbortError' });
+    assert.equal(agSignal?.aborted, true);
+    if (ocSignal) assert.equal(ocSignal.aborted, true);
+  }
+});
+
+test('R9 C8-P2-6: inspectStateDirectory retries transient probe cleanup errors and never fabricates state_unavailable after linkSync succeeds', async t => {
+  // 1. Transient EBUSY on unlinkSync and ENOTEMPTY on rmdirSync recover within the retry window and return pass.
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    const origUnlink = fs.unlinkSync;
+    const origRmdir = fs.rmdirSync;
+    let unlinkFaults = 0;
+    let rmdirFaults = 0;
+    t.mock.method(fs, 'unlinkSync', target => {
+      if (String(target).includes('.link-check-') && unlinkFaults < 2) {
+        unlinkFaults++;
+        throw Object.assign(new Error('Simulated AV lock'), { code: 'EBUSY' });
+      }
+      return origUnlink(target);
+    });
+    t.mock.method(fs, 'rmdirSync', target => {
+      if (String(target).includes('.link-check-') && rmdirFaults < 2) {
+        rmdirFaults++;
+        throw Object.assign(new Error('Simulated dir not empty'), { code: 'ENOTEMPTY' });
+      }
+      return origRmdir(target);
+    });
+    t.mock.method(Atomics, 'wait', () => 'timed-out');
+
+    const report = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: path.join(fixture.root, 'absent-registry'),
+      parentPid: 2_147_483_647,
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    });
+    t.mock.restoreAll();
+    assert.equal(unlinkFaults, 2);
+    assert.equal(rmdirFaults, 2);
+    assert.equal(report.checks.find(c => c.name === 'state_directory')?.status, 'pass');
+    assert.equal(fs.readdirSync(fixture.stateDir).some(name => name.startsWith('.link-check-')), false, 'probe dir cleaned up');
+  }
+
+  // 2. Persistent AV lock on link cleanup after linkSync succeeded swallows non-fatal cleanup error without fabricating state_unavailable.
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    const origUnlink = fs.unlinkSync;
+    const origRmdir = fs.rmdirSync;
+    let fakeNow = 0;
+    t.mock.method(performance, 'now', () => fakeNow);
+    t.mock.method(Atomics, 'wait', () => { fakeNow += 100; return 'timed-out'; });
+    let linkUnlinkHits = 0;
+    let sourceUnlinked = false;
+    t.mock.method(fs, 'unlinkSync', target => {
+      const s = String(target);
+      if (s.includes('.link-check-') && path.basename(s) === 'linked') {
+        linkUnlinkHits++;
+        throw Object.assign(new Error('Persistent AV lock'), { code: 'EBUSY' });
+      }
+      if (s.includes('.link-check-') && path.basename(s) === 'source') {
+        sourceUnlinked = true;
+      }
+      return origUnlink(target);
+    });
+    t.mock.method(fs, 'rmdirSync', target => {
+      if (String(target).includes('.link-check-')) {
+        throw Object.assign(new Error('Directory not empty'), { code: 'ENOTEMPTY' });
+      }
+      return origRmdir(target);
+    });
+
+    const report = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: path.join(fixture.root, 'absent-registry'),
+      parentPid: 2_147_483_647,
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    });
+    t.mock.restoreAll();
+    assert.ok(linkUnlinkHits >= 2, 'must retry transient unlink failure before giving up');
+    assert.equal(sourceUnlinked, true, 'must still unlink source independently when link unlink fails');
+    assert.equal(report.checks.find(c => c.name === 'state_directory')?.status, 'pass', 'must not fabricate state_unavailable after linkSync succeeded');
+    assert.equal(report.issues.some(i => i.check === 'state_directory'), false);
+  }
+});
+
+test('R9 C8-P2-7: runCoalescedPanelScan disposes upstream deadline timer immediately when last waiter aborts even if scan hangs', async t => {
+  const fixture = await nativeFixture(t);
+  const owner = `codex-dispose-${randomUUID()}`;
+  const claudeConfigDir = path.join(fixture.root, 'claude-config');
+  const registryDir = path.join(fixture.root, 'registry');
+  fs.mkdirSync(path.join(claudeConfigDir, 'projects'), { recursive: true });
+  fs.mkdirSync(registryDir, { recursive: true });
+
+  let scanStarted;
+  const started = new Promise(resolve => { scanStarted = resolve; });
+  let upstreamSignal = null;
+
+  // Capture 55s deadline timer IDs created by startCall and track when clearTimeout releases them.
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const pending55sTimers = new Set();
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    const id = origSetTimeout(fn, ms, ...args);
+    if (ms >= 50_000 && ms <= 60_000) pending55sTimers.add(id);
+    return id;
+  });
+  t.mock.method(globalThis, 'clearTimeout', id => {
+    pending55sTimers.delete(id);
+    return origClearTimeout(id);
+  });
+
+  const ac = new AbortController();
+  const panelPromise = executeBridgeTool('bridge_panel', {}, {
+    stateDir: fixture.stateDir,
+    registryDir,
+    signal: ac.signal,
+    metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
+    env: {
+      CODEX_APP_TOOLS_PIPE_PATH: process.platform === 'win32' ? `\\\\.\\pipe\\unused-${randomUUID()}` : `/tmp/unused-${randomUUID().slice(0, 12)}.sock`,
+      CLAUDE_CONFIG_DIR: claudeConfigDir,
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+    antigravity: {
+      list({ signal }) {
+        upstreamSignal = signal;
+        scanStarted();
+        // Deliberately ignore signal and never settle to prove upstream.dispose() runs on abort, not .finally().
+        return new Promise(() => {});
+      },
+    },
+  });
+
+  await started;
+  assert.ok(pending55sTimers.size >= 1, 'upstream 55s deadline timer should be active while scan runs');
+  ac.abort();
+  await assert.rejects(panelPromise, { name: 'AbortError' });
+  assert.equal(upstreamSignal?.aborted, true);
+  assert.equal(pending55sTimers.size, 0, 'all 55s deadline timers must be disposed immediately on abort even when scan hangs');
+});

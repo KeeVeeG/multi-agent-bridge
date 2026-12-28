@@ -6,6 +6,7 @@ import { performance } from 'node:perf_hooks';
 import { PassThrough } from 'node:stream';
 import { CallDeadlineError } from '../lib/call-time.mjs';
 import { sendToCodex, listCodexChats } from '../lib/providers/codex/desktop.mjs';
+import { MAX_FRAGMENTS } from '../lib/providers/codex/ws-jsonrpc.mjs';
 import { runMcpServer } from '../scripts/mcp.mjs';
 import { sshFixture } from './ssh-helpers.mjs';
 
@@ -680,4 +681,193 @@ test('R7-2: SSH rejects invalid header-only control, binary, fragmentation, and 
     );
     assert.ok(performance.now() - started < 1500, `${label}: must reject immediately without waiting for timeout`);
   }
+});
+
+test('R9 C4-P1-2, P1-3 & P1-4: SSH close destroys all streams with SIGKILL escalation, pre-upgrade stdout EOF settles via 250 ms grace timer, and MAX_FRAGMENTS is enforced', async t => {
+  // 1. Pre-upgrade stdout EOF without close ends stdin and settles via 250 ms grace timer with stderr classification.
+  for (const [label, stderrText, expectedReason] of [
+    ['host key stderr', 'Host key verification failed.\n', 'ssh_host_key'],
+    ['auth denied stderr', 'Permission denied (publickey).\n', 'ssh_auth_denied'],
+    ['generic EOF', '', 'route_unavailable'],
+  ]) {
+    let stdinEnded = false;
+    let unrefCalled = false;
+    const kills = [];
+    let childRef;
+    const spawnImpl = () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.unref = () => { unrefCalled = true; };
+      child.kill = sig => { kills.push(sig); return true; };
+      child.stdin.on('finish', () => { stdinEnded = true; });
+      child.stdin.once('data', () => {
+        if (stderrText) child.stderr.write(stderrText);
+        child.stdout.end();
+      });
+      childRef = child;
+      return child;
+    };
+    const started = performance.now();
+    await assert.rejects(
+      sendToCodex({
+        sshHostAlias: 'codex-test-host',
+        threadId: 'target-thread',
+        messageId: `r9-eof-${label}`,
+        message: 'hello',
+        spawnImpl,
+        timeoutMs: 5000,
+      }),
+      err => err.reason === expectedReason,
+      label,
+    );
+    assert.ok(performance.now() - started < 1500, `${label}: must settle via 250 ms grace timer, not 5 s timeout`);
+    assert.equal(stdinEnded, true, `${label}: must call child.stdin.end()`);
+    assert.equal(unrefCalled, true, `${label}: close() must call child.unref()`);
+    assert.equal(childRef.stdin.destroyed, true, `${label}: stdin must be destroyed`);
+    assert.equal(childRef.stdout.destroyed, true, `${label}: stdout must be destroyed`);
+    assert.equal(childRef.stderr.destroyed, true, `${label}: stderr must be destroyed`);
+    assert.equal(kills[0], 'SIGTERM', `${label}: close() must send SIGTERM`);
+    // Emitting 'exit' cancels any pending SIGKILL escalation cleanly.
+    childRef.emit('exit', 1, null);
+  }
+
+  // 2. SIGKILL escalation fires after 1500 ms if child does not exit, and is cancelled if child emits 'exit' or 'close'.
+  await t.test('SIGKILL escalation timer fires at 1500 ms and clears on exit/close', async sub => {
+    const scheduled = [];
+    const cleared = new Set();
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    sub.mock.method(globalThis, 'setTimeout', (fn, ms, ...rest) => {
+      const handle = realSetTimeout(fn, ms, ...rest);
+      scheduled.push({ fn, ms, handle, unrefd: false });
+      const origUnref = handle.unref?.bind(handle);
+      handle.unref = () => {
+        scheduled.at(-1).unrefd = true;
+        return origUnref?.();
+      };
+      return handle;
+    });
+    sub.mock.method(globalThis, 'clearTimeout', handle => {
+      cleared.add(handle);
+      return realClearTimeout(handle);
+    });
+
+    const kills = [];
+    let childRef;
+    const spawnImpl = () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = sig => { kills.push(sig); return true; };
+      child.unref = () => {};
+      child.stdin.once('data', () => {
+        child.stdout.emit('error', new Error('broken pipe'));
+      });
+      childRef = child;
+      return child;
+    };
+    await assert.rejects(
+      sendToCodex({
+        sshHostAlias: 'codex-test-host',
+        threadId: 'target-thread',
+        messageId: 'r9-sigkill',
+        message: 'hello',
+        spawnImpl,
+        timeoutMs: 5000,
+      }),
+      err => err.reason === 'route_unavailable',
+    );
+    const sigkillEntry = scheduled.find(entry => entry.ms === 1500);
+    assert.ok(sigkillEntry, 'expected 1500 ms SIGKILL escalation timer');
+    assert.equal(sigkillEntry.unrefd, true, 'SIGKILL escalation timer must be unref()d');
+    assert.deepEqual(kills, ['SIGTERM']);
+    // Emitting stderr data after close must be ignored without throwing.
+    assert.doesNotThrow(() => childRef.stderr.emit('data', 'late stderr'));
+    // Triggering the escalation callback sends SIGKILL when child has not exited.
+    realClearTimeout(sigkillEntry.handle);
+    sigkillEntry.fn();
+    assert.deepEqual(kills, ['SIGTERM', 'SIGKILL']);
+
+    // Verify a child that emits 'exit' clears its SIGKILL timer.
+    scheduled.length = 0;
+    cleared.clear();
+    kills.length = 0;
+    await assert.rejects(
+      sendToCodex({
+        sshHostAlias: 'codex-test-host',
+        threadId: 'target-thread',
+        messageId: 'r9-sigkill-clear',
+        message: 'hello',
+        spawnImpl,
+        timeoutMs: 5000,
+      }),
+      err => err.reason === 'route_unavailable',
+    );
+    const secondTimer = scheduled.find(entry => entry.ms === 1500);
+    assert.ok(secondTimer);
+    childRef.emit('exit', 0, 'SIGTERM');
+    assert.equal(cleared.has(secondTimer.handle), true, 'child exit must clear SIGKILL escalation timer');
+  });
+
+  // 3. SshRpc.receive enforces MAX_FRAGMENTS = 4096 (allows 4096 fragments, rejects 4097th immediately).
+  const makeFragSpawn = fragmentCount => () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => { child.emit('close', 0, 'SIGTERM'); return true; };
+    let pending = Buffer.alloc(0);
+    let upgraded = false;
+    child.stdin.on('data', chunk => {
+      pending = Buffer.concat([pending, chunk]);
+      if (!upgraded) {
+        const end = pending.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        upgraded = true;
+        const headers = pending.subarray(0, end).toString();
+        const key = /Sec-WebSocket-Key: ([^\r]+)/i.exec(headers)[1];
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+        const json = Buffer.from(JSON.stringify({ id: 1, result: { userAgent: 'ssh-frag' } }));
+        const frames = [Buffer.concat([Buffer.from([0x01, json.length - 1]), json.subarray(0, json.length - 1)])];
+        for (let i = 1; i < fragmentCount - 1; i++) frames.push(Buffer.from([0x00, 0x00]));
+        frames.push(Buffer.from([0x80, 1, json[json.length - 1]]));
+        child.stdout.write(Buffer.concat(frames));
+      }
+    });
+    return child;
+  };
+
+  // MAX_FRAGMENTS + 1 rejects immediately with protocol_incompatible.
+  await assert.rejects(
+    listCodexChats({ sshHostAlias: 'codex-test-host', spawnImpl: makeFragSpawn(MAX_FRAGMENTS + 1), timeoutMs: 3000 }),
+    err => err.reason === 'protocol_incompatible' && /fragment/i.test(err.message),
+  );
+  // Exactly MAX_FRAGMENTS passes the initialize decode cleanly (and only stops later when thread/loaded/list isn't answered or closed).
+  const okFixture = sshFixture();
+  const wrappedSpawn = (...args) => {
+    const child = okFixture.spawnImpl(...args);
+    const origWrite = child.stdout.write.bind(child.stdout);
+    let fragmentedInit = false;
+    child.stdout.write = data => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      if (!fragmentedInit && buf.length > 2 && buf[0] === 0x81) {
+        fragmentedInit = true;
+        const len = buf[1] < 126 ? buf[1] : buf.readUInt16BE(2);
+        const hdrLen = buf[1] < 126 ? 2 : 4;
+        const body = buf.subarray(hdrLen, hdrLen + len);
+        const parts = [Buffer.concat([Buffer.from([0x01, body.length - 1]), body.subarray(0, body.length - 1)])];
+        for (let i = 1; i < MAX_FRAGMENTS - 1; i++) parts.push(Buffer.from([0x00, 0x00]));
+        parts.push(Buffer.from([0x80, 1, body[body.length - 1]]));
+        return origWrite(Buffer.concat(parts));
+      }
+      return origWrite(data);
+    };
+    return child;
+  };
+  const chats = await listCodexChats({ sshHostAlias: 'codex-test-host', spawnImpl: wrappedSpawn, timeoutMs: 3000 });
+  assert.equal(chats.length, 1);
 });

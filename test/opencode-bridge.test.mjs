@@ -7,6 +7,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
+import { CallDeadlineError, remainingMs, startCall } from '../lib/call-time.mjs';
 import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
 import { publishCodexHost } from '../lib/providers/codex/host.mjs';
 import { findOpenCodeBinary, resolveOpenCodeConfigDir } from '../lib/providers/opencode/binary.mjs';
@@ -1117,4 +1118,190 @@ test('R7#10: opencodeProvider.deliver uses normalized platform when config.platf
     config: { env: {}, platform: 'win32', opencode: makeOpencode() },
   });
   assert.match(sent[2].text, /Return transport to the sender’s Codex terminal not verified\./);
+});
+
+test('R9 [C6 P1-2]: opencodeProvider.doctor bounds probeOpenCodeService to 6s, degrades cleanly on sub-budget expiry, and propagates outer abort/deadline', async t => {
+  // 1. Verify sub-budget <= 6s even under a 55s outer call deadline and degrades cleanly when sub expires.
+  {
+    let seenRemainingMs;
+    const outer = startCall({ deadlineMs: 55_000 });
+    try {
+      const res = await opencodeProvider.doctor(
+        { signal: outer.signal },
+        {
+          env: {},
+          platform: process.platform,
+          opencode: {
+            binaryAvailable: true,
+            probe: async ({ signal }) => {
+              seenRemainingMs = remainingMs(signal);
+              throw new CallDeadlineError(signal);
+            },
+          },
+        },
+        { who: { kind: 'claude' } },
+      );
+      assert.ok(seenRemainingMs > 0 && seenRemainingMs <= 6_000, `expected <=6000ms doctor budget, got ${seenRemainingMs}`);
+      assert.equal(res.reachable, false);
+      const check = res.checks.find(c => c.name === 'opencode_service');
+      assert.equal(check.status, 'warning');
+      assert.equal(check.reason, 'route_unverified');
+      assert.equal(check.detail, 'OpenCode local service did not respond within the diagnostic time budget.');
+      assert.equal(res.diagnosis?.reason, 'route_unverified');
+    } finally {
+      outer.dispose();
+    }
+  }
+
+  // 2. Real stalled multi-channel HTTP probe (2 x 4s = 8s > 6s budget) aborts at ~6s and degrades cleanly while outer 30s signal stays healthy.
+  {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r9-doc-'));
+    t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+    const sockets = new Set();
+    const stalledServer = http.createServer((req, res) => {
+      req.on('error', () => {});
+      res.on('error', () => {});
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.flushHeaders();
+    });
+    stalledServer.on('connection', s => {
+      sockets.add(s);
+      s.on('error', () => {});
+      s.once('close', () => sockets.delete(s));
+    });
+    await new Promise((resolve, reject) => {
+      stalledServer.once('error', reject);
+      stalledServer.listen(0, '127.0.0.1', () => { stalledServer.off('error', reject); resolve(); });
+    });
+    t.after(async () => {
+      for (const s of sockets) s.destroy();
+      if (stalledServer.listening) await new Promise(resolve => stalledServer.close(resolve));
+    });
+    const url = `http://127.0.0.1:${stalledServer.address().port}`;
+    fs.writeFileSync(path.join(stateDir, 'service.json'), JSON.stringify({ url, pid: process.pid, version: '2.5.0' }));
+    fs.writeFileSync(path.join(stateDir, 'service-beta.json'), JSON.stringify({ url, pid: process.pid, version: '2.5.0' }));
+
+    const outer = startCall({ deadlineMs: 30_000 });
+    try {
+      const t0 = Date.now();
+      const res = await opencodeProvider.doctor(
+        { signal: outer.signal },
+        { env: {}, platform: process.platform, opencode: { stateDir, binaryAvailable: true } },
+        { who: { kind: 'claude' } },
+      );
+      const elapsed = Date.now() - t0;
+      assert.ok(elapsed >= 5_500 && elapsed < 9_000, `doctor probe must cap at ~6s (took ${elapsed}ms)`);
+      assert.equal(res.reachable, false);
+      const check = res.checks.find(c => c.name === 'opencode_service');
+      assert.equal(check.status, 'warning');
+      assert.equal(check.reason, 'route_unverified');
+      assert.equal(check.detail, 'OpenCode local service did not respond within the diagnostic time budget.');
+    } finally {
+      outer.dispose();
+    }
+  }
+
+  // 3. Outer deadline expiry and outer AbortController cancellation propagate (never swallowed as degraded warning).
+  {
+    const outerDeadline = startCall({ deadlineMs: 120 });
+    try {
+      await assert.rejects(
+        opencodeProvider.doctor(
+          { signal: outerDeadline.signal },
+          {
+            env: {},
+            platform: process.platform,
+            opencode: {
+              binaryAvailable: true,
+              probe: ({ signal }) => new Promise((_resolve, reject) => {
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+              }),
+            },
+          },
+          {},
+        ),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      outerDeadline.dispose();
+    }
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('outer-cancel')), 50);
+    await assert.rejects(
+      opencodeProvider.doctor(
+        { signal: ac.signal },
+        {
+          env: {},
+          platform: process.platform,
+          opencode: {
+            binaryAvailable: true,
+            probe: ({ signal }) => new Promise((_resolve, reject) => {
+              signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            }),
+          },
+        },
+        {},
+      ),
+      err => err.name === 'AbortError' || err.code === 'ABORT_ERR',
+    );
+  }
+});
+
+test('R9 [C6 P1-3]: opencodeProvider.listPanelCatalog bounds disk discovery + HTTP under one shared 8s budget while propagating outer aborts', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r9-panel-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ocDir = path.join(root, 'opencode');
+  fs.mkdirSync(ocDir, { recursive: true });
+
+  // Create 12 channel files that always hit EBUSY on openSync (~1s retry each = 12s > 8s PANEL_LIST_BUDGET_MS).
+  const names = ['service.json', ...Array.from({ length: 11 }, (_, i) => `service-ch${i}.json`)];
+  for (const name of names) {
+    fs.writeFileSync(path.join(ocDir, name), JSON.stringify({ url: 'http://127.0.0.1:4096', pid: process.pid }));
+  }
+
+  const origOpenSync = fs.openSync;
+  const openMock = t.mock.method(fs, 'openSync', (target, ...rest) => {
+    if (typeof target === 'string' && target.startsWith(ocDir)) {
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    }
+    return origOpenSync.call(fs, target, ...rest);
+  });
+
+  try {
+    // 1. Outer deadline (150ms) propagates out of disk discovery inside listPanelCatalog.
+    const tightOuter = startCall({ deadlineMs: 150 });
+    try {
+      await assert.rejects(
+        opencodeProvider.listPanelCatalog({
+          config: { env: { XDG_STATE_HOME: root }, platform: process.platform },
+          exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+          signal: tightOuter.signal,
+        }),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      tightOuter.dispose();
+    }
+
+    // 2. Healthy outer 30s call caps slow disk discovery at 8s PANEL_LIST_BUDGET_MS, degrades with warning, and keeps exchange contacts.
+    const healthyOuter = startCall({ deadlineMs: 30_000 });
+    try {
+      const t0 = Date.now();
+      const res = await opencodeProvider.listPanelCatalog({
+        config: { env: { XDG_STATE_HOME: root }, platform: process.platform },
+        exchange: { contacts: new Map([['ses_offline_contact', 1765274400000]]), orders: new Map(), warnings: [] },
+        signal: healthyOuter.signal,
+      });
+      const elapsed = Date.now() - t0;
+      assert.ok(elapsed >= 7_500 && elapsed < 11_000, `disk discovery must be bounded by 8s panel cap (took ${elapsed}ms)`);
+      assert.equal(res.next_cursor, null);
+      assert.ok(res.warnings.some(w => /did not respond or verify credentials in time/i.test(w)));
+      assert.deepEqual(res.sessions.map(s => [s.session_id, s.live]), [['ses_offline_contact', false]]);
+    } finally {
+      healthyOuter.dispose();
+    }
+  } finally {
+    openMock.mock.restore();
+  }
 });

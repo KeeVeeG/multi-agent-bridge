@@ -34,7 +34,7 @@ jobs:
         with:
           node-version: 22
       - name: Run multi-process OpenCode, Antigravity, and real-world scenario integration suites
-        run: node --test test/integration/opencode-bridge.mjs test/integration/antigravity-bridge.mjs test/integration/real-world-scenarios.mjs
+        run: node --test --test-concurrency=1 test/integration/opencode-bridge.mjs test/integration/antigravity-bridge.mjs test/integration/real-world-scenarios.mjs
   macos-ssh:
     runs-on: macos-latest
     timeout-minutes: 12
@@ -62,4 +62,4 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/bridge-claude" --no-audit --no-fund @anthropic-ai/claude-code@2.1.335
           echo "$RUNNER_TEMP/bridge-claude/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Verify native Claude input and receiver queue delivery after a long turn
-        run: node --test test/integration/claude-inbox.mjs test/integration/claude-mod-queue.mjs
+        run: node --test --test-concurrency=1 test/integration/claude-inbox.mjs test/integration/claude-mod-queue.mjs

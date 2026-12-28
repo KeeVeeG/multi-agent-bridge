@@ -3334,11 +3334,13 @@ test('R8 C10 P2-5: POSIX in-place sync tightens destination, existing subdirecto
     assert.equal(fs.statSync(execUnchangedFile).mode & 0o777, 0o700, 'unchanged executable file must keep owner execute bit at 0o700');
 
     const nofollow = fs.constants.O_NOFOLLOW ?? 0;
+    const nonblock = fs.constants.O_NONBLOCK ?? 0;
     for (const target of [agDestination, assetsDir, unchangedFile, execUnchangedFile]) {
       const resolved = path.resolve(target);
+      const isFileTarget = target === unchangedFile || target === execUnchangedFile;
       assert.ok(
-        openCalls.some(call => call.file === resolved && (call.flags & nofollow) === nofollow),
-        `expected O_NOFOLLOW openSync on ${target}`,
+        openCalls.some(call => call.file === resolved && (call.flags & nofollow) === nofollow && (!isFileTarget || (call.flags & nonblock) === nonblock)),
+        `expected O_NOFOLLOW${isFileTarget ? ' | O_NONBLOCK' : ''} openSync on ${target}`,
       );
       assert.equal(
         chmodCalls.some(call => call.file === resolved),
@@ -3387,5 +3389,214 @@ test('R8 C10 P2-5: POSIX in-place sync tightens destination, existing subdirecto
     assert.equal(tampered, true);
     assert.equal(fs.readFileSync(unchangedFile, 'utf8'), '<svg>concurrently edited</svg>\n');
     assert.equal(fs.statSync(unchangedFile).mode & 0o777, 0o644, 'concurrently edited file must not be chmodded');
+  }
+});
+
+test('R9 C10 P1-2: undoSidecar retries unlink/rmdir, recreates backup ownership marker on persistent rmdir failure so reinstalls never wedge', async t => {
+  // 1. Transient EBUSY on sidecarPath unlink, backup marker unlink, and backup dir rmdir all retry and clean up cleanly.
+  {
+    const { homeDir } = installerFixture(t);
+    const prepared = prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: {},
+      codex: false,
+      claude: false,
+      antigravity: true,
+      log() {},
+      liveUpgrade: { enabled: true, fileTimeoutMs: 500 },
+    });
+    const sidecarPath = prepared.antigravitySidecarPath;
+    const sidecarBackupDir = path.join(path.dirname(sidecarPath), '.multi-agent-bridge-backups');
+    const backupMarkerPath = path.join(sidecarBackupDir, '.bridge-installed');
+    assert.equal(fs.existsSync(sidecarPath), true);
+    assert.equal(fs.existsSync(backupMarkerPath), true);
+
+    let sidecarUnlinkAttempts = 0;
+    let markerUnlinkAttempts = 0;
+    let backupDirRmdirAttempts = 0;
+    const unhookUnlink = hookFs(t, 'unlinkSync', original => target => {
+      const resolved = path.resolve(String(target));
+      if (resolved === path.resolve(sidecarPath)) {
+        sidecarUnlinkAttempts++;
+        if (sidecarUnlinkAttempts === 1) throw Object.assign(new Error('transient sidecar unlink EBUSY'), { code: 'EBUSY' });
+      } else if (resolved === path.resolve(backupMarkerPath)) {
+        markerUnlinkAttempts++;
+        if (markerUnlinkAttempts === 1) throw Object.assign(new Error('transient marker unlink EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(sidecarBackupDir)) {
+        backupDirRmdirAttempts++;
+        if (backupDirRmdirAttempts === 1) throw Object.assign(new Error('transient backup rmdir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+
+    prepared.undo();
+    unhookUnlink();
+    unhookRmdir();
+
+    assert.equal(sidecarUnlinkAttempts, 2, 'undoSidecar must retry transient EBUSY on sidecar.json unlink');
+    assert.equal(markerUnlinkAttempts, 2, 'removeInstallerBackupDirIfEmpty must retry transient EBUSY on marker unlink');
+    assert.equal(backupDirRmdirAttempts, 2, 'removeInstallerBackupDirIfEmpty must retry transient EBUSY on backupDir rmdir');
+    assert.equal(fs.existsSync(sidecarPath), false);
+    assert.equal(fs.existsSync(sidecarBackupDir), false);
+  }
+
+  // 2. Persistent EBUSY on rmdirSync(sidecarBackupDir) recreates .bridge-installed so future installs are never wedged.
+  {
+    const { homeDir } = installerFixture(t);
+    const prepared = prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: {},
+      codex: false,
+      claude: false,
+      antigravity: true,
+      log() {},
+      liveUpgrade: { enabled: true, fileTimeoutMs: 60 },
+    });
+    const sidecarPath = prepared.antigravitySidecarPath;
+    const sidecarBackupDir = path.join(path.dirname(sidecarPath), '.multi-agent-bridge-backups');
+    const backupMarkerPath = path.join(sidecarBackupDir, '.bridge-installed');
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(sidecarBackupDir)) {
+        throw Object.assign(new Error('persistent backup rmdir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+
+    assert.throws(() => prepared.undo(), err => err?.code === 'EBUSY');
+    unhookRmdir();
+
+    assert.equal(fs.existsSync(sidecarBackupDir), true);
+    assert.equal(fs.readFileSync(backupMarkerPath, 'utf8'), 'multi-agent-bridge installer v2\n', 'ownership marker must be recreated after failed rmdir');
+
+    // Reinstall must succeed instead of failing with "The backup directory is not installer-owned".
+    const reinstalled = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    assert.equal(fs.existsSync(reinstalled.antigravitySidecarPath), true);
+  }
+});
+
+test('R9 C10 P1-3: live in-place snapshot, final verifyStageFiles, and restore copyPrivateFile retry transient sharing locks and clean partial copies', async t => {
+  // 1. Live in-place publish retries transient EBUSY in snapshotDirectory (readdirSync, copyPrivateFile with partial dst cleanup) and final verifyStageFiles.
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    const altStateDir = path.join(homeDir, 'alt-state-publish');
+
+    let inPlaceTriggered = false;
+    let snapshotReaddirFaults = 0;
+    let snapshotCopyFaults = 0;
+    let finalVerifyReadFaults = 0;
+    let markerMovedToDest = false;
+
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination)) {
+        inPlaceTriggered = true;
+        throw Object.assign(new Error('forced in-place upgrade'), { code: 'EBUSY' });
+      }
+      const result = original(from, to);
+      if (path.resolve(String(to)) === path.resolve(path.join(agDestination, '.bridge-installed'))) {
+        markerMovedToDest = true;
+      }
+      return result;
+    });
+    const unhookReaddir = hookFs(t, 'readdirSync', original => (dir, ...args) => {
+      if (inPlaceTriggered && snapshotReaddirFaults === 0 && path.resolve(String(dir)) === path.resolve(agDestination) && args.length === 0) {
+        snapshotReaddirFaults++;
+        throw Object.assign(new Error('transient snapshot readdir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(dir, ...args);
+    });
+    const unhookCopy = hookFs(t, 'copyFileSync', original => (src, dst, mode) => {
+      if (snapshotCopyFaults === 0 && String(dst).includes(`.${PLUGIN_NAME}.backup-`) && path.basename(String(dst)) === 'README.md') {
+        snapshotCopyFaults++;
+        // Simulate a partial file left behind before COPYFILE_EXCL retry!
+        fs.writeFileSync(dst, 'partial');
+        throw Object.assign(new Error('transient snapshot copyFile EBUSY'), { code: 'EBUSY' });
+      }
+      return original(src, dst, mode);
+    });
+    const unhookRead = hookFs(t, 'readFileSync', original => (file, ...args) => {
+      if (markerMovedToDest && finalVerifyReadFaults === 0 && path.resolve(String(file)) === path.resolve(path.join(agDestination, 'README.md'))) {
+        finalVerifyReadFaults++;
+        throw Object.assign(new Error('transient final verifyStageFiles read EBUSY'), { code: 'EBUSY' });
+      }
+      return original(file, ...args);
+    });
+
+    const second = await main(['--antigravity'], {
+      homeDir,
+      env: { MULTI_AGENT_BRIDGE_STATE_DIR: altStateDir },
+      log() {},
+      execute() { assert.fail('must not run CLIs'); },
+      liveUpgrade: { enabled: true, dirTimeoutMs: 25, fileTimeoutMs: 1000 },
+    });
+    unhookRename();
+    unhookReaddir();
+    unhookCopy();
+    unhookRead();
+
+    assert.equal(second.antigravityInPlaceReplaced, true);
+    assert.equal(snapshotReaddirFaults, 1);
+    assert.equal(snapshotCopyFaults, 1);
+    assert.equal(finalVerifyReadFaults, 1);
+    assert.equal(antigravityStageKind(agDestination), 'owned');
+  }
+
+  // 2. Live in-place restore retries transient EBUSY in moveStagedFile's scratchDir copyPrivateFile after cleaning partial `from`.
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    // Mutate one runtime file in source? No — mutate a file in agDestination? No, keep stage valid!
+    // Changing package.json or forcing an actual differing file isn't even needed if README or mcp_config differs;
+    // give the second install a distinct stateDir so mcp_config.json differs and triggers a real file replacement + restore!
+    const altStateDir = path.join(homeDir, 'alt-state');
+    const originalMcpConfig = fs.readFileSync(path.join(agDestination, 'mcp_config.json'), 'utf8');
+
+    let restoreCopyFaults = 0;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination)) {
+        throw Object.assign(new Error('forced in-place upgrade for restore test'), { code: 'EBUSY' });
+      }
+      // Fail publish on plugin.json (a trigger file moved AFTER mcp_config.json is already updated, Wait: check trigger order!).
+      // In IN_PLACE_LAST_FILES: mcp_config.json is 4, plugin.json is 5, package.json is 6, .bridge-installed is 7!
+      // So failing .bridge-installed during publish guarantees mcp_config.json was already replaced and MUST be restored via scratchDir!
+      if (!String(from).includes('.restore-') && path.resolve(String(to)) === path.resolve(path.join(agDestination, '.bridge-installed'))) {
+        throw Object.assign(new Error('forced publish failure on .bridge-installed'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookCopy = hookFs(t, 'copyFileSync', original => (src, dst, mode) => {
+      if (restoreCopyFaults === 0 && String(dst).includes('.restore-') && path.basename(String(dst)) === 'mcp_config.json') {
+        restoreCopyFaults++;
+        // Leave partial `from` file behind to verify cleanup before retrying COPYFILE_EXCL.
+        fs.writeFileSync(dst, '{"partial":true}');
+        throw Object.assign(new Error('transient restore copyFile EBUSY'), { code: 'EBUSY' });
+      }
+      return original(src, dst, mode);
+    });
+
+    await assert.rejects(
+      main(['--antigravity'], {
+        homeDir,
+        env: { MULTI_AGENT_BRIDGE_STATE_DIR: altStateDir },
+        log() {},
+        execute() { assert.fail('must not run CLIs'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 25, fileTimeoutMs: 120 },
+      }),
+      /Could not update a runtime file in place.*Previous installation.*was restored/,
+    );
+    unhookRename();
+    unhookCopy();
+
+    assert.equal(restoreCopyFaults, 1, 'restore path must have hit and recovered from partial copyPrivateFile EBUSY');
+    assert.equal(fs.readFileSync(path.join(agDestination, 'mcp_config.json'), 'utf8'), originalMcpConfig);
+    assert.equal(antigravityStageKind(agDestination), 'owned');
   }
 });

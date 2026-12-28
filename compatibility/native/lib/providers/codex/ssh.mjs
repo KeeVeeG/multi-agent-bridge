@@ -2,7 +2,7 @@
 // This never opens the protected Desktop app-tools socket or starts a server.
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { encodeClientFrame, FrameBuffer, MAX_MESSAGE_BYTES as MAX_MESSAGE, readFrameLength, upgradeRequest } from './ws-jsonrpc.mjs';
+import { encodeClientFrame, FrameBuffer, MAX_FRAGMENTS, MAX_MESSAGE_BYTES as MAX_MESSAGE, readFrameLength, upgradeRequest } from './ws-jsonrpc.mjs';
 import { appServerError, markDeliveryUnknown, normalizeCodexThreadId, rpcReplyKind,
   submitAppServerInput, unconfirmedReply } from './daemon.mjs';
 import { beforeWrite, monotonicNow, stopError, throwIfStopped } from '../../call-time.mjs';
@@ -59,6 +59,7 @@ class SshRpc {
     this.pending = Buffer.alloc(0); this.calls = new Map(); this.id = 0;
     this.fragments = []; this.fragmentBytes = 0; this.fragmenting = false;
     this.closed = false; this.upgraded = false; this.signal = signal;
+    this.childExited = false; this.endGraceTimer = null; this.killTimer = null;
     this.openDetail = undefined; this.exitCode = undefined; this.stderrClass = undefined;
     this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject; });
     // Attach rejection handling immediately, including a synchronous spawn failure.
@@ -82,8 +83,11 @@ class SshRpc {
       });
       let diagnostic = '';
       this.child.stderr.setEncoding('utf8');
-      this.child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-4096); });
-      this.child.on('close', code => {
+      this.child.stderr.on('data', chunk => {
+        if (this.closed) return;
+        diagnostic = (diagnostic + chunk).slice(-4096);
+      });
+      const failClose = code => {
         // Fixed operator actions only; never carry remote stderr into a result.
         if (typeof code === 'number' && Number.isSafeInteger(code)) this.exitCode = code;
         this.stderrClass = classifyStderr(diagnostic);
@@ -98,13 +102,36 @@ class SshRpc {
         }
         this.fail(problem ? failure(`${problem[0]} ${problem[1]}`, problem[2], { nextAction: problem[1] })
           : failure('The configured SSH proxy closed before replying. Check connectivity to the configured host.', 'route_unavailable'));
+      };
+      this.child.on('exit', () => {
+        this.childExited = true;
+        if (this.killTimer) { clearTimeout(this.killTimer); this.killTimer = null; }
+      });
+      this.child.on('close', code => {
+        this.childExited = true;
+        if (this.killTimer) { clearTimeout(this.killTimer); this.killTimer = null; }
+        failClose(code);
       });
       this.child.stdin.on('error', () => {
         if (this.upgraded) this.fail(failure('Could not write to the configured SSH proxy.', 'route_unavailable'));
       });
       this.child.stdout.on('error', () => this.fail(failure('Could not read from the configured SSH proxy.', 'route_unavailable')));
       this.child.stderr.on('error', () => this.fail(failure('Could not read from the configured SSH proxy.', 'route_unavailable')));
-      this.child.stdout.on('end', () => { if (this.upgraded) this.fail(failure('The configured SSH proxy closed before replying.', 'route_unavailable')); });
+      this.child.stdout.on('end', () => {
+        if (this.closed) return;
+        if (this.upgraded) {
+          this.fail(failure('The configured SSH proxy closed before replying.', 'route_unavailable'));
+          return;
+        }
+        try { this.child.stdin.end(); } catch { /* closing */ }
+        if (!this.endGraceTimer) {
+          this.endGraceTimer = setTimeout(() => {
+            this.endGraceTimer = null;
+            if (!this.closed) failClose(null);
+          }, 250);
+          this.endGraceTimer.unref?.();
+        }
+      });
       this.child.stdout.on('data', chunk => { try { this.receive(chunk); } catch (error) { this.fail(error); } });
       // Drain stderr without exposing login banners, diagnostics, or credentials.
       this.child.stderr.resume();
@@ -178,6 +205,9 @@ class SshRpc {
           if (this.fragmenting) throw failure('Invalid Codex SSH fragmented message.', 'protocol_incompatible');
         } else if (opcode !== 0 || !this.fragmenting) {
           throw failure('Unsupported Codex SSH WebSocket frame.', 'protocol_incompatible');
+        }
+        if (this.fragments.length >= MAX_FRAGMENTS) {
+          throw failure('Codex SSH fragmented response exceeds the maximum fragment count.', 'protocol_incompatible');
         }
       }
       let length;
@@ -328,8 +358,29 @@ class SshRpc {
 
   close() {
     if (this.closed) return;
-    this.closed = true; clearTimeout(this.timer); this.signal?.removeEventListener('abort', this.abort);
-    this.child?.stdin?.destroy(); this.child?.kill();
+    this.closed = true;
+    clearTimeout(this.timer);
+    if (this.endGraceTimer) { clearTimeout(this.endGraceTimer); this.endGraceTimer = null; }
+    this.signal?.removeEventListener('abort', this.abort);
+    this.pending = Buffer.alloc(0);
+    this.fragments = [];
+    this.fragmentBytes = 0;
+    this.fragmenting = false;
+    this.frames.reset();
+    try { this.child?.stdin?.destroy(); } catch { /* closing */ }
+    try { this.child?.stdout?.destroy(); } catch { /* closing */ }
+    try { this.child?.stderr?.destroy(); } catch { /* closing */ }
+    try { this.child?.kill('SIGTERM'); } catch { /* already exited */ }
+    this.child?.unref?.();
+    if (this.child && !this.childExited && this.child.exitCode == null && this.child.signalCode == null) {
+      this.killTimer = setTimeout(() => {
+        this.killTimer = null;
+        if (!this.childExited && this.child.exitCode == null && this.child.signalCode == null) {
+          try { this.child.kill('SIGKILL'); } catch { /* already exited */ }
+        }
+      }, 1500);
+      this.killTimer.unref?.();
+    }
   }
 }
 

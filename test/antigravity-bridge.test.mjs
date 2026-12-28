@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -17,6 +19,7 @@ import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { CallDeadlineError } from '../lib/call-time.mjs';
+import { failure } from '../lib/outcome.mjs';
 import { defaultStateDir } from '../lib/state-directory.mjs';
 import { readProcessStart, stopProcessProbe } from '../lib/providers/claude/process.mjs';
 import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
@@ -2669,7 +2672,7 @@ test('R1-4: maybeAutoStartHost validates lsAddress/csrfToken, scrubs env, enforc
     spawned.push({ cmd, args, opts });
     return { on() {}, unref() {} };
   };
-  const baseNow = 1_750_000_000_000;
+  const baseNow = Date.now();
 
   // 1. Missing stateDir (when no caller record is written) fails open without spawning!
   const missingStateDir = path.join(fixture.root, 'does-not-exist-state');
@@ -5318,5 +5321,377 @@ test('R8-1 & R8-2: exact-ID subagent denial strips toolName/argsHash without poi
     } finally {
       mockRename.mock.restore();
     }
+  }
+});
+
+test('R9 C2 P1-5 & P2-1 & P2-2: caller retry floors & state_busy preservation, hook autostart stale-guard/clock-skew/sharing-retry, and bounded stream settle', async t => {
+  // 1. C2 P1-5a: readEventFile guarantees >= 2 retries on CALLER_FILE_CHANGED even after a CPU stall exceeding until,
+  //    throws state_busy when denied-*.json exhausts CALLER_FILE_CHANGED (or any file exhausts Windows sharing errors),
+  //    and respects signal abort!
+  {
+    const fixture = await nativeFixture(t);
+    const now = Date.now();
+    const argsHash = hashAntigravityArgs({ app: 'claude' });
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'ag-r9-retry-ok',
+      toolName: 'list_conversations',
+      argsHash,
+      event: 'PreToolUse',
+      now,
+    });
+    const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+    const ptuFile = path.join(callersDir, fs.readdirSync(callersDir).find(n => n.startsWith('ptu-')));
+
+    // Simulate a >1000ms CPU stall on attempt 1 + transient CALLER_FILE_CHANGED on attempts 1 & 2, succeeding on attempt 3!
+    const origOpen = fs.openSync;
+    const origClose = fs.closeSync;
+    const origFstat = fs.fstatSync;
+    const origPerfNow = performance.now.bind(performance);
+    let clockOffset = 0;
+    let ptuOpenAttempts = 0;
+    const trackedFds = new Set();
+    t.mock.method(performance, 'now', () => origPerfNow() + clockOffset);
+    t.mock.method(fs, 'openSync', (target, ...rest) => {
+      const fd = origOpen(target, ...rest);
+      if (path.resolve(String(target)) === path.resolve(ptuFile)) {
+        ptuOpenAttempts++;
+        trackedFds.add(fd);
+        if (ptuOpenAttempts === 1) clockOffset += 2_000; // Exceed 500ms budget immediately on attempt 1!
+      }
+      return fd;
+    });
+    t.mock.method(fs, 'closeSync', fd => { trackedFds.delete(fd); return origClose(fd); });
+    t.mock.method(fs, 'fstatSync', (fd, opts) => {
+      const stat = origFstat(fd, opts);
+      if (trackedFds.has(fd) && ptuOpenAttempts <= 2) {
+        return {
+          ...stat,
+          isFile: () => true,
+          isSymbolicLink: () => false,
+          size: typeof stat.size === 'bigint' ? stat.size + 1n : stat.size + 1,
+        };
+      }
+      return stat;
+    });
+    try {
+      const matched = lookupAntigravityCaller({
+        stateDir: fixture.stateDir,
+        toolName: 'list_conversations',
+        argsHash,
+        now: now + 1,
+        consume: false,
+      });
+      assert.equal(matched?.conversationId, 'ag-r9-retry-ok');
+      assert.equal(ptuOpenAttempts, 3, 'readEventFile must guarantee at least 2 retries even after attempt 1 stalls past until');
+    } finally {
+      t.mock.restoreAll();
+    }
+
+    // Exhausted CALLER_FILE_CHANGED on denied-*.json throws state_busy (never silently returns null!).
+    recordDeniedAntigravityCall({
+      stateDir: fixture.stateDir,
+      toolCallId: 'tc-r9-denied-busy',
+      toolName: 'list_conversations',
+      argsHash,
+      now: now + 2,
+    });
+    const deniedFile = path.join(callersDir, fs.readdirSync(callersDir).find(n => n.startsWith('denied-')));
+    let deniedAttempts = 0;
+    const deniedFds = new Set();
+    let deniedOffset = 0;
+    t.mock.method(performance, 'now', () => origPerfNow() + deniedOffset);
+    t.mock.method(fs, 'openSync', (target, ...rest) => {
+      const fd = origOpen(target, ...rest);
+      if (path.resolve(String(target)) === path.resolve(deniedFile)) {
+        deniedAttempts++;
+        deniedFds.add(fd);
+        deniedOffset += 2_000;
+      }
+      return fd;
+    });
+    t.mock.method(fs, 'closeSync', fd => { deniedFds.delete(fd); return origClose(fd); });
+    t.mock.method(fs, 'fstatSync', (fd, opts) => {
+      const stat = origFstat(fd, opts);
+      if (deniedFds.has(fd)) {
+        return {
+          ...stat,
+          isFile: () => true,
+          isSymbolicLink: () => false,
+          size: typeof stat.size === 'bigint' ? stat.size + 1n : stat.size + 1,
+        };
+      }
+      return stat;
+    });
+    try {
+      assert.throws(
+        () => lookupAntigravityCaller({
+          stateDir: fixture.stateDir,
+          toolCallId: 'tc-r9-denied-busy',
+          toolName: 'list_conversations',
+          argsHash,
+          now: now + 3,
+        }),
+        err => err?.reason === 'state_busy' && err?.code === 'CALLER_FILE_CHANGED',
+        'exhausted CALLER_FILE_CHANGED on denied-*.json must throw state_busy',
+      );
+      assert.equal(deniedAttempts, 3, 'denied-*.json read must still perform 1 initial + 2 guaranteed retries');
+    } finally {
+      t.mock.restoreAll();
+    }
+
+    // Windows sharing error on claimPtuFile guarantees >= 2 retries after stall and respects abort signal.
+    if (process.platform === 'win32') {
+      const claimFixture = await nativeFixture(t);
+      recordAntigravityCaller({
+        stateDir: claimFixture.stateDir,
+        conversationId: 'ag-r9-claim-retry',
+        toolName: 'list_conversations',
+        argsHash,
+        event: 'PreToolUse',
+        now,
+      });
+      const origRename = fs.renameSync;
+      let renameAttempts = 0;
+      let claimOffset = 0;
+      t.mock.method(performance, 'now', () => origPerfNow() + claimOffset);
+      t.mock.method(fs, 'renameSync', (src, dst) => {
+        if (path.basename(String(src)).startsWith('ptu-')) {
+          renameAttempts++;
+          if (renameAttempts === 1) claimOffset += 2_000;
+          if (renameAttempts <= 2) throw Object.assign(new Error('sharing'), { code: 'EBUSY' });
+        }
+        return origRename(src, dst);
+      });
+      try {
+        const claimed = lookupAntigravityCaller({
+          stateDir: claimFixture.stateDir,
+          toolName: 'list_conversations',
+          argsHash,
+          now: now + 1,
+        });
+        assert.equal(claimed?.conversationId, 'ag-r9-claim-retry');
+        assert.equal(renameAttempts, 3, 'claimPtuFile must guarantee at least 2 sharing retries even after CPU stall');
+      } finally {
+        t.mock.restoreAll();
+      }
+
+      // Aborting signal during claimPtuFile stops retries immediately with AbortError.
+      const abortFixture = await nativeFixture(t);
+      recordAntigravityCaller({
+        stateDir: abortFixture.stateDir,
+        conversationId: 'ag-r9-claim-abort',
+        toolName: 'list_conversations',
+        argsHash,
+        event: 'PreToolUse',
+        now,
+      });
+      const ac = new AbortController();
+      t.mock.method(fs, 'renameSync', (src, dst) => {
+        if (path.basename(String(src)).startsWith('ptu-')) {
+          ac.abort(new DOMException('cancelled', 'AbortError'));
+          throw Object.assign(new Error('sharing'), { code: 'EBUSY' });
+        }
+        return origRename(src, dst);
+      });
+      try {
+        assert.throws(
+          () => lookupAntigravityCaller({
+            stateDir: abortFixture.stateDir,
+            toolName: 'list_conversations',
+            argsHash,
+            now: now + 1,
+            signal: ac.signal,
+          }),
+          err => err?.name === 'AbortError',
+          'claimPtuFile retries must be gated by throwIfStopped(signal)',
+        );
+      } finally {
+        t.mock.restoreAll();
+      }
+
+      // Exhausted Windows sharing error in readEventFile wraps as state_busy.
+      const busyReadFixture = await nativeFixture(t);
+      recordAntigravityCaller({
+        stateDir: busyReadFixture.stateDir,
+        conversationId: 'ag-r9-read-busy',
+        event: 'SessionStart',
+        now,
+      });
+      let busyOffset = 0;
+      let busyReadAttempts = 0;
+      t.mock.method(performance, 'now', () => origPerfNow() + busyOffset);
+      t.mock.method(fs, 'openSync', (target, ...rest) => {
+        if (path.basename(String(target)).startsWith('ses-')) {
+          busyReadAttempts++;
+          busyOffset += 2_000;
+          throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+        }
+        return origOpen(target, ...rest);
+      });
+      try {
+        assert.throws(
+          () => lookupAntigravityCaller({ stateDir: busyReadFixture.stateDir, now: now + 1 }),
+          err => err?.reason === 'state_busy' && err?.code === 'EBUSY',
+          'exhausted Windows sharing error in readEventFile must throw state_busy',
+        );
+        assert.equal(busyReadAttempts, 3);
+      } finally {
+        t.mock.restoreAll();
+      }
+    }
+  }
+
+  // 2. C2 P1-5b: resolveAntigravityCaller({ verify: true }) preserves error.reason === 'state_busy'
+  //    instead of downgrading transient state_busy into permanent caller_invalid!
+  {
+    const fixture = await nativeFixture(t);
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: { 'antigravity.google/conversation_id': 'ag-r9-busy-verify' },
+        env: {},
+        verify: true,
+        antigravity: {
+          get: async () => { throw failure('Antigravity host registry is temporarily busy; retry.', 'state_busy', { code: 'HOST_CHANGED' }); },
+        },
+      }),
+      err => err?.reason === 'state_busy' && err?.code === 'HOST_CHANGED',
+      'resolveAntigravityCaller(verify:true) must preserve state_busy without downgrading to caller_invalid',
+    );
+  }
+
+  // 3. C2 P2-1: removeExpiredAutoStartMarker cleans stale & future-skewed guards, isAutoStartMarkerExpired expires
+  //    future clock skew (>60s), and Windows sharing errors on unlink/wx retry within 250ms.
+  {
+    const fixture = await nativeFixture(t);
+    const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+    fs.mkdirSync(callersDir, { recursive: true, mode: 0o700 });
+    const lsAddress = '127.0.0.1:45581';
+    const csrfToken = 'csrf-r9-p2-1';
+    const lsKey = computeLsKey(lsAddress, csrfToken);
+    const markerPath = path.join(callersDir, `autostart-${lsKey}.lock`);
+    const guardPath = path.join(callersDir, `.tmp-autostart-${lsKey}.lock`);
+    const env = {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    };
+    const now = Date.now();
+
+    // 3a. Stale guard (>5s old) on expired marker is unlinked once and autostart succeeds!
+    fs.writeFileSync(markerPath, `${now - 45_000}\n`);
+    fs.writeFileSync(guardPath, '');
+    const staleSec = (now - 10_000) / 1000;
+    fs.utimesSync(guardPath, staleSec, staleSec);
+    let spawned = 0;
+    await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r9-guard' }, env, [], {
+      now,
+      spawnImpl: () => { spawned++; return { on() {}, unref() {} }; },
+    });
+    assert.equal(spawned, 1, 'stale .tmp guard (>5s old) must be unlinked so expired autostart marker can be reclaimed');
+    assert.equal(fs.existsSync(guardPath), false, 'guard must be cleaned up after takeover');
+
+    // 3b. Fresh guard (<5s old) blocks takeover (no duplicate spawn)!
+    fs.writeFileSync(markerPath, `${now - 45_000}\n`);
+    fs.writeFileSync(guardPath, '');
+    const freshSec = (now - 1_000) / 1000;
+    fs.utimesSync(guardPath, freshSec, freshSec);
+    await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r9-guard' }, env, [], {
+      now,
+      spawnImpl: () => { spawned++; return { on() {}, unref() {} }; },
+    });
+    assert.equal(spawned, 1, 'fresh .tmp guard (<5s old) must not be unlinked');
+    fs.unlinkSync(guardPath);
+
+    // 3c. Future-skewed marker payload (>60s in the future) AND future-skewed guard (>60s in the future) are treated as expired!
+    fs.writeFileSync(markerPath, `${now + 120_000}\n`);
+    fs.writeFileSync(guardPath, '');
+    const futureSec = (now + 120_000) / 1000;
+    fs.utimesSync(guardPath, futureSec, futureSec);
+    await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r9-guard' }, env, [], {
+      now,
+      spawnImpl: () => { spawned++; return { on() {}, unref() {} }; },
+    });
+    assert.equal(spawned, 2, 'future-skewed (>60s) marker and guard must be treated as expired');
+
+    // 3d. Future-skewed mtime (>60s in the future, even with normal payload) is treated as expired!
+    fs.writeFileSync(markerPath, `${now - 1_000}\n`);
+    fs.utimesSync(markerPath, futureSec, futureSec);
+    await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r9-guard' }, env, [], {
+      now,
+      spawnImpl: () => { spawned++; return { on() {}, unref() {} }; },
+    });
+    assert.equal(spawned, 3, 'future-skewed (>60s) marker mtime must be treated as expired');
+
+    // 3e. Windows sharing retry on unlinkSync(file) and writeFileSync(markerPath, wx)!
+    if (process.platform === 'win32') {
+      fs.writeFileSync(markerPath, `${now - 45_000}\n`);
+      const origUnlink = fs.unlinkSync;
+      const origWrite = fs.writeFileSync;
+      let unlinkBusy = 0;
+      let wxBusy = 0;
+      t.mock.method(fs, 'unlinkSync', (target, ...rest) => {
+        if (path.resolve(String(target)) === path.resolve(markerPath) && unlinkBusy < 2) {
+          unlinkBusy++;
+          throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+        }
+        return origUnlink(target, ...rest);
+      });
+      t.mock.method(fs, 'writeFileSync', (target, data, opts, ...rest) => {
+        if (path.resolve(String(target)) === path.resolve(markerPath) && opts?.flag === 'wx' && unlinkBusy >= 2 && wxBusy < 2) {
+          wxBusy++;
+          throw Object.assign(new Error('locked'), { code: 'EPERM' });
+        }
+        return origWrite(target, data, opts, ...rest);
+      });
+      try {
+        await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r9-guard' }, env, [], {
+          now,
+          spawnImpl: () => { spawned++; return { on() {}, unref() {} }; },
+        });
+        assert.equal(unlinkBusy, 2);
+        assert.equal(wxBusy, 2);
+        assert.equal(spawned, 4, 'autostart unlink and wx create must retry Windows sharing errors');
+      } finally {
+        t.mock.restoreAll();
+      }
+    }
+  }
+
+  // 4. C2 P2-2: readBoundedStream settles immediately on already-destroyed/readableEnded streams,
+  //    settles when stream emits 'close' without 'end', and ignores late 'data' after done!
+  {
+    const fixture = await nativeFixture(t);
+    const hookEnv = { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir };
+
+    // 4a. Already-destroyed stream -> settles without hanging!
+    const destroyedStdin = new PassThrough();
+    destroyedStdin.destroy();
+    const outDestroyed = new PassThrough();
+    await runAntigravityCallerHook({ stdin: destroyedStdin, stdout: outDestroyed, env: hookEnv, argv: [] });
+    assert.equal(outDestroyed.read()?.toString('utf8'), '{}\n');
+
+    // 4b. Already-readableEnded stream -> settles without hanging!
+    const endedStdin = new PassThrough();
+    endedStdin.end();
+    endedStdin.resume();
+    await new Promise(resolve => endedStdin.once('end', resolve));
+    assert.equal(endedStdin.readableEnded, true);
+    const outEnded = new PassThrough();
+    await runAntigravityCallerHook({ stdin: endedStdin, stdout: outEnded, env: hookEnv, argv: [] });
+    assert.equal(outEnded.read()?.toString('utf8'), '{}\n');
+
+    // 4c. Stream emits 'close' without 'end' (plus late 'data' after close) -> settles cleanly without hanging!
+    const closeOnlyStdin = Object.assign(new EventEmitter(), { destroyed: false, readableEnded: false });
+    const outCloseOnly = new PassThrough();
+    const closePromise = runAntigravityCallerHook({ stdin: closeOnlyStdin, stdout: outCloseOnly, env: hookEnv, argv: [] });
+    await delay(10);
+    closeOnlyStdin.emit('data', Buffer.from(JSON.stringify({ hookEventName: 'SessionStart', conversationId: 'ag-close-only' })));
+    closeOnlyStdin.emit('close');
+    closeOnlyStdin.emit('data', Buffer.from('late data after close'));
+    await closePromise;
+    assert.equal(outCloseOnly.read()?.toString('utf8'), '{}\n');
+    assert.equal(lookupAntigravityCaller({ stateDir: fixture.stateDir })?.conversationId, 'ag-close-only');
   }
 });

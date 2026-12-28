@@ -1486,6 +1486,8 @@ test('v2.1.1: knownRootIds-first, caller-hook seeding, foreground cap, timeoutBa
     state: { runState: 'RUN_STATE_IDLE' },
   });
   assert.equal(stallSub, true);
+  // Reset any Pass 1 backoff entry so Step 3 specifically exercises backfill's timeout -> timeoutBackoffCache transition.
+  listState.timeoutBackoffCache.clear();
   // Make stalledSubId time out in backfill -> enters timeoutBackoffCache -> next pass skips it with 0 RPCs!
   const timedOutBackfill = await backfillAntigravityDiskIndex({
     lsAddress: server.lsAddress,
@@ -2852,7 +2854,7 @@ test('R8-4/5/6/8/9: sync socket guard & strict loopback check, unquoted %~dp0<ex
     let rpcCalls = 0;
     const server = await mockConnectServer(t, async (_info, _req, res) => {
       rpcCalls++;
-      await new Promise(resolve => setTimeout(resolve, 400));
+      await new Promise(resolve => setTimeout(resolve, 600));
       if (!res.destroyed && !res.writableEnded) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ conversations: [] }));
@@ -2897,8 +2899,8 @@ test('R8-4/5/6/8/9: sync socket guard & strict loopback check, unquoted %~dp0<ex
     assert.deepEqual(staleResult.conversations.map(c => c.conversation_id), ['conv-cached-r8-8']);
     assert.ok(staleResult.warnings.includes(ANTIGRAVITY_STALE_LIST_WARNING));
 
-    // 4c. When discovery consumes part of a 1_000ms budget (e.g. 500ms via waitForIdle), Rule B computes probeTimeoutMs
-    //     from the REMAINING budget (~500ms * 0.4 <= 220ms), NOT the initial effectiveBudgetMs (1000 * 0.4 = 400ms)!
+    // 4c. When discovery consumes part of a 1_500ms budget (e.g. 650ms via waitForIdle), Rule B computes probeTimeoutMs
+    //     from the REMAINING budget (~850ms * 0.4 <= 450ms), NOT the initial effectiveBudgetMs (1500 * 0.4 = 600ms)!
     const diagDir = path.join(fixture.root, 'diag-r8-8');
     fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
     let waitedOnce = false;
@@ -2913,14 +2915,14 @@ test('R8-4/5/6/8/9: sync socket guard & strict loopback check, unquoted %~dp0<ex
         lsAddress: server.lsAddress,
         csrfToken: 'csrf-r8-8',
         limit: 10,
-        timeoutMs: 1_000,
+        timeoutMs: 1_500,
         env,
         listState: createAntigravityListState(),
         scanChunkSize: 2,
         waitForIdle: () => {
           if (waitedOnce) return Promise.resolve();
           waitedOnce = true;
-          return new Promise(resolve => setTimeout(resolve, 500));
+          return new Promise(resolve => setTimeout(resolve, 650));
         },
       })),
       err => err?.reason === 'route_unverified',
@@ -2928,8 +2930,8 @@ test('R8-4/5/6/8/9: sync socket guard & strict loopback check, unquoted %~dp0<ex
     const rpcEvents = readDiagnosticEvents({ stateDir: diagDir, limit: 50 }).filter(ev => ev.phase === 'ls_rpc');
     assert.ok(rpcEvents.length >= 1, 'expected at least one ls_rpc diagnostic span');
     assert.ok(
-      rpcEvents[0].budget_ms <= 250,
-      `Rule B probeTimeoutMs must derive from remaining budget (~200ms), not initial effectiveBudgetMs (400ms); saw ${rpcEvents[0].budget_ms}`,
+      rpcEvents[0].budget_ms <= 450,
+      `Rule B probeTimeoutMs must derive from remaining budget (~340ms), not initial effectiveBudgetMs (600ms); saw ${rpcEvents[0].budget_ms}`,
     );
   }
 
@@ -3067,6 +3069,459 @@ test('R8-4/5/6/8/9: sync socket guard & strict loopback check, unquoted %~dp0<ex
         'awaitIdleUntilSoftStop must propagate BRIDGE_DEADLINE (never ABORT_ERR) when signal aborts with BRIDGE_DEADLINE',
       );
       assert.ok(idleCalls >= 1, 'expected awaitIdleUntilSoftStop waitForIdle to be invoked');
+    }
+  }
+});
+
+test('R9 C2 P1-1 & P1-2: executeCli treats MAXBUFFER as delivery_unconfirmed, closes stdin, enforces wall-clock timer, and terminates process tree / escalates SIGKILL', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  // Mock LS that always falls back from Connect SendAgentMessage to CLI via HTTP 404.
+  const server = await mockConnectServer(t, (_info, _req, res) => {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+  const fakeBinary = { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] };
+
+  // 1. C2 P1-1: ERR_CHILD_PROCESS_STDIO_MAXBUFFER is ALWAYS delivery_unconfirmed (deliveryUnknown: true)
+  //    even when stdout/stderr contain pre-delivery regex traps (usage:, permission_denied, ECONNREFUSED, not_found)!
+  {
+    const diagDir = path.join(fixture.root, 'diag-r9-maxbuf');
+    fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+    await assert.rejects(
+      runWithDiagContext({
+        stateDir: diagDir,
+        env: { MULTI_AGENT_BRIDGE_LOG: 'debug' },
+        comp: 'antigravity',
+        op: 'r9_maxbuf',
+        app: 'antigravity',
+      }, () => sendAntigravityMessageDirect({
+        lsAddress: server.lsAddress,
+        csrfToken: 'csrf-r9-cli',
+        conversationId: 'conv-r9-maxbuf',
+        text: 'hello maxbuffer',
+        binary: fakeBinary,
+        execFileImpl: (_cmd, _args, _opts, cb) => {
+          const err = Object.assign(new RangeError('stdout maxBuffer length exceeded'), {
+            code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+          });
+          queueMicrotask(() => cb(
+            err,
+            'usage: agentapi send-message\n{"code":"not_found"}',
+            'permission_denied connectex: connection refused ECONNREFUSED',
+          ));
+          return { kill() {}, stdin: Object.assign(new EventEmitter(), { end() {} }) };
+        },
+      })),
+      err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true,
+      'ERR_CHILD_PROCESS_STDIO_MAXBUFFER must never fall through to pre-delivery regex classifiers',
+    );
+    const cliSpan = readDiagnosticEvents({ stateDir: diagDir, limit: 20 }).find(ev => ev.phase === 'cli_exec');
+    assert.ok(cliSpan, 'expected cli_exec diagnostic span');
+    assert.equal(cliSpan.wrote, true);
+    assert.equal(cliSpan.killed, true);
+    assert.equal(cliSpan.detail, 'cli_killed');
+    assert.equal(cliSpan.err_code, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+  }
+
+  // 2. C2 P1-2a: Immediately attaches stdin error handler and calls stdin.end() on spawn; clears timer on success.
+  {
+    let stdinEnded = false;
+    let stdinErrorListenerCount = 0;
+    const receipt = await sendAntigravityMessageDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'csrf-r9-cli',
+      conversationId: 'conv-r9-stdin',
+      text: 'hello stdin close',
+      binary: fakeBinary,
+      cliTimeoutMs: 5_000,
+      execFileImpl: (_cmd, _args, _opts, cb) => {
+        const fakeStdin = Object.assign(new EventEmitter(), {
+          end() {
+            stdinEnded = true;
+            stdinErrorListenerCount = this.listenerCount('error');
+            this.emit('error', Object.assign(new Error('EPIPE on stdin'), { code: 'EPIPE' }));
+          },
+        });
+        setTimeout(() => cb(null, JSON.stringify({ response: { sendMessage: { recipientId: 'conv-r9-stdin' } } }), ''), 15);
+        return { pid: 54321, kill() {}, stdin: fakeStdin };
+      },
+    });
+    assert.equal(receipt.status, 'submitted');
+    assert.equal(stdinEnded, true, 'executeCli must immediately call child.stdin.end() after spawn');
+    assert.ok(stdinErrorListenerCount >= 1, 'executeCli must attach error listener on child.stdin before end()');
+  }
+
+  // 3. C2 P1-2b: Wall-clock timer fires even WITHOUT a caller signal, terminates child + invokes Windows taskkill.exe /T /F /PID,
+  //    and rejects with delivery_unconfirmed (deliveryUnknown: true).
+  {
+    let killed = 0;
+    const taskkillCalls = [];
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress: server.lsAddress,
+        csrfToken: 'csrf-r9-cli',
+        conversationId: 'conv-r9-timeout-win',
+        text: 'hello cli timeout',
+        binary: fakeBinary,
+        cliTimeoutMs: 80,
+        platform: 'win32',
+        execFileImpl: () => ({
+          pid: 42424,
+          exitCode: null,
+          signalCode: null,
+          kill() { killed++; },
+          stdin: Object.assign(new EventEmitter(), { end() {} }),
+        }),
+        spawnImpl: (cmd, args, opts) => {
+          let unrefd = false;
+          taskkillCalls.push({ cmd, args, opts, markUnref: () => { unrefd = true; }, wasUnrefd: () => unrefd });
+          return Object.assign(new EventEmitter(), { unref() { unrefd = true; } });
+        },
+      }),
+      err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true,
+      'hung CLI without caller signal must time out via executeCli timer as delivery_unconfirmed',
+    );
+    assert.equal(killed, 1, 'timeout must call child.kill()');
+    assert.equal(taskkillCalls.length, 1, 'win32 terminateChild must spawn taskkill.exe for positive integer pid');
+    assert.match(taskkillCalls[0].cmd, /\\System32\\taskkill\.exe$/i);
+    assert.deepEqual(taskkillCalls[0].args, ['/T', '/F', '/PID', '42424']);
+    assert.equal(taskkillCalls[0].opts.detached, true);
+    assert.equal(taskkillCalls[0].opts.stdio, 'ignore');
+    assert.equal(taskkillCalls[0].opts.windowsHide, true);
+    assert.equal(taskkillCalls[0].wasUnrefd(), true);
+  }
+
+  // 4. C2 P1-2c: POSIX terminateChild on abort escalates to SIGKILL after 1.5s unless child emits 'exit' first.
+  {
+    // 4a. Child ignores SIGTERM -> receives SIGKILL after 1.5s!
+    const ac1 = new AbortController();
+    const signals1 = [];
+    const child1 = Object.assign(new EventEmitter(), {
+      pid: 77701,
+      exitCode: null,
+      signalCode: null,
+      kill(sig) { signals1.push(sig ?? 'SIGTERM'); },
+      stdin: Object.assign(new EventEmitter(), { end() {} }),
+    });
+    const p1 = sendAntigravityMessageDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'csrf-r9-cli',
+      conversationId: 'conv-r9-posix-1',
+      text: 'posix sigkill',
+      binary: fakeBinary,
+      signal: ac1.signal,
+      platform: 'linux',
+      execFileImpl: () => child1,
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    ac1.abort(new DOMException('cancelled', 'AbortError'));
+    await assert.rejects(p1, err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true);
+    assert.deepEqual(signals1, ['SIGTERM']);
+    await new Promise(resolve => setTimeout(resolve, 1_650));
+    assert.deepEqual(signals1, ['SIGTERM', 'SIGKILL'], 'POSIX terminateChild must escalate to SIGKILL after 1.5s');
+
+    // 4b. Child exits cleanly on SIGTERM -> 'exit' cancels SIGKILL timer!
+    const ac2 = new AbortController();
+    const signals2 = [];
+    const child2 = Object.assign(new EventEmitter(), {
+      pid: 77702,
+      exitCode: null,
+      signalCode: null,
+      kill(sig) {
+        signals2.push(sig ?? 'SIGTERM');
+        if (!sig) {
+          setTimeout(() => {
+            child2.signalCode = 'SIGTERM';
+            child2.emit('exit', null, 'SIGTERM');
+          }, 20);
+        }
+      },
+      stdin: Object.assign(new EventEmitter(), { end() {} }),
+    });
+    const p2 = sendAntigravityMessageDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'csrf-r9-cli',
+      conversationId: 'conv-r9-posix-2',
+      text: 'posix clean exit',
+      binary: fakeBinary,
+      signal: ac2.signal,
+      platform: 'linux',
+      execFileImpl: () => child2,
+    });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    ac2.abort(new DOMException('cancelled', 'AbortError'));
+    await assert.rejects(p2, err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true);
+    await new Promise(resolve => setTimeout(resolve, 1_650));
+    assert.deepEqual(signals2, ['SIGTERM'], 'POSIX SIGKILL escalation must be cleared when child exits');
+  }
+});
+
+test('R9 C2 P1-3 & P1-4: recency knownRootMtimes eviction, olderRootCache, stopTarget capping, timeoutBackoffCache pre-stat skip, and backfillBackedOffUntil early bailout', async t => {
+  const fixture = await nativeFixture(t);
+
+  // 1. C2 P1-3a: recordKnownRoot evicts lowest mtimeMs (never letting older backfill roots evict newer active roots)
+  //    and records strictly older roots in bounded olderRootCache.
+  {
+    const state = createAntigravityListState();
+    const newerIds = [];
+    for (let i = 1; i <= 200; i++) {
+      const id = `91000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+      newerIds.push(id);
+      state.recordKnownRoot(id, 10_000 + i);
+    }
+    assert.equal(state.knownRootIds.size, 200);
+    // Insert 15 strictly older backfill roots -> ZERO newer roots evicted; all 15 enter olderRootCache!
+    const olderIds = [];
+    for (let i = 1; i <= 15; i++) {
+      const id = `92000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+      olderIds.push(id);
+      state.recordKnownRoot(id, 100 + i);
+    }
+    assert.equal(state.knownRootIds.size, 200);
+    for (const id of newerIds) {
+      assert.equal(state.knownRootIds.has(id), true, `older backfill root must never evict newer root ${id}`);
+    }
+    for (let i = 0; i < olderIds.length; i++) {
+      assert.equal(state.olderRootCache.get(olderIds[i])?.mtimeMs, 101 + i);
+    }
+    // Insert 1 brand-new root newer than all 200 -> evicts ONLY the lowest-mtime entry (newerIds[0], mtime 10_001) into olderRootCache!
+    const newestId = '93000000-0000-4000-8000-000000000001';
+    state.recordKnownRoot(newestId, 99_999);
+    assert.equal(state.knownRootIds.size, 200);
+    assert.equal(state.knownRootIds.has(newestId), true);
+    assert.equal(state.knownRootIds.has(newerIds[0]), false, 'lowest-mtime root must be evicted when a newer root arrives');
+    assert.equal(state.knownRootIds.has(newerIds[1]), true);
+    assert.equal(state.olderRootCache.get(newerIds[0])?.mtimeMs, 10_001);
+  }
+
+  // 2. C2 P1-3b & P1-3c: >200 historical roots on disk + backfill + mtime invalidation + mustCheckCount stopTarget cap & fallback.
+  {
+    const appData = path.join(fixture.root, 'r9-p1-3-disk');
+    const convDir = path.join(appData, 'conversations');
+    fs.mkdirSync(convDir, { recursive: true });
+    const baseSec = Math.floor(Date.now() / 1000) - 500;
+    const allIds = [];
+    const mtimeById = new Map();
+    for (let i = 1; i <= 212; i++) {
+      const id = `94000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+      allIds.push(id);
+      const file = path.join(convDir, `${id}.db`);
+      fs.writeFileSync(file, '');
+      fs.utimesSync(file, baseSec + i, baseSec + i);
+      mtimeById.set(id, fs.lstatSync(file).mtimeMs);
+    }
+    const archivedSet = new Set();
+    const probed = [];
+    const server = await mockConnectServer(t, ({ url, json }, _req, res) => {
+      if (url === '/product.v1.ConversationService/GetConversation') {
+        probed.push(json.conversationId);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversation: {
+            id: json.conversationId,
+            annotations: { title: `Root ${json.conversationId.slice(-3)}`, archived: archivedSet.has(json.conversationId) },
+            state: { runState: 'RUN_STATE_IDLE', updateTime: new Date((baseSec + Number(json.conversationId.slice(-3))) * 1000).toISOString() },
+          },
+        }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations: [] }));
+    });
+
+    const listState = createAntigravityListState();
+    listState.boundConversationsDir = convDir;
+    listState.preferDiskIndexUntil = performance.now() + 60_000;
+    // Seed the newest 200 roots (indices 12..211, IDs 13..212) into knownRootIds.
+    for (let i = 12; i < 212; i++) {
+      listState.recordKnownRoot(allIds[i], mtimeById.get(allIds[i]));
+    }
+    assert.equal(listState.knownRootIds.size, 200);
+
+    // Backfill discovers the 12 older historical roots (IDs 1..12) into olderRootCache without evicting any of the 200 newer roots!
+    const bf1 = await backfillAntigravityDiskIndex({
+      lsAddress: server.lsAddress,
+      csrfToken: 'csrf-r9-p1-3',
+      listState,
+      maxProbes: 50,
+      yieldMs: 0,
+    });
+    assert.equal(bf1.scanned, 12);
+    assert.equal(bf1.remaining, 0);
+    assert.equal(listState.knownRootIds.size, 200);
+    assert.equal(listState.knownRootIds.has(allIds[211]), true, 'newest root must not be evicted by historical backfill');
+    assert.equal(listState.olderRootCache.size, 12);
+
+    // Immediate second backfill does 0 RPCs (no endless re-probing of >200 historical roots!).
+    probed.length = 0;
+    const bf2 = await backfillAntigravityDiskIndex({
+      lsAddress: server.lsAddress,
+      csrfToken: 'csrf-r9-p1-3',
+      listState,
+      maxProbes: 50,
+      yieldMs: 0,
+    });
+    assert.equal(bf2.scanned, 0);
+    assert.equal(probed.length, 0, 'cached olderRootCache entries must not be endlessly re-probed');
+
+    // Foreground scan with limit=5 (stopTarget=10) probes ONLY top 10 known roots (NOT all 200!), with hasMoreUncached:false!
+    probed.length = 0;
+    let warmMetrics = null;
+    const warmRes = await listAntigravityConversationsDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'csrf-r9-p1-3',
+      limit: 5,
+      env: { ANTIGRAVITY_APP_DATA_DIR: appData },
+      listState,
+      concurrency: 1,
+      onMetrics: m => { warmMetrics = m; },
+    });
+    assert.equal(probed.length, 10, `expected only stopTarget=10 known roots probed, got ${probed.length}`);
+    assert.equal(warmRes.conversations.length, 5);
+    assert.deepEqual(warmRes.warnings, []);
+    assert.equal(warmMetrics?.hasMoreUncached, false);
+
+    // Archive 4 of the top 10 known roots -> scan falls back into olderKnownEntries behind mustCheckCount to reach stopTarget=10!
+    for (let i = 208; i < 212; i++) archivedSet.add(allIds[i]);
+    probed.length = 0;
+    const fallbackRes = await listAntigravityConversationsDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'csrf-r9-p1-3',
+      limit: 5,
+      env: { ANTIGRAVITY_APP_DATA_DIR: appData },
+      listState,
+      concurrency: 1,
+    });
+    assert.equal(probed.length, 14, `expected 10 top + 4 olderKnownEntries fallback probes, got ${probed.length}`);
+    assert.equal(fallbackRes.conversations.length, 5);
+    assert.equal(fallbackRes.conversations[0].conversation_id, allIds[207]);
+    assert.deepEqual(fallbackRes.warnings, []);
+
+    // Touch an olderRootCache file (allIds[0]) to a newer mtime -> olderRootCache invalidates and promotes it into knownRootIds!
+    const revivedFile = path.join(convDir, `${allIds[0]}.db`);
+    fs.utimesSync(revivedFile, baseSec + 400, baseSec + 400);
+    probed.length = 0;
+    const bf3 = await backfillAntigravityDiskIndex({
+      lsAddress: server.lsAddress,
+      csrfToken: 'csrf-r9-p1-3',
+      listState,
+      maxProbes: 50,
+      yieldMs: 0,
+    });
+    assert.equal(bf3.scanned, 1);
+    assert.deepEqual(probed, [allIds[0]]);
+    assert.equal(listState.knownRootIds.has(allIds[0]), true, 'modified olderRootCache file must invalidate and promote into knownRootIds');
+  }
+
+  // 3. C2 P1-4: hasMoreUncached excludes backedOffCount while partial preserves stale snapshot;
+  //    backfill skips timeoutBackoffCache BEFORE fs.promises.lstat; backfillBackedOffUntil bails out early with 0 readdir/lstat/RPCs!
+  {
+    const appData = path.join(fixture.root, 'r9-p1-4-backoff');
+    const convDir = path.join(appData, 'conversations');
+    fs.mkdirSync(convDir, { recursive: true });
+    const stalledA = '95000000-0000-4000-8000-000000000001';
+    const stalledB = '95000000-0000-4000-8000-000000000002';
+    const otherC = '95000000-0000-4000-8000-000000000003';
+    for (const id of [stalledA, stalledB, otherC]) {
+      fs.writeFileSync(path.join(convDir, `${id}.db`), '');
+    }
+    let getCalls = 0;
+    const server = await mockConnectServer(t, ({ url, json }, _req, res) => {
+      if (url === '/product.v1.ConversationService/GetConversation') {
+        getCalls++;
+        if (json.conversationId === stalledA || json.conversationId === stalledB) {
+          res.writeHead(408, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'deadline_exceeded' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversation: { id: json.conversationId, metadata: { parentConversationId: 'parent' }, state: { runState: 'RUN_STATE_IDLE' } },
+        }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ conversations: [] }));
+    });
+
+    // 3a. Split hasProbeableUncached vs partial: all remaining files backed off -> hasMoreUncached: false, partial: true, stale snapshot returned!
+    const state = createAntigravityListState();
+    state.boundConversationsDir = convDir;
+    state.preferDiskIndexUntil = performance.now() + 60_000;
+    state.lastSnapshot = { conversations: [{ conversation_id: stalledA, title: 'Snap', status: 'idle' }], capturedAt: performance.now() };
+    for (const id of [stalledA, stalledB]) {
+      state.timeoutBackoffCache.set(id, { mtimeMs: fs.lstatSync(path.join(convDir, `${id}.db`)).mtimeMs, checkedAt: performance.now() });
+    }
+    let metrics = null;
+    const res = await listAntigravityConversationsDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'csrf-r9-p1-4',
+      limit: 10,
+      env: { ANTIGRAVITY_APP_DATA_DIR: appData },
+      listState: state,
+      onMetrics: m => { metrics = m; },
+    });
+    assert.equal(metrics?.hasMoreUncached, false, 'backed-off-only scan must report hasMoreUncached: false');
+    assert.equal(metrics?.partial, true, 'backed-off-only scan must keep partial: true so stale snapshot is preserved');
+    assert.deepEqual(res.warnings, [ANTIGRAVITY_STALE_LIST_WARNING]);
+    assert.deepEqual(res.conversations.map(c => c.conversation_id), [stalledA]);
+
+    // 3b. shouldSkipBeforeStat skips timeoutBackoffCache entries BEFORE fs.promises.lstat!
+    const stattedPaths = new Set();
+    const origLstat = fs.promises.lstat;
+    const mockLstat = t.mock.method(fs.promises, 'lstat', (target, opts) => {
+      stattedPaths.add(path.resolve(String(target)));
+      return origLstat(target, opts);
+    });
+    try {
+      const bfSkip = await backfillAntigravityDiskIndex({
+        lsAddress: server.lsAddress,
+        csrfToken: 'csrf-r9-p1-4',
+        listState: state,
+        maxProbes: 10,
+        yieldMs: 0,
+      });
+      assert.equal(bfSkip.scanned, 0);
+      assert.equal(stattedPaths.has(path.resolve(path.join(convDir, `${stalledA}.db`))), false, 'timeoutBackoffCache entry must skip before lstat');
+      assert.equal(stattedPaths.has(path.resolve(path.join(convDir, `${stalledB}.db`))), false, 'timeoutBackoffCache entry must skip before lstat');
+    } finally {
+      mockLstat.mock.restore();
+    }
+
+    // 3c. Backfill hitting maxConsecutiveTimeouts records backfillBackedOffUntil and bails out early with 0 readdir/lstat/RPCs!
+    state.timeoutBackoffCache.clear();
+    const bfTrip = await backfillAntigravityDiskIndex({
+      lsAddress: server.lsAddress,
+      csrfToken: 'csrf-r9-p1-4',
+      listState: state,
+      maxProbes: 10,
+      yieldMs: 0,
+      maxConsecutiveTimeouts: 1,
+    });
+    assert.equal(bfTrip.backedOff, true);
+    assert.ok(state.backfillBackedOffUntil > performance.now(), 'backfill backoff must record backfillBackedOffUntil');
+
+    let readdirCalls = 0;
+    const origReaddir = fs.promises.readdir;
+    const mockReaddir = t.mock.method(fs.promises, 'readdir', (...args) => {
+      readdirCalls++;
+      return origReaddir(...args);
+    });
+    const prevGetCalls = getCalls;
+    try {
+      const bfEarly = await backfillAntigravityDiskIndex({
+        lsAddress: server.lsAddress,
+        csrfToken: 'csrf-r9-p1-4',
+        listState: state,
+        maxProbes: 10,
+        yieldMs: 0,
+      });
+      assert.deepEqual(bfEarly, { scanned: 0, remaining: 0, backedOff: true });
+      assert.equal(readdirCalls, 0, 'early backfill bailout must not re-scan directory');
+      assert.equal(getCalls, prevGetCalls, 'early backfill bailout must make 0 RPC calls');
+    } finally {
+      mockReaddir.mock.restore();
     }
   }
 });

@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { FrameDecoder, encodeClose, encodePong, encodeText, upgradeRequest } from './ws-jsonrpc.mjs';
 import { readEnv, resolveCodexExecutable } from './binary.mjs';
-import { beforeWrite, isCancelledError, monotonicNow, stopError, throwIfStopped } from '../../call-time.mjs';
+import { beforeWrite, isCancelledError, monotonicNow, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
 import { scrubChildEnv } from '../../child-env.mjs';
 import { classifyStderr, diagSpan, hashRef } from '../../diagnostics.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../../node-debug.mjs';
@@ -138,7 +138,13 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
       let closed = false, closeCause;
       let stdoutEnded = false;
       let endGraceTimer = null;
+      let killTimer = null;
+      let childExited = false;
       let stderr = '';
+
+      function clearKillTimer() {
+        if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+      }
 
       const openDeadline = monotonicNow() + timeoutMs;
       const connectTimer = setTimeout(() => {
@@ -153,7 +159,21 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
         clearTimeout(connectTimer);
         if (endGraceTimer) { clearTimeout(endGraceTimer); endGraceTimer = null; }
         signal?.removeEventListener('abort', onAbort);
-        child.kill();
+        decoder.reset();
+        try { child.stdin?.destroy(); } catch { /* closing */ }
+        try { child.stdout?.destroy(); } catch { /* closing */ }
+        try { child.stderr?.destroy(); } catch { /* closing */ }
+        try { child.kill(); } catch { /* already exited */ }
+        child.unref?.();
+        if (process.platform !== 'win32' && !childExited && child.exitCode == null && child.signalCode == null) {
+          killTimer = setTimeout(() => {
+            killTimer = null;
+            if (!childExited && child.exitCode == null && child.signalCode == null) {
+              try { child.kill('SIGKILL'); } catch { /* already exited */ }
+            }
+          }, 1500);
+          killTimer.unref?.();
+        }
         for (const entry of waiting.values()) {
           const copy = Object.assign(
             error instanceof DaemonUnavailableError ? new DaemonUnavailableError(error.message) : new Error(error.message),
@@ -455,6 +475,10 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
         } catch (error) { fail(error); }
       }
 
+      child.on('exit', () => {
+        childExited = true;
+        clearKillTimer();
+      });
       child.on('error', error => {
         const err = launchError(error);
         if (!opened && !closed) {
@@ -466,12 +490,20 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
         }
         fail(err);
       });
-      child.stdin.on('error', () => {});
+      child.stdin.on('error', () => {
+        if (!closed && opened) handleStdoutEnd();
+      });
       child.stderr.setEncoding('utf8');
-      child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+      child.stderr.on('data', chunk => {
+        if (closed) return;
+        stderr = (stderr + chunk).slice(-4096);
+      });
+      const streamError = () => (opened
+        ? failure('The Codex daemon connection failed.', 'route_unavailable', { code: ABNORMAL_CLOSE })
+        : Object.assign(new DaemonUnavailableError('The Codex daemon connection failed.'), { reason: 'route_unavailable' }));
       child.stdout.on('error', () => {
         if (!opened && !closed) openSpan.annotate({ reason: 'route_unavailable', detail: 'daemon_unreachable' });
-        fail(new Error('The Codex daemon connection failed.'));
+        fail(streamError());
       });
       child.stdout.on('end', () => {
         stdoutEnded = true;
@@ -479,9 +511,11 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
       });
       child.stderr.on('error', () => {
         if (!opened && !closed) openSpan.annotate({ reason: 'route_unavailable', detail: 'daemon_unreachable' });
-        fail(new Error('The Codex daemon connection failed.'));
+        fail(streamError());
       });
       child.on('close', code => {
+        childExited = true;
+        clearKillTimer();
         if (!opened) {
           failPreOpenClose(code);
           return;
@@ -490,12 +524,14 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
         fail(code === 0 ? new DaemonUnavailableError('The Codex daemon proxy disconnected.') : failure('The Codex daemon connection closed unexpectedly.', 'route_unavailable', { code: ABNORMAL_CLOSE }));
       });
       child.stdout.on('data', chunk => {
+        if (closed) return;
         let events;
         let invalid = null;
         // Frames decoded before an invalid one in the same chunk are still handled, so a response
         // that arrived intact is not downgraded to an uncertain outcome.
         try { events = decoder.push(chunk); } catch (error) { events = error.events ?? []; invalid = error; }
         for (const event of events) {
+          if (closed) break;
           if (event.type === 'open') afterUpgrade();
           else if (event.type === 'text') handle(event.text);
           else if (event.type === 'ping') { try { write(encodePong(event.payload)); } catch { /* closing */ } }
@@ -507,12 +543,14 @@ export async function openDaemon({ env = process.env, command, args, signal, tim
             fail(closeErr);
           }
         }
-        if (invalid) {
-          if (!opened && !closed) openSpan.annotate({ reason: invalid.reason ?? 'protocol_incompatible', detail: 'daemon_invalid_response' });
+        if (invalid && !closed) {
+          if (!opened) openSpan.annotate({ reason: invalid.reason ?? 'protocol_incompatible', detail: 'daemon_invalid_response' });
           fail(invalid);
         }
       });
-      write(Buffer.from(upgrade.text, 'latin1'));
+      if (!closed) {
+        try { write(Buffer.from(upgrade.text, 'latin1')); } catch (error) { fail(launchError(error)); }
+      }
     });
   });
   if (opened?.[OPTIONAL_UNAVAILABLE]) throw opened.error;
@@ -725,7 +763,7 @@ export function queueToTerminalThread({ threadId, text, env = process.env, signa
     budget_ms: timeoutMs,
   }, span => new Promise((resolve, reject) => {
     try {
-      execFile(executable, [...(args ?? []), 'queue', '--thread', threadId, '--message', text],
+      const child = execFile(executable, [...(args ?? []), 'queue', '--thread', threadId, '--message', text],
         { windowsHide: true, timeout: timeoutMs, maxBuffer: 65536, env: effective, signal }, (error, stdout, stderr) => {
           const stdoutStr = String(stdout ?? '');
           const stderrStr = String(stderr ?? '');
@@ -762,7 +800,9 @@ export function queueToTerminalThread({ threadId, text, env = process.env, signa
               reject(failure('The selected Codex session was not found in the Codex thread store.', 'target_unavailable'));
               return;
             }
-            const detail = (error.killed || error.signal)
+            const aborted = isCancelledError(error);
+            const killed = Boolean(error.killed || error.signal || aborted);
+            const detail = killed
               ? (signal?.aborted && signal.reason?.code !== 'BRIDGE_DEADLINE' ? 'cli_killed' : 'cli_timeout')
               : 'cli_nonzero_exit';
             span.annotate({
@@ -772,7 +812,7 @@ export function queueToTerminalThread({ threadId, text, env = process.env, signa
                 ? { exit_code: error.code }
                 : typeof error.code === 'string' ? { err_code: error.code } : {}),
               ...(typeof error.signal === 'string' ? { signal: error.signal } : {}),
-              killed: Boolean(error.killed),
+              killed,
               stdout_bytes: stdoutBytes,
               stderr_bytes: stderrBytes,
               stderr_class: stderrClass,
@@ -806,6 +846,8 @@ export function queueToTerminalThread({ threadId, text, env = process.env, signa
             reject(unknown('unexpected queue receipt'));
           }
         });
+      child?.stdin?.on('error', () => {});
+      child?.stdin?.end();
     } catch (spawnErr) {
       const err = launchError(spawnErr);
       span.annotate({
@@ -822,14 +864,14 @@ export function queueToTerminalThread({ threadId, text, env = process.env, signa
 /** Read the CLI and daemon versions without starting anything (`codex app-server daemon version`).
  * Class (b): a diagnostic read whose failure is only a warning; doctor passes a smaller budget. */
 export function readDaemonVersions({ env = process.env, command, args, signal, timeoutMs = 5000 } = {}) {
-  if (signal?.aborted) return Promise.resolve(null);
+  if (signal?.aborted || remainingMs(signal) <= 0) return Promise.resolve(null);
   const rawEnv = { ...process.env, ...env };
   const effective = scrubChildEnv(rawEnv);
   let executable;
   try { executable = resolveExecutable({ effective, rawEnv, command }); } catch { return Promise.resolve(null); }
   return new Promise(resolve => {
     try {
-      execFile(executable, args ?? ['app-server', 'daemon', 'version'],
+      const child = execFile(executable, args ?? ['app-server', 'daemon', 'version'],
         { windowsHide: true, timeout: timeoutMs, env: effective, ...(signal ? { signal } : {}) }, (error, stdout) => {
           if (error) { resolve(null); return; }
           try {
@@ -839,6 +881,8 @@ export function readDaemonVersions({ env = process.env, command, args, signal, t
             resolve({ cli: version(parsed.cliVersion), server: version(parsed.appServerVersion) });
           } catch { resolve(null); }
         });
+      child?.stdin?.on('error', () => {});
+      child?.stdin?.end();
     } catch { resolve(null); }
   });
 }

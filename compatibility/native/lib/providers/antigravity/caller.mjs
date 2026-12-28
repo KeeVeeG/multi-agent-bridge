@@ -6,7 +6,7 @@ import { performance } from 'node:perf_hooks';
 import { throwIfStopped } from '../../call-time.mjs';
 import { failure } from '../../outcome.mjs';
 import { ensureStateDirectory } from '../../state-directory.mjs';
-import { readBoundedJson, waitForSharingRetry } from '../../state-files.mjs';
+import { isWindowsSharingError, readBoundedJson, waitForSharingRetry } from '../../state-files.mjs';
 import { defaultStateDir, ownerId } from '../../store.mjs';
 import { getAntigravityConversation, getAntigravityHosts } from './host.mjs';
 
@@ -385,9 +385,7 @@ function validateEventRecord(value, kind) {
 
 function readEventFile(filePath, kind, signal) {
   const until = performance.now() + 500;
-  let observedFile = false;
   const checks = {
-    found: () => { observedFile = true; },
     validate: value => validateEventRecord(value, kind),
     invalid(phase) {
       if (phase === 'open' || phase === 'read') {
@@ -398,15 +396,29 @@ function readEventFile(filePath, kind, signal) {
       return failure('Antigravity caller correlation store entry is malformed or unreadable.', 'state_unavailable');
     },
   };
+  let attempts = 0;
   for (;;) {
     throwIfStopped(signal);
+    attempts++;
     try {
       return readBoundedJson(filePath, MAX_EVENT_BYTES, checks);
     } catch (error) {
       if (error.code === 'ENOENT') return null;
       const changed = error.code === 'CALLER_FILE_CHANGED';
-      if ((changed && retryChanged(until)) || waitForSharingRetry(error, until)) continue;
-      if (changed || (error.code === 'ENOENT' && observedFile)) return null;
+      const sharing = isWindowsSharingError(error);
+      if (changed) {
+        const retryUntil = attempts <= 2 ? Math.max(until, performance.now() + 10) : until;
+        if (retryChanged(retryUntil)) continue;
+      } else if (sharing) {
+        const retryUntil = attempts <= 2 ? Math.max(until, performance.now() + 25) : until;
+        if (waitForSharingRetry(error, retryUntil)) continue;
+      }
+      if (sharing || (changed && kind === 'denied')) {
+        throw failure('Antigravity caller correlation store is temporarily busy; retry.', 'state_busy', {
+          ...(typeof error.code === 'string' ? { code: error.code } : {}),
+        });
+      }
+      if (changed) return null;
       throw error;
     }
   }
@@ -648,19 +660,25 @@ function pruneCallersDir(dir, now) {
   }
 }
 
-function claimPtuFile(filePath) {
+function claimPtuFile(filePath, signal) {
   if (!filePath) return true;
   const dir = path.dirname(filePath);
   const usedPath = path.join(dir, `.used-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
   const until = performance.now() + 250;
+  let attempts = 0;
   for (;;) {
+    throwIfStopped(signal);
+    attempts++;
     try {
       fs.renameSync(filePath, usedPath);
       safeUnlink(usedPath);
       return true;
     } catch (error) {
       if (error.code === 'ENOENT') return false;
-      if (waitForSharingRetry(error, until)) continue;
+      if (isWindowsSharingError(error)) {
+        const retryUntil = attempts <= 2 ? Math.max(until, performance.now() + 25) : until;
+        if (waitForSharingRetry(error, retryUntil)) continue;
+      }
       throw failure('Antigravity caller correlation entry could not be claimed.', 'caller_unverified', { application: 'antigravity' });
     }
   }
@@ -758,7 +776,7 @@ function exactToolMatches(entries, toolCallId, toolName) {
   return matches.sort((left, right) => right.recordedAt - left.recordedAt || right.filename.localeCompare(left.filename));
 }
 
-function matchExactToolCallId(ptuEntries, requestedToolCallId, toolName, consume) {
+function matchExactToolCallId(ptuEntries, requestedToolCallId, toolName, consume, signal) {
   const matches = exactToolMatches(ptuEntries, requestedToolCallId, toolName);
   const distinct = [...new Set(matches.map(entry => entry.conversationId))];
   if (distinct.length > 1) {
@@ -770,7 +788,7 @@ function matchExactToolCallId(ptuEntries, requestedToolCallId, toolName, consume
       return { matched: { conversationId, match: 'toolCallId' }, consumedByRace: false };
     }
     for (const candidate of matches) {
-      if (claimPtuFile(candidate.filePath)) {
+      if (claimPtuFile(candidate.filePath, signal)) {
         return { matched: { conversationId, match: 'toolCallId' }, consumedByRace: false };
       }
     }
@@ -825,26 +843,26 @@ function stripDenialToolArgs(entries) {
   }
 }
 
-function resolveToolArgsDenialCollision(matchingDenials, matchingPtu, consume) {
+function resolveToolArgsDenialCollision(matchingDenials, matchingPtu, consume, signal) {
   if (matchingDenials.length === 0) return false;
   if (matchingPtu.length > 0) {
     if (!consume) throw ambiguousSubagentToolArgs();
     // Do NOT delete denied-*.json while any competing matching ptu-*.json remains.
     // Atomically invalidate one competing ptu-*.json so a concurrent subagent cannot inherit it.
     for (const candidate of matchingPtu) {
-      if (claimPtuFile(candidate.filePath)) {
+      if (claimPtuFile(candidate.filePath, signal)) {
         throw ambiguousSubagentToolArgs();
       }
     }
     // Every competing ptu-*.json was already consumed concurrently; fall through to claim denied-*.json.
     for (const candidate of matchingDenials) {
-      if (claimPtuFile(candidate.filePath)) return true;
+      if (claimPtuFile(candidate.filePath, signal)) return true;
     }
     throw ambiguousSubagentToolArgs();
   }
   if (!consume) return true;
   for (const candidate of matchingDenials) {
-    if (claimPtuFile(candidate.filePath)) return true;
+    if (claimPtuFile(candidate.filePath, signal)) return true;
   }
   throw ambiguousSubagentToolArgs();
 }
@@ -875,7 +893,7 @@ export function lookupAntigravityCaller({
       if (consume) stripDenialToolArgs(exactDenials);
       throw subagentDenied();
     }
-    const exactResult = matchExactToolCallId(ptuEntries, requestedToolCallId, toolName, consume);
+    const exactResult = matchExactToolCallId(ptuEntries, requestedToolCallId, toolName, consume, signal);
     if (exactResult.matched) return exactResult.matched;
     if (exactResult.consumedByRace) {
       if (throwOnClaimRace) {
@@ -904,7 +922,7 @@ export function lookupAntigravityCaller({
       argsHash,
       toolArgsNow,
     });
-    if (resolveToolArgsDenialCollision(matchingDenials, matches, consume)) {
+    if (resolveToolArgsDenialCollision(matchingDenials, matches, consume, signal)) {
       throw subagentDenied();
     }
     const distinct = [...new Set(matches.map(entry => entry.conversationId))];
@@ -916,7 +934,7 @@ export function lookupAntigravityCaller({
         return { conversationId: validateConversationOwner(distinct[0]), match: 'toolArgs' };
       }
       for (const candidate of matches) {
-        if (claimPtuFile(candidate.filePath)) {
+        if (claimPtuFile(candidate.filePath, signal)) {
           return { conversationId: validateConversationOwner(distinct[0]), match: 'toolArgs' };
         }
       }
@@ -1009,7 +1027,7 @@ function verifyMetaExactToolCall({
     );
   }
   for (const candidate of matches) {
-    if (claimPtuFile(candidate.filePath)) {
+    if (claimPtuFile(candidate.filePath, signal)) {
       return { verified: true, consumedByRace: false };
     }
   }
@@ -1055,8 +1073,9 @@ function reconcileMetaHookEntry({
       .sort((left, right) => left.recordedAt - right.recordedAt || left.filename.localeCompare(right.filename));
     for (const candidate of matches) {
       try {
-        if (claimPtuFile(candidate.filePath)) return;
+        if (claimPtuFile(candidate.filePath, signal)) return;
       } catch {
+        throwIfStopped(signal);
         return;
       }
     }
@@ -1086,7 +1105,7 @@ function consumeMatchingDeniedCall({ stateDir, toolCallId, toolName, argsHash, n
     argsHash,
     toolArgsNow,
   });
-  return resolveToolArgsDenialCollision(matchingDenials, matchingPtu, true);
+  return resolveToolArgsDenialCollision(matchingDenials, matchingPtu, true, signal);
 }
 
 function assertHookMatchesEnvId(env, conversationId) {
@@ -1161,7 +1180,7 @@ export async function resolveAntigravityCaller({
   } else if (!conversationId && toolCallId && (allowHookStore || env.ANTIGRAVITY_CONVERSATION_ID)) {
     const ptuEntries = callerEntriesAtReceipt(stateDir, signal, now, receivedAt, false)
       .filter(entry => entry.kind === 'ptu');
-    const exactResult = matchExactToolCallId(ptuEntries, toolCallId, toolName, true);
+    const exactResult = matchExactToolCallId(ptuEntries, toolCallId, toolName, true, signal);
     if (exactResult.matched) {
       assertHookMatchesEnvId(env, exactResult.matched.conversationId);
       if (allowHookStore) {
@@ -1301,7 +1320,7 @@ export async function resolveAntigravityCaller({
         throw error;
       }
       if (verify) {
-        if (error?.reason === 'access_denied') {
+        if (error?.reason === 'access_denied' || error?.reason === 'state_busy') {
           throw error;
         }
         if (error.reason === 'route_unavailable' || error.reason === 'route_unverified') {

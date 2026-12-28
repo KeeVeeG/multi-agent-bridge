@@ -161,7 +161,7 @@ function tightenPosixFile(filePath) {
     throw new InstallerError('Refusing to replace symbolic link or non-regular file.');
   }
   if ((existing.mode & 0o077n) === 0n) return;
-  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
     const opened = fs.fstatSync(fd, { bigint: true });
     const linked = fs.lstatSync(filePath, { bigint: true });
@@ -365,21 +365,38 @@ function collectRegularTree(rootDir) {
 const caseInsensitiveFs = process.platform === 'win32' || process.platform === 'darwin';
 const fold = rel => (caseInsensitiveFs ? rel.toLowerCase() : rel);
 
-function snapshotDirectory(sourceDir, backupDir) {
+function snapshotDirectory(sourceDir, backupDir, retryOptions) {
+  retryOptions?.checkParent?.();
   refuseLink(sourceDir);
   refuseLink(backupDir);
   let created = false;
+  const copySnapshotFile = (srcFile, dstFile) => {
+    let copyAttempted = false;
+    retryOnSharingError(() => {
+      const currentStat = fs.lstatSync(srcFile);
+      if (currentStat.isSymbolicLink() || !currentStat.isFile()) {
+        throw new InstallerError('Refusing to copy symbolic link or non-regular entry during backup snapshot.');
+      }
+      if (copyAttempted) {
+        refuseLink(dstFile);
+        try { fs.unlinkSync(dstFile); }
+        catch (e) { if (e.code !== 'ENOENT') throw e; }
+      }
+      copyAttempted = true;
+      copyPrivateFile(srcFile, dstFile, currentStat);
+    }, retryOptions);
+  };
   try {
     fs.mkdirSync(backupDir, { mode: 0o700 });
     created = true;
     restrictDirectory(backupDir);
-    const rootStat = fs.lstatSync(sourceDir);
+    const rootStat = retryOnSharingError(() => fs.lstatSync(sourceDir), retryOptions);
     if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
       throw new InstallerError('Refusing to back up symbolic link or non-directory.');
     }
     let hasRootStageMarker = false;
     const copyWalk = (srcDir, dstDir, depth = 0) => {
-      const names = fs.readdirSync(srcDir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const names = retryOnSharingError(() => fs.readdirSync(srcDir), retryOptions).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       for (const name of names) {
         if (depth === 0 && name === stageMarker) {
           hasRootStageMarker = true;
@@ -387,13 +404,17 @@ function snapshotDirectory(sourceDir, backupDir) {
         }
         const srcEntry = path.join(srcDir, name);
         const dstEntry = path.join(dstDir, name);
-        const stat = fs.lstatSync(srcEntry);
+        const stat = retryOnSharingError(() => fs.lstatSync(srcEntry), retryOptions);
         if (stat.isSymbolicLink()) throw new InstallerError('Refusing to copy symbolic link during backup snapshot.');
         if (stat.isDirectory()) {
-          fs.mkdirSync(dstEntry, { mode: 0o700 });
+          retryOnSharingError(() => {
+            refuseLink(dstEntry);
+            try { fs.mkdirSync(dstEntry, { mode: 0o700 }); }
+            catch (e) { if (e.code !== 'EEXIST') throw e; }
+          }, retryOptions);
           copyWalk(srcEntry, dstEntry, depth + 1);
         } else if (stat.isFile()) {
-          copyPrivateFile(srcEntry, dstEntry, stat);
+          copySnapshotFile(srcEntry, dstEntry);
         } else {
           throw new InstallerError('Refusing to copy non-regular entry during backup snapshot.');
         }
@@ -405,17 +426,16 @@ function snapshotDirectory(sourceDir, backupDir) {
     if (hasRootStageMarker) {
       const srcMarker = path.join(sourceDir, stageMarker);
       const dstMarker = path.join(backupDir, stageMarker);
-      const markerStat = fs.lstatSync(srcMarker);
-      if (markerStat.isSymbolicLink() || !markerStat.isFile()) {
-        throw new InstallerError('Refusing to copy symbolic link or non-regular entry during backup snapshot.');
-      }
-      copyPrivateFile(srcMarker, dstMarker, markerStat);
+      copySnapshotFile(srcMarker, dstMarker);
     }
   } catch (error) {
     if (created) {
       try {
         if (contained(path.dirname(backupDir), backupDir) && namedBackup(path.basename(backupDir))) {
-          fs.rmSync(backupDir, { recursive: true, force: true });
+          retryOnSharingError(() => {
+            refuseLink(backupDir);
+            fs.rmSync(backupDir, { recursive: true, force: true });
+          }, retryOptions);
         }
       } catch { /* best-effort cleanup of failed snapshot */ }
     }
@@ -788,13 +808,21 @@ function syncStageInPlace({ sourceDir, srcTree, destination, destTree, retryOpti
     }
     const from = path.join(scratchDir ?? sourceDir, rel);
     try {
-      retryOptions.checkParent();
       const relDir = path.posix.dirname(rel);
-      ensureDirectoryNoLinks(destination, relDir, destTree.dirs);
+      retryOnSharingError(() => ensureDirectoryNoLinks(destination, relDir, destTree.dirs), retryOptions);
       if (scratchDir) {
-        ensureDirectoryNoLinks(scratchDir, relDir);
-        checkStageFile(sourceDir, rel, bytes);
-        copyPrivateFile(path.join(sourceDir, rel), from);
+        let copyAttempted = false;
+        retryOnSharingError(() => {
+          ensureDirectoryNoLinks(scratchDir, relDir);
+          checkStageFile(sourceDir, rel, bytes);
+          if (copyAttempted) {
+            refuseLink(from);
+            try { fs.unlinkSync(from); }
+            catch (e) { if (e.code !== 'ENOENT') throw e; }
+          }
+          copyAttempted = true;
+          copyPrivateFile(path.join(sourceDir, rel), from);
+        }, retryOptions);
       }
       retryOnSharingError(() => {
         checkStageFile(scratchDir ?? sourceDir, rel, bytes);
@@ -817,8 +845,7 @@ function syncStageInPlace({ sourceDir, srcTree, destination, destTree, retryOpti
   for (const dir of obsoleteDirs) {
     if (!fs.existsSync(path.join(destination, dir))) destTree.dirs.delete(dir);
   }
-  retryOptions.checkParent();
-  verifyStageFiles(destination, srcTree);
+  retryOnSharingError(() => verifyStageFiles(destination, srcTree), retryOptions);
 }
 
 function removeStageInPlace(destination, destTree, retryOptions) {
@@ -1391,8 +1418,16 @@ function privateBackupFolder(dir, temporary, original) {
   let created = false;
   try { fs.mkdirSync(dir, { mode: 0o700 }); created = true; } catch (e) { if (e.code !== 'EEXIST') throw e; }
   refuseLink(dir); refuseLink(marker);
-  if (created) fs.writeFileSync(marker, markerText, { flag: 'wx', mode: 0o600 });
-  else if (readRawIfPresent(marker) !== markerText) throw new InstallerError('The backup directory is not installer-owned. Preserve it elsewhere before installing.');
+  if (created) {
+    try {
+      fs.writeFileSync(marker, markerText, { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      try { fs.rmdirSync(dir); } catch { /* best-effort cleanup of unmarked backup dir */ }
+      throw error;
+    }
+  } else if (readRawIfPresent(marker) !== markerText) {
+    throw new InstallerError('The backup directory is not installer-owned. Preserve it elsewhere before installing.');
+  }
   restrictDirectory(dir, temporary, original);
 }
 function restrictDirectory(dir, temporary, original) {
@@ -1516,7 +1551,16 @@ function writeTextAtomic(filename, next, { expectedPrevious, label = 'marketplac
   } finally {
     // After publication a leftover name in the private folder is not a failed write; before it, the first error stands.
     const cleanupFiles = preserveTemporaryBackup ? [temporary] : [temporary, temporaryBackup];
-    for (const file of cleanupFiles) { try { checkParent?.(); fs.unlinkSync(file); } catch {} }
+    const cleanupRetryOptions = { ...publishRetryOptions, timeoutMs: Math.min(publishRetryOptions.timeoutMs ?? 3000, 500) };
+    for (const file of cleanupFiles) {
+      try {
+        retryOnSharingError(() => {
+          checkParent?.();
+          try { fs.unlinkSync(file); }
+          catch (e) { if (e.code !== 'ENOENT') throw e; }
+        }, cleanupRetryOptions);
+      } catch {}
+    }
   }
   return backup;
 }
@@ -1549,10 +1593,13 @@ function withInstallerLock(directory, guarded, callback) {
 }
 
 /** Explicit, narrow user-level grant for Claude's outbound bridge tool. */
-export function grantClaudeSendPermission({ homeDir = os.homedir(), env = process.env, preview = false } = {}) {
+export function grantClaudeSendPermission({ homeDir = os.homedir(), env = process.env, preview = false, liveUpgrade } = {}) {
   checkInstallerTracing(env);
+  const liveUpgradeOptions = resolveLiveUpgradeOptions(liveUpgrade);
+  const fileRetryOptions = { timeoutMs: liveUpgradeOptions.fileTimeoutMs, enabled: liveUpgradeOptions.enabled };
   const configDir = claudeConfigDir(homeDir, env);
-  refuseLink(configDir);
+  const checkParent = () => refuseLink(configDir);
+  checkParent();
   const settingsPath = path.join(configDir, 'settings.json');
   const lockDirectory = path.join(configDir, `.${PLUGIN_NAME}-permissions-lock`);
   const plan = () => {
@@ -1580,8 +1627,55 @@ export function grantClaudeSendPermission({ homeDir = os.homedir(), env = proces
       return { settingsPath, rule: CLAUDE_SEND_PERMISSION, added: false, backup: null };
     }
     settings.permissions = { ...permissions, allow: [...(permissions.allow || []), CLAUDE_SEND_PERMISSION] };
-    const backup = writeJsonAtomic(settingsPath, settings, { expectedPrevious: previous, label: 'Claude settings' });
-    return { settingsPath, rule: CLAUDE_SEND_PERMISSION, added: true, backup };
+    const nextText = jsonText(settings);
+    let published = false;
+    try {
+      const backup = writeJsonAtomic(settingsPath, settings, {
+        expectedPrevious: previous,
+        label: 'Claude settings',
+        checkParent,
+        onPublished: () => { published = true; },
+        retryOptions: fileRetryOptions,
+      });
+      return { settingsPath, rule: CLAUDE_SEND_PERMISSION, added: true, backup };
+    } catch (error) {
+      if (published) {
+        try {
+          checkParent();
+          refuseLink(settingsPath);
+          const current = readRawIfPresent(settingsPath);
+          if (current !== previous) {
+            if (current === nextText) {
+              if (previous === null) {
+                retryOnSharingError(() => {
+                  checkParent();
+                  refuseLink(settingsPath);
+                  try { fs.unlinkSync(settingsPath); }
+                  catch (e) { if (e.code !== 'ENOENT') throw e; }
+                }, fileRetryOptions);
+              } else {
+                writeTextAtomic(settingsPath, previous, {
+                  expectedPrevious: current,
+                  label: 'Claude settings',
+                  saveBackup: false,
+                  checkParent,
+                  retryOptions: fileRetryOptions,
+                });
+              }
+            } else if (current === null) {
+              if (previous !== null) {
+                throw new InstallerError('The prior Claude settings.json was removed externally and could not be restored.');
+              }
+            } else {
+              throw new InstallerError('Claude settings.json changed externally and was preserved.');
+            }
+          }
+        } catch (rollbackError) {
+          throw new InstallerError(`${installerMessage(error)} Rollback of Claude settings.json could not finish (${installerMessage(rollbackError)}). Inspect Claude settings.json before retrying.`);
+        }
+      }
+      throw error;
+    }
   };
   return preview ? plan() : withInstallerLock(lockDirectory, 'Claude settings.json', plan);
 }
@@ -2060,20 +2154,49 @@ function combineRollbackErrors(failures) {
   if (failures.length > 1) throw new InstallerError(failures.map(installerMessage).join(' '));
 }
 
-function removeInstallerBackupDirIfEmpty(backupDir) {
-  if (!fs.existsSync(backupDir)) return;
-  refuseLink(backupDir);
-  if (!fs.lstatSync(backupDir).isDirectory()) return;
+function removeInstallerBackupDirIfEmpty(backupDir, retryOptions) {
+  const stat = fs.lstatSync(backupDir, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (stat.isSymbolicLink()) throw new InstallerError('Refusing to replace a symbolic link.');
+  if (!stat.isDirectory()) return;
   const entries = fs.readdirSync(backupDir, { withFileTypes: true });
   if (entries.length === 0) {
-    fs.rmdirSync(backupDir);
+    retryOnSharingError(() => {
+      refuseLink(backupDir);
+      try { fs.rmdirSync(backupDir); }
+      catch (e) { if (e.code !== 'ENOENT') throw e; }
+    }, retryOptions);
   } else if (entries.length === 1 && entries[0].name === stageMarker &&
       entries[0].isFile() && !entries[0].isSymbolicLink()) {
     const backupMarkerPath = path.join(backupDir, stageMarker);
     refuseLink(backupMarkerPath);
     if (readRawIfPresent(backupMarkerPath) === markerText) {
-      fs.unlinkSync(backupMarkerPath);
-      fs.rmdirSync(backupDir);
+      let markerUnlinked = false;
+      retryOnSharingError(() => {
+        refuseLink(backupDir);
+        refuseLink(backupMarkerPath);
+        try {
+          fs.unlinkSync(backupMarkerPath);
+          markerUnlinked = true;
+        } catch (e) {
+          if (e.code !== 'ENOENT') throw e;
+        }
+      }, retryOptions);
+      try {
+        retryOnSharingError(() => {
+          refuseLink(backupDir);
+          try { fs.rmdirSync(backupDir); }
+          catch (e) { if (e.code !== 'ENOENT') throw e; }
+        }, retryOptions);
+      } catch (error) {
+        if (markerUnlinked) {
+          try {
+            refuseLink(backupDir);
+            fs.writeFileSync(backupMarkerPath, markerText, { flag: 'wx', mode: 0o600 });
+          } catch { /* best-effort restore of ownership marker */ }
+        }
+        throw error;
+      }
     }
   }
 }
@@ -2445,15 +2568,19 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
           }
         }
         if (needInPlace) {
+          const snapshotRetryOptions = { ...fileRetryOptions, checkParent: checkConfigParent };
           try {
-            snapshotDirectory(ocDestination, ocBackupDirectory);
+            snapshotDirectory(ocDestination, ocBackupDirectory, snapshotRetryOptions);
             if (!opencodeStageKind(ocBackupDirectory)) {
               throw new InstallerError('The OpenCode staging destination changed during backup snapshot.');
             }
           } catch (snapshotError) {
             try {
               if (fs.existsSync(ocBackupDirectory) && contained(configDir, ocBackupDirectory) && namedBackup(path.basename(ocBackupDirectory))) {
-                fs.rmSync(ocBackupDirectory, { recursive: true, force: true });
+                retryOnSharingError(() => {
+                  refuseLink(ocBackupDirectory);
+                  fs.rmSync(ocBackupDirectory, { recursive: true, force: true });
+                }, snapshotRetryOptions);
               }
             } catch { /* best-effort */ }
             ocBackupDirectory = null;
@@ -2601,8 +2728,15 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       const current = readRawIfPresent(skillPath);
       if (current !== priorSkill) {
         if (current === skillContent) {
-          if (priorSkill === null) fs.unlinkSync(skillPath);
-          else writeTextAtomic(skillPath, priorSkill, { expectedPrevious: current, label: 'OpenCode bridge skill', saveBackup: false, checkParent: checkSkillParent, retryOptions: fileRetryOptions });
+          if (priorSkill === null) {
+            retryOnSharingError(() => {
+              refuseLink(skillPath);
+              try { fs.unlinkSync(skillPath); }
+              catch (e) { if (e.code !== 'ENOENT') throw e; }
+            }, { ...fileRetryOptions, checkParent: checkSkillParent });
+          } else {
+            writeTextAtomic(skillPath, priorSkill, { expectedPrevious: current, label: 'OpenCode bridge skill', saveBackup: false, checkParent: checkSkillParent, retryOptions: fileRetryOptions });
+          }
         } else if (current === null) {
           if (priorSkill !== null) throw new InstallerError('The prior OpenCode bridge skill was removed externally and could not be restored.');
         } else {
@@ -2610,7 +2744,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
         }
       }
     }
-    if (!skillBackupDirExisted && skillBackup === null) removeInstallerBackupDirIfEmpty(skillBackupDir);
+    if (!skillBackupDirExisted && skillBackup === null) removeInstallerBackupDirIfEmpty(skillBackupDir, { ...fileRetryOptions, checkParent: checkSkillParent });
     if (!bridgeSkillDirExisted) { try { fs.rmdirSync(bridgeSkillDir); } catch {} }
     if (!skillsDirExisted) { try { fs.rmdirSync(skillsDir); } catch {} }
   };
@@ -2622,8 +2756,15 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       const current = readRawIfPresent(configPath);
       if (current !== priorConfigRaw) {
         if (current === writtenConfigText) {
-          if (priorConfigRaw === null) fs.unlinkSync(configPath);
-          else writeTextAtomic(configPath, priorConfigRaw, { expectedPrevious: current, label: 'OpenCode configuration', saveBackup: false, checkParent: checkConfigParent, retryOptions: fileRetryOptions });
+          if (priorConfigRaw === null) {
+            retryOnSharingError(() => {
+              refuseLink(configPath);
+              try { fs.unlinkSync(configPath); }
+              catch (e) { if (e.code !== 'ENOENT') throw e; }
+            }, { ...fileRetryOptions, checkParent: checkConfigParent });
+          } else {
+            writeTextAtomic(configPath, priorConfigRaw, { expectedPrevious: current, label: 'OpenCode configuration', saveBackup: false, checkParent: checkConfigParent, retryOptions: fileRetryOptions });
+          }
         } else if (current === null) {
           if (priorConfigRaw !== null) throw new InstallerError('The prior OpenCode configuration was removed externally and could not be restored.');
         } else {
@@ -2631,7 +2772,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
         }
       }
     }
-    if (!configBackupDirExisted && configBackup === null) removeInstallerBackupDirIfEmpty(configBackupDir);
+    if (!configBackupDirExisted && configBackup === null) removeInstallerBackupDirIfEmpty(configBackupDir, { ...fileRetryOptions, checkParent: checkConfigParent });
   };
   const undo = () => {
     const failures = [];
@@ -2852,15 +2993,19 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
           }
         }
         if (needInPlace) {
+          const snapshotRetryOptions = { ...fileRetryOptions, checkParent: checkStageParent };
           try {
-            snapshotDirectory(agDestination, agBackupDirectory);
+            snapshotDirectory(agDestination, agBackupDirectory, snapshotRetryOptions);
             if (!antigravityStageKind(agBackupDirectory)) {
               throw new InstallerError('The Antigravity staging destination changed during backup snapshot.');
             }
           } catch (snapshotError) {
             try {
               if (fs.existsSync(agBackupDirectory) && contained(configDir, agBackupDirectory) && namedBackup(path.basename(agBackupDirectory))) {
-                fs.rmSync(agBackupDirectory, { recursive: true, force: true });
+                retryOnSharingError(() => {
+                  refuseLink(agBackupDirectory);
+                  fs.rmSync(agBackupDirectory, { recursive: true, force: true });
+                }, snapshotRetryOptions);
               }
             } catch { /* best-effort */ }
             agBackupDirectory = null;
@@ -2997,8 +3142,15 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       const current = readRawIfPresent(sidecarPath);
       if (current !== priorSidecar) {
         if (current === sidecarText) {
-          if (priorSidecar === null) fs.unlinkSync(sidecarPath);
-          else writeTextAtomic(sidecarPath, priorSidecar, { expectedPrevious: current, label: 'Antigravity sidecar configuration', saveBackup: false, checkParent: checkSidecarParent, retryOptions: fileRetryOptions });
+          if (priorSidecar === null) {
+            retryOnSharingError(() => {
+              refuseLink(sidecarPath);
+              try { fs.unlinkSync(sidecarPath); }
+              catch (e) { if (e.code !== 'ENOENT') throw e; }
+            }, { ...fileRetryOptions, checkParent: checkSidecarParent });
+          } else {
+            writeTextAtomic(sidecarPath, priorSidecar, { expectedPrevious: current, label: 'Antigravity sidecar configuration', saveBackup: false, checkParent: checkSidecarParent, retryOptions: fileRetryOptions });
+          }
         } else if (current === null) {
           if (priorSidecar !== null) throw new InstallerError('The prior Antigravity sidecar configuration was removed externally and could not be restored.');
         } else {
@@ -3006,22 +3158,8 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
         }
       }
     }
-    if (!sidecarBackupDirExisted && sidecarBackup === null && fs.existsSync(sidecarBackupDir)) {
-      refuseLink(sidecarBackupDir);
-      if (fs.lstatSync(sidecarBackupDir).isDirectory()) {
-        const backupEntries = fs.readdirSync(sidecarBackupDir, { withFileTypes: true });
-        if (backupEntries.length === 0) {
-          fs.rmdirSync(sidecarBackupDir);
-        } else if (backupEntries.length === 1 && backupEntries[0].name === stageMarker &&
-            backupEntries[0].isFile() && !backupEntries[0].isSymbolicLink()) {
-          const backupMarkerPath = path.join(sidecarBackupDir, stageMarker);
-          refuseLink(backupMarkerPath);
-          if (readRawIfPresent(backupMarkerPath) === markerText) {
-            fs.unlinkSync(backupMarkerPath);
-            fs.rmdirSync(sidecarBackupDir);
-          }
-        }
-      }
+    if (!sidecarBackupDirExisted && sidecarBackup === null) {
+      removeInstallerBackupDirIfEmpty(sidecarBackupDir, { ...fileRetryOptions, checkParent: checkSidecarParent });
     }
     if (sidecarMarkerCreated && priorSidecarMarker === null) {
       refuseLink(sidecarDir);
@@ -3031,7 +3169,11 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       if (entries.length === 0 || (entries.length === 1 && entries[0] === stageMarker)) {
         refuseLink(sidecarMarkerPath);
         if (readRawIfPresent(sidecarMarkerPath) === markerText) {
-          try { fs.unlinkSync(sidecarMarkerPath); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+          retryOnSharingError(() => {
+            refuseLink(sidecarMarkerPath);
+            try { fs.unlinkSync(sidecarMarkerPath); }
+            catch (e) { if (e.code !== 'ENOENT') throw e; }
+          }, { ...fileRetryOptions, checkParent: checkSidecarParent });
         }
       }
     }
@@ -3228,7 +3370,7 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
       if (predecessor) throw new InstallerError(`An earlier update stopped during its rollback: the stage installed before it remains in ~/plugins/${path.basename(predecessor)}, and ${primaryStageLabel} may hold an older build that a client still runs. Move ${primaryStageLabel} to ~/plugins/.${PLUGIN_NAME}.backup-${timestamp()}-${randomUUID()}, where this installer recognizes it as a retained stage, then move ~/plugins/${path.basename(predecessor)} back to ${primaryStageLabel} and retry.`);
     } else if (predecessor) throw new InstallerError(`The installed stage is missing, but its backup ${path.basename(predecessor)} remains. An earlier update may have been interrupted. Inspect the backups and move the intended predecessor back to ${primaryStageLabel} before retrying.`);
     const temporary = path.join(pluginsDir, `.${PLUGIN_NAME}.stage-${build}-${randomUUID()}`);
-    let preserveTemporary = false;
+    let preserveTemporary = false, stagingFailed = false;
     try {
       fs.mkdirSync(temporary, { mode: 0o700 });
       restrictDirectory(temporary);
@@ -3275,13 +3417,16 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
         }
         throw error;
       }
+    } catch (error) {
+      stagingFailed = true;
+      throw error;
     } finally {
       if (!preserveTemporary && fs.existsSync(temporary)) {
-        const resolved = fs.realpathSync(temporary);
-        if (!contained(fs.realpathSync(pluginsDir), resolved) || path.basename(temporary).indexOf(`.${PLUGIN_NAME}.stage-`) !== 0) {
-          throw new InstallerError('Refusing cleanup outside the staging directory.');
+        if (stagingFailed) {
+          try { removeTemporaryStage(temporary, fileRetryOptions); } catch { /* do not mask the staging error */ }
+        } else {
+          removeTemporaryStage(temporary, fileRetryOptions);
         }
-        retryOnSharingError(() => fs.rmSync(temporary, { recursive: true, force: true }), fileRetryOptions);
       }
     }
     let priorCatalog = null, published = false;
@@ -3309,8 +3454,15 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
         const current = readRawIfPresent(marketplacePath);
         if (current === priorCatalog) return;
         if (current === jsonText(marketplace)) {
-          if (priorCatalog === null) fs.unlinkSync(marketplacePath);
-          else writeTextAtomic(marketplacePath, priorCatalog, { expectedPrevious: current, saveBackup: false, retryOptions: fileRetryOptions });
+          if (priorCatalog === null) {
+            retryOnSharingError(() => {
+              refuseLink(marketplacePath);
+              try { fs.unlinkSync(marketplacePath); }
+              catch (e) { if (e.code !== 'ENOENT') throw e; }
+            }, fileRetryOptions);
+          } else {
+            writeTextAtomic(marketplacePath, priorCatalog, { expectedPrevious: current, saveBackup: false, retryOptions: fileRetryOptions });
+          }
         } else if (current === null) {
           if (priorCatalog !== null) throw new InstallerError('The prior marketplace was removed externally and could not be restored.');
         } else {

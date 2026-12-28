@@ -10,8 +10,9 @@ import { sanitizeSingleLine } from '../lib/peer-framing.mjs';
 import { sendToClaude } from '../lib/providers/claude/sessions.mjs';
 import { unconfirmedReply } from '../lib/providers/codex/daemon.mjs';
 import { MAX_CODEX_CHAT_LIMIT, listCodexTools, listCodexChats, sendToCodex } from '../lib/providers/codex/desktop.mjs';
-import { publishCodexHost } from '../lib/providers/codex/host.mjs';
+import { publishCodexHost, getCodexHost } from '../lib/providers/codex/host.mjs';
 import { codexProvider } from '../lib/providers/codex/index.mjs';
+import { withStateLockAsync } from '../lib/store.mjs';
 import { encodeFrame, mockPipe, messageTool, nativeFixture } from './native-helpers.mjs';
 
 function answer(socket, id, result) {
@@ -1088,4 +1089,458 @@ test('R8 C4-P2-2: throwIfStopped(attempt.signal) distinguishes non-binding Attem
     { signal: outerCall.signal, attempts: 1, attemptMs: 1_000 }),
     err => err.code === 'ATTEMPT_TIMEOUT' && err.inconclusive === true && !(err instanceof CallDeadlineError),
   );
+});
+
+test('R9 C3-P1-1 & C3-P2-1: startCall handles pre-aborted signals, clamps to tighter parent deadlines, and cleans up timers/listeners on every path', async t => {
+  // 1. Pre-aborted cancelSignal aborts immediately without arming a timer or registering an abort listener.
+  const activeTimers = new Set();
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...rest) => {
+    const handle = realSetTimeout(fn, ms, ...rest);
+    activeTimers.add(handle);
+    return handle;
+  });
+  t.mock.method(globalThis, 'clearTimeout', handle => {
+    activeTimers.delete(handle);
+    return realClearTimeout(handle);
+  });
+
+  const preAborted = new AbortController();
+  const busyReason = Object.assign(new Error('busy'), { code: 'BRIDGE_OUTPUT_BUSY' });
+  preAborted.abort(busyReason);
+  let listenerAdds = 0;
+  let listenerRemoves = 0;
+  const origAdd = preAborted.signal.addEventListener.bind(preAborted.signal);
+  preAborted.signal.addEventListener = (...args) => { listenerAdds++; return origAdd(...args); };
+
+  const preCall = startCall({ cancelSignal: preAborted.signal, deadlineMs: 30_000 });
+  assert.equal(preCall.signal.aborted, true);
+  assert.equal(preCall.signal.reason, busyReason);
+  assert.equal(activeTimers.size, 0, 'pre-aborted cancelSignal must not arm a timer');
+  assert.equal(listenerAdds, 0, 'pre-aborted cancelSignal must not add an abort listener');
+  assert.doesNotThrow(() => preCall.dispose());
+
+  // 2. dispose() runs inside timer, onCancel, AND cancel() so neither timers nor listeners linger.
+  const trackedParent = () => {
+    const ac = new AbortController();
+    let adds = 0;
+    let removes = 0;
+    const add = ac.signal.addEventListener.bind(ac.signal);
+    const rem = ac.signal.removeEventListener.bind(ac.signal);
+    ac.signal.addEventListener = (...args) => { adds++; return add(...args); };
+    ac.signal.removeEventListener = (...args) => { removes++; return rem(...args); };
+    return { ac, counts: () => ({ adds, removes }) };
+  };
+
+  // 2a. cancel() clears timer and removes parent listener.
+  const p1 = trackedParent();
+  const c1 = startCall({ cancelSignal: p1.ac.signal, deadlineMs: 30_000 });
+  assert.equal(activeTimers.size, 1);
+  c1.cancel();
+  assert.equal(activeTimers.size, 0, 'cancel() must clear timer');
+  assert.deepEqual(p1.counts(), { adds: 1, removes: 1 }, 'cancel() must remove parent abort listener');
+
+  // 2b. onCancel clears timer.
+  const p2 = trackedParent();
+  const c2 = startCall({ cancelSignal: p2.ac.signal, deadlineMs: 30_000 });
+  assert.equal(activeTimers.size, 1);
+  p2.ac.abort();
+  assert.equal(activeTimers.size, 0, 'onCancel must clear timer');
+  assert.equal(c2.signal.aborted, true);
+
+  // 2c. timer expiration removes parent listener.
+  const p3 = trackedParent();
+  const c3 = startCall({ cancelSignal: p3.ac.signal, deadlineMs: 15 });
+  await new Promise(resolve => realSetTimeout(resolve, 50));
+  assert.equal(c3.signal.aborted, true);
+  assert.equal(c3.signal.reason?.code, 'BRIDGE_DEADLINE');
+  assert.equal(activeTimers.size, 0, 'timer must dispose itself');
+  assert.deepEqual(p3.counts(), { adds: 1, removes: 1 }, 'timer must remove parent abort listener');
+
+  // 3. Tighter parent deadline clamps child deadline and preserves binding attribution (including non-binding inquire attempts and immediate expiry).
+  let fakeNow = 10_000;
+  t.mock.method(performance, 'now', () => fakeNow);
+
+  // 3a. Tighter outer startCall (5 s) binds inner startCall (40 s).
+  const outer = startCall({ deadlineMs: 5_000, startedAt: fakeNow });
+  const inner = startCall({ cancelSignal: outer.signal, deadlineMs: 40_000, startedAt: fakeNow });
+  t.after(() => { inner.dispose(); outer.dispose(); });
+  setCallPhase(outer.signal, 'route');
+  assert.equal(inner.deadline, outer.deadline);
+  assert.equal(deadlineOf(inner.signal), outer.deadline);
+  fakeNow += 5_000;
+  // Monotonic throwIfStopped attributes outer's 5 s deadline, not inner's 40 s.
+  assert.throws(
+    () => throwIfStopped(inner.signal),
+    err => err instanceof CallDeadlineError && err.deadlineMs === 5_000 && err.phase === 'route',
+  );
+  // Already-expired parent aborts immediately without arming a timer.
+  const timersBefore = activeTimers.size;
+  const expiredChild = startCall({ cancelSignal: outer.signal, deadlineMs: 40_000, startedAt: fakeNow });
+  assert.equal(expiredChild.signal.aborted, true);
+  assert.equal(expiredChild.signal.reason?.code, 'BRIDGE_DEADLINE');
+  assert.equal(expiredChild.signal.reason?.deadlineMs, 5_000);
+  assert.equal(activeTimers.size, timersBefore, 'already-expired binding parent must not arm a timer');
+
+  // 3b. Tighter non-binding inquire attempt binds nested startCall -> AttemptTimeoutError (not CallDeadlineError).
+  const wideCall = startCall({ deadlineMs: 60_000, startedAt: fakeNow });
+  t.after(() => wideCall.dispose());
+  await inquire(async attempt => {
+    const nested = startCall({ cancelSignal: attempt.signal, deadlineMs: 30_000, startedAt: fakeNow });
+    try {
+      assert.equal(nested.deadline, deadlineOf(attempt.signal));
+      fakeNow += 1_500; // pass 1 s attempt limit, still well inside 60 s wideCall
+      assert.throws(() => throwIfStopped(nested.signal), err => err.code === 'ATTEMPT_TIMEOUT' && !(err instanceof CallDeadlineError));
+      const alreadyExpired = startCall({ cancelSignal: attempt.signal, deadlineMs: 30_000, startedAt: fakeNow });
+      assert.equal(alreadyExpired.signal.aborted, true);
+      assert.equal(alreadyExpired.signal.reason?.code, 'ATTEMPT_TIMEOUT');
+    } finally {
+      nested.dispose();
+    }
+    return 'done';
+  }, { signal: wideCall.signal, attempts: 1, attemptMs: 1_000 }).catch(() => {});
+
+  // 3c. Negative deadlineMs clamps to 0.
+  const neg = startCall({ deadlineMs: -500, startedAt: fakeNow });
+  t.after(() => neg.dispose());
+  assert.equal(neg.deadline, fakeNow);
+  assert.equal(new CallDeadlineError(neg.signal).deadlineMs, 0);
+  assert.equal(listenerRemoves, 0);
+});
+
+test('R9 C3-P1-2: Codex Desktop honors monotonic throwIfStopped at entry/connect/data and runs beforeWrite before connecting on mutating sends', async t => {
+  let fakeNow = 20_000;
+  t.mock.method(performance, 'now', () => fakeNow);
+
+  // 1. Entry checks with monotonically-expired signal (timer not fired, signal.aborted === false) never connect.
+  const pipe = await mockPipe(t, { framed: true });
+  const expiredCall = startCall({ deadlineMs: 500, startedAt: fakeNow });
+  t.after(() => expiredCall.dispose());
+  fakeNow += 600;
+  assert.equal(expiredCall.signal.aborted, false, 'signal timer has not fired yet');
+
+  for (const op of [
+    listCodexTools(pipe.pipePath, { signal: expiredCall.signal }),
+    listCodexChats({ pipePath: pipe.pipePath, contextThreadId: 'ctx-m', signal: expiredCall.signal }),
+    sendToCodex({ pipePath: pipe.pipePath, contextThreadId: 'ctx-m', threadId: 'dst-m', message: 'hi', catalog: [messageTool], signal: expiredCall.signal }),
+  ]) {
+    await assert.rejects(op, err => err.code === 'BRIDGE_DEADLINE' && !err.deliveryUnknown);
+  }
+  assert.equal(pipe.connections.length, 0, 'monotonically-expired call deadline must never open a socket');
+
+  // 2. Non-binding expired inquire attempt at entry maps ATTEMPT_TIMEOUT -> DESKTOP_TIMEOUT (wrote: false, phase: 'connect').
+  const wideCall = startCall({ deadlineMs: 60_000, startedAt: fakeNow });
+  t.after(() => wideCall.dispose());
+  let entryMapped = null;
+  await inquire(async attempt => {
+    fakeNow += 2_000; // expire 1 s attempt, still inside 60 s call
+    try {
+      await listCodexTools(pipe.pipePath, { signal: attempt.signal });
+    } catch (err) {
+      entryMapped = err;
+      throw err;
+    }
+  }, { signal: wideCall.signal, attempts: 1, attemptMs: 1_000 }).catch(() => {});
+  assert.equal(entryMapped?.code, 'DESKTOP_TIMEOUT');
+  assert.equal(entryMapped?.wrote, false);
+  assert.equal(entryMapped?.phase, 'connect');
+  assert.equal(pipe.connections.length, 0);
+
+  // 3. Mutating send with < 5 s write reserve fails via beforeWrite BEFORE net.createConnection().
+  const shortReserve = startCall({ deadlineMs: 2_000, startedAt: fakeNow });
+  t.after(() => shortReserve.dispose());
+  await assert.rejects(
+    sendToCodex({ pipePath: pipe.pipePath, contextThreadId: 'ctx-r', threadId: 'dst-r', message: 'no socket', catalog: [messageTool], signal: shortReserve.signal }),
+    err => err.code === 'BRIDGE_DEADLINE' && /write reserve/.test(err.message) && !err.deliveryUnknown,
+  );
+  assert.equal(pipe.connections.length, 0, 'mutating request failing write reserve must not open a pipe connection');
+
+  // 4. Monotonic expiry at socket.on('connect') and socket.on('data') (read vs mutating receipt).
+  let writes = 0;
+  const fakeSocket = new EventEmitter();
+  fakeSocket.write = () => { writes++; return true; };
+  fakeSocket.destroy = () => { fakeSocket.destroyed = true; };
+  let nextMockSocket = fakeSocket;
+  t.mock.method(net, 'createConnection', () => nextMockSocket);
+
+  // 4a. Connect fires after non-binding attempt deadline expired -> DESKTOP_TIMEOUT (wrote: false), 0 writes.
+  let connectErr = null;
+  await inquire(async attempt => {
+    const req = listCodexTools('\\\\.\\pipe\\r9-connect-expired', { signal: attempt.signal, timeoutMs: 30_000 });
+    fakeNow += 1_500;
+    fakeSocket.emit('connect');
+    try { await req; } catch (err) { connectErr = err; throw err; }
+  }, { signal: wideCall.signal, attempts: 1, attemptMs: 1_000 }).catch(() => {});
+  assert.equal(connectErr?.code, 'DESKTOP_TIMEOUT');
+  assert.equal(connectErr?.wrote, false);
+  assert.equal(connectErr?.phase, 'connect');
+  assert.equal(writes, 0);
+
+  // 4b. Data arrives for read after call deadline expired -> BRIDGE_DEADLINE (does not resolve stale read).
+  const readSocket = new EventEmitter();
+  readSocket.write = () => true;
+  readSocket.destroy = () => { readSocket.destroyed = true; };
+  nextMockSocket = readSocket;
+  const readCall = startCall({ deadlineMs: 10_000, startedAt: fakeNow });
+  t.after(() => readCall.dispose());
+  const readPending = listCodexTools('\\\\.\\pipe\\r9-data-expired', { signal: readCall.signal, timeoutMs: 30_000 });
+  readSocket.emit('connect');
+  fakeNow += 11_000;
+  readSocket.emit('data', encodeFrame({ jsonrpc: '2.0', id: 1, result: { tools: [messageTool] } }));
+  await assert.rejects(readPending, err => err.code === 'BRIDGE_DEADLINE');
+
+  // 4c. Data arrives for mutating send after call deadline expired -> confirmed write receipt is preserved!
+  const writeSocket = new EventEmitter();
+  writeSocket.write = () => true;
+  writeSocket.destroy = () => { writeSocket.destroyed = true; };
+  nextMockSocket = writeSocket;
+  const writeCall = startCall({ deadlineMs: 10_000, startedAt: fakeNow });
+  t.after(() => writeCall.dispose());
+  const writePending = sendToCodex({
+    pipePath: '\\\\.\\pipe\\r9-write-receipt',
+    contextThreadId: 'ctx-w',
+    threadId: 'dst-w',
+    message: 'written',
+    catalog: [messageTool],
+    signal: writeCall.signal,
+    timeoutMs: 30_000,
+  });
+  writeSocket.emit('connect');
+  fakeNow += 11_000;
+  writeSocket.emit('data', encodeFrame({ jsonrpc: '2.0', id: 1, result: { success: true, contentItems: [] } }));
+  const receipt = await writePending;
+  assert.equal(receipt.success, true);
+});
+
+test('R9 C3-P2-2: access_denied evicts cached catalog and breaks context loop; protocol_incompatible decrements report.compatible and breaks loop', async t => {
+  // 1. protocol_incompatible on list_threads after compatible tools/list breaks context loop, evicts cache, and decrements report.compatible to 0.
+  const calls = [];
+  const { stateDir } = await nativeFixture(t);
+  const config = { stateDir, env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' } };
+  const pipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      const method = message.params?.tool ?? message.method;
+      calls.push(method);
+      if (method === 'tools/list') {
+        answer(socket, message.id, { tools: [messageTool, { name: 'list_threads', namespace: 'codex_app' }] });
+      } else {
+        // Malformed tool result -> protocol_incompatible (without rpcCode -32601)
+        answer(socket, message.id, { unexpected: true });
+      }
+    },
+  });
+  publishCodexHost({ stateDir, pipePath: pipe.pipePath, threadId: 'ctx-1' });
+  publishCodexHost({ stateDir, pipePath: pipe.pipePath, threadId: 'ctx-2' });
+
+  const doc = await codexProvider.doctor({}, config);
+  const toolsCheck = doc.checks.find(c => c.name === 'codex_tools');
+  assert.notEqual(toolsCheck.status, 'pass', 'protocol_incompatible in list_threads must decrement report.compatible back to 0');
+  assert.equal(toolsCheck.reason, 'protocol_incompatible');
+  assert.deepEqual(calls, ['tools/list', 'list_threads'], 'protocol_incompatible must break context loop without probing ctx-2');
+
+  // 2. access_denied on list_threads evicts cached catalog and breaks context loop.
+  const deniedCalls = [];
+  const deniedFixture = await nativeFixture(t);
+  const deniedConfig = { stateDir: deniedFixture.stateDir, env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' } };
+  let denyReads = false;
+  const deniedPipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      const method = message.params?.tool ?? message.method;
+      deniedCalls.push(method);
+      if (method === 'tools/list') {
+        answer(socket, message.id, { tools: [messageTool, { name: 'list_threads', namespace: 'codex_app' }] });
+      } else {
+        answer(socket, message.id, { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 't1', kind: 'codex' }] }) }] });
+      }
+    },
+  });
+  publishCodexHost({ stateDir: deniedFixture.stateDir, pipePath: deniedPipe.pipePath, threadId: 'ctx-a' });
+  publishCodexHost({ stateDir: deniedFixture.stateDir, pipePath: deniedPipe.pipePath, threadId: 'ctx-b' });
+  // Prime the catalog cache via a successful list.
+  await codexProvider.list({}, {}, deniedConfig);
+  assert.deepEqual(deniedCalls, ['tools/list', 'list_threads']);
+
+  // Now simulate EACCES on connect for list_threads (2 contexts registered on the same pipe).
+  let connectCount = 0;
+  const realCreate = net.createConnection;
+  t.mock.method(net, 'createConnection', (...args) => {
+    if (denyReads) {
+      connectCount++;
+      const sock = new EventEmitter();
+      sock.destroy = () => {};
+      queueMicrotask(() => sock.emit('error', Object.assign(new Error('EACCES'), { code: 'EACCES' })));
+      return sock;
+    }
+    return realCreate(...args);
+  });
+  denyReads = true;
+  await assert.rejects(codexProvider.list({}, {}, deniedConfig), err => err.reason === 'access_denied');
+  assert.equal(connectCount, 1, 'access_denied must break context loop after first context');
+
+  // After EACCES evicted the cached catalog, restoring access must call tools/list again.
+  denyReads = false;
+  deniedCalls.length = 0;
+  await codexProvider.list({}, {}, deniedConfig);
+  assert.deepEqual(deniedCalls, ['tools/list', 'list_threads'], 'access_denied must evict cached catalog');
+});
+
+test('R9 C3-P2-3: Codex Desktop caller path in list() retries pre-write connect timeouts and enforces budgetMs + outer deadline', async t => {
+  const { stateDir } = await nativeFixture(t);
+  const config = {
+    stateDir,
+    env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    desktop: { connectMs: 40, catalogMs: 500, listMs: 500, budgetMs: 2_000 },
+  };
+  const pipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        answer(socket, message.id, { tools: [messageTool, { name: 'list_threads', namespace: 'codex_app' }] });
+      } else {
+        answer(socket, message.id, {
+          success: true,
+          contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'caller-chat', kind: 'codex', title: 'Retried OK' }] }) }],
+        });
+      }
+    },
+  });
+  const who = { kind: 'codex', transport: 'desktop', pipePath: pipe.pipePath, threadId: 'ctx-caller' };
+
+  // 1. Pre-write connect timeout on attempt 1 of tools/list retries and succeeds on attempt 2.
+  const realCreate = net.createConnection;
+  let attempts = 0;
+  t.mock.method(net, 'createConnection', (...args) => {
+    attempts++;
+    if (attempts === 1) {
+      // Never emits 'connect' -> triggers pre-write DESKTOP_TIMEOUT (wrote: false).
+      const stalled = new EventEmitter();
+      stalled.destroy = () => { stalled.destroyed = true; };
+      return stalled;
+    }
+    return realCreate(...args);
+  });
+  const listed = await codexProvider.list({}, { who }, config);
+  assert.deepEqual(listed.conversations.map(c => c.id), ['caller-chat']);
+  assert.equal(attempts, 3, '1 failed connect + 1 succeeded tools/list + 1 list_threads');
+
+  // 2. Outer call deadline tighter than budgetMs aborts with BRIDGE_DEADLINE.
+  t.mock.restoreAll();
+  const slowPipe = await mockPipe(t, { framed: true, onMessage() {} });
+  const slowWho = { kind: 'codex', transport: 'desktop', pipePath: slowPipe.pipePath, threadId: 'ctx-slow' };
+  const call = startCall({ deadlineMs: 70 });
+  t.after(() => call.dispose());
+  await assert.rejects(
+    codexProvider.list({}, { who: slowWho, signal: call.signal }, {
+      stateDir,
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+      desktop: { connectMs: 4_000, catalogMs: 5_000, listMs: 5_000, budgetMs: 10_000 },
+    }),
+    err => err.code === 'BRIDGE_DEADLINE',
+  );
+
+  // 3. budgetMs bounds tools/list + list_threads together (if tools/list spends budgetMs, list_threads fails route_unverified without starting).
+  let fakeNow = 50_000;
+  t.mock.method(performance, 'now', () => fakeNow);
+  const budgetCalls = [];
+  const budgetPipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      budgetCalls.push(message.params?.tool ?? message.method);
+      if (message.method === 'tools/list') {
+        fakeNow += 600; // exhaust 500 ms budgetMs
+        answer(socket, message.id, { tools: [messageTool, { name: 'list_threads', namespace: 'codex_app' }] });
+      }
+    },
+  });
+  const budgetWho = { kind: 'codex', transport: 'desktop', pipePath: budgetPipe.pipePath, threadId: 'ctx-budget' };
+  await assert.rejects(
+    codexProvider.list({}, { who: budgetWho }, {
+      stateDir,
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+      desktop: { connectMs: 200, catalogMs: 1_000, listMs: 1_000, budgetMs: 500 },
+    }),
+    err => err.reason === 'route_unverified',
+  );
+  assert.deepEqual(budgetCalls, ['tools/list'], 'exhausted budgetMs must prevent starting list_threads');
+});
+
+test('R9 C3-P2-5: publishCodexHost computes writeNow and re-checks freshness under the state lock', async t => {
+  const { stateDir } = await nativeFixture(t);
+  const pipe = await mockPipe(t, { framed: true });
+  let wallNow = 1_700_000_000_000;
+  t.mock.method(Date, 'now', () => wallNow);
+
+  // 1. Freshness re-checked inside persist(prior) under lock: concurrent writer refreshes while second caller waits for lock -> second caller skips without rewriting.
+  let releaseLock;
+  const lockHeld = new Promise(resolve => { releaseLock = resolve; });
+  let lockAcquired;
+  const acquired = new Promise(resolve => { lockAcquired = resolve; });
+  const holder = withStateLockAsync(stateDir, async () => {
+    lockAcquired();
+    await lockHeld;
+  });
+  await acquired;
+
+  const ac1 = new AbortController();
+  const waiter = publishCodexHost({
+    stateDir,
+    pipePath: pipe.pipePath,
+    threadId: 'ctx-lock-fresh',
+    signal: ac1.signal,
+    skipIfFreshMs: 5_000,
+  });
+  // Let waiter finish its pre-lock check (misses because file doesn't exist yet) and block on withStateLockAsync.
+  await new Promise(resolve => setTimeout(resolve, 40));
+  wallNow += 1_000;
+  // Write a fresh record directly before releasing the lock.
+  const freshTimestamp = wallNow;
+  const freshFile = `${stateDir}/codex-host.json`;
+  const fs = await import('node:fs');
+  fs.writeFileSync(freshFile, `${JSON.stringify({
+    schemaVersion: 1,
+    pipePath: pipe.pipePath,
+    threadId: 'ctx-lock-fresh',
+    pid: process.pid,
+    publishedAt: freshTimestamp,
+    hosts: [],
+  }, null, 2)}\n`);
+  wallNow += 200;
+  releaseLock();
+  await holder;
+
+  const res = await waiter;
+  assert.equal(res.skipped, true, 'under-lock freshness re-check must skip rewriting');
+  assert.equal(res.record.publishedAt, freshTimestamp);
+  assert.equal(getCodexHost({ stateDir }).publishedAt, freshTimestamp, 'existing fresh record must not be overwritten');
+
+  // 2. When persist() DOES write after waiting for the lock, it stamps writeNow (lock-time), not the stale pre-lock timestamp.
+  let releaseLock2;
+  const lockHeld2 = new Promise(resolve => { releaseLock2 = resolve; });
+  let lockAcquired2;
+  const acquired2 = new Promise(resolve => { lockAcquired2 = resolve; });
+  const holder2 = withStateLockAsync(stateDir, async () => {
+    lockAcquired2();
+    await lockHeld2;
+  });
+  await acquired2;
+
+  const ac2 = new AbortController();
+  const waiter2 = publishCodexHost({
+    stateDir,
+    pipePath: pipe.pipePath,
+    threadId: 'ctx-lock-stamp',
+    signal: ac2.signal,
+  });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  wallNow += 3_000;
+  const expectedWriteNow = wallNow;
+  releaseLock2();
+  await holder2;
+
+  const written = await waiter2;
+  assert.equal(written.publishedAt, expectedWriteNow, 'publishedAt must reflect lock-time writeNow, not pre-lock now');
+  assert.equal(getCodexHost({ stateDir }).publishedAt, expectedWriteNow);
 });

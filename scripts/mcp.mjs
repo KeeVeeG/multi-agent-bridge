@@ -606,14 +606,16 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     input.off('end', stop);
     input.off('close', stop);
     input.off('error', stop);
+    input.pause?.();
     input.unref?.();
     output.off('drain', onDrain);
     output.off('close', stop);
     output.off('finish', stop);
     output.off('error', stop);
-    // EOF can race the last stdout write. Its asynchronous EPIPE must still
-    // have a listener after the server has detached from the streams.
-    if (output.writableLength > 0 || output.errored) output.once('error', () => {});
+    const ignoreInputError = () => {};
+    const ignoreOutputError = () => {};
+    input.on('error', ignoreInputError);
+    output.on('error', ignoreOutputError);
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
     const closePublishHost = publishHostPromise ? publishHostPromise.catch(() => {}) : Promise.resolve();
@@ -622,6 +624,12 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       : Promise.resolve();
     Promise.all([Promise.resolve(receiver.close()).catch(() => {}), closePublishHost, closeAntigravityHost]).finally(() => {
       stopProcessProbe();
+      input.off('error', ignoreInputError);
+      output.off('error', ignoreOutputError);
+      // EOF can race a late stdin error or the last stdout write. Their asynchronous
+      // errors must still have a listener after the server has detached from the streams.
+      if (input.errored) input.once('error', () => {});
+      if (output.writableLength > 0 || output.errored) output.once('error', () => {});
       resolveDone();
     });
   }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import childProcess, { spawn } from 'node:child_process';
@@ -1319,4 +1320,392 @@ test('R3-C4-P2#1: inspectStateLocks propagates signal cancellation/deadline and 
     await assert.rejects(inspectStateLocks(setup.root, { signal: controller.signal }), { code: 'ABORT_ERR' });
     assert.equal(attempts, 1, 'abort during retry delay must stop before further attempts');
   });
+});
+
+test('R9 C7-P1-1: transaction and inspectStateLocks re-verify both guard and lock after guardian liveness check before reporting LOCK_RECOVERY_INTERRUPTED', async t => {
+  const startField = process.platform === 'win32'
+    ? { procStartFt: '133700000000000100' }
+    : { procStartUtc: '2026-10-15T07:08:09.000Z' };
+  const mismatchToken = process.platform === 'win32'
+    ? '133700000000000999'
+    : '2026-10-16T07:08:09.000Z';
+
+  await t.test('transaction retries when guardian finishes and removes guard and lock mid-probe', {
+    skip: !['win32', 'darwin'].includes(process.platform),
+  }, async sub => {
+    const setup = await fixture(sub);
+    const lock = path.join(setup.root, 'state.lock');
+    const guard = path.join(setup.root, 'state.lock.recovery');
+    fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-lock' }));
+    fs.writeFileSync(guard, JSON.stringify({ pid: process.ppid, token: 'guardian-1', ...startField }));
+
+    let probed = 0;
+    const got = await withStateLockAsync(setup.root, () => 'acquired-after-recovery', {
+      probe: async pid => {
+        if (pid === process.pid) return null;
+        probed++;
+        fs.unlinkSync(lock);
+        fs.unlinkSync(guard);
+        return mismatchToken;
+      },
+    });
+    assert.equal(got, 'acquired-after-recovery');
+    assert.equal(probed, 1);
+    assert.equal(fs.existsSync(lock), false);
+    assert.equal(fs.existsSync(guard), false);
+  });
+
+  await t.test('transaction retries when guard is replaced mid-probe', {
+    skip: !['win32', 'darwin'].includes(process.platform),
+  }, async sub => {
+    const setup = await fixture(sub);
+    const lock = path.join(setup.root, 'state.lock');
+    const guard = path.join(setup.root, 'state.lock.recovery');
+    fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-lock' }));
+    fs.writeFileSync(guard, JSON.stringify({ pid: process.ppid, token: 'guardian-old', ...startField }));
+
+    let probed = 0;
+    const got = await withStateLockAsync(setup.root, () => 'acquired-after-guard-swap', {
+      probe: async pid => {
+        if (pid === process.pid) return null;
+        probed++;
+        if (probed === 1) {
+          fs.writeFileSync(guard, JSON.stringify({ pid: process.ppid, token: 'guardian-new', ...startField }));
+          return mismatchToken;
+        }
+        fs.unlinkSync(lock);
+        fs.unlinkSync(guard);
+        return mismatchToken;
+      },
+    });
+    assert.equal(got, 'acquired-after-guard-swap');
+    assert.equal(probed, 2);
+  });
+
+  await t.test('transaction acquires when dead guard remains but lock becomes ENOENT mid-probe', {
+    skip: !['win32', 'darwin'].includes(process.platform),
+  }, async sub => {
+    const setup = await fixture(sub);
+    const lock = path.join(setup.root, 'state.lock');
+    const guard = path.join(setup.root, 'state.lock.recovery');
+    const orphanGuard = JSON.stringify({ pid: process.ppid, token: 'orphan-guard', ...startField });
+    fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-lock' }));
+    fs.writeFileSync(guard, orphanGuard);
+
+    let probed = 0;
+    const got = await withStateLockAsync(setup.root, () => 'acquired-past-orphan-guard', {
+      probe: async pid => {
+        if (pid === process.pid) return null;
+        probed++;
+        fs.unlinkSync(lock); // Guardian removed stale lock then exited leaving orphan guard.
+        return mismatchToken;
+      },
+    });
+    assert.equal(got, 'acquired-past-orphan-guard');
+    assert.equal(probed, 1);
+    assert.equal(fs.readFileSync(guard, 'utf8'), orphanGuard, 'orphan guard stays untouched');
+    assert.equal(fs.existsSync(lock), false);
+  });
+
+  await t.test('transaction retries without LOCK_RECOVERY_INTERRUPTED when lock is replaced by a live owner mid-probe', {
+    skip: !['win32', 'darwin'].includes(process.platform),
+  }, async sub => {
+    const setup = await fixture(sub);
+    const lock = path.join(setup.root, 'state.lock');
+    const guard = path.join(setup.root, 'state.lock.recovery');
+    const liveLock = JSON.stringify({ pid: process.pid, token: 'live-replacement' });
+    fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-lock' }));
+    fs.writeFileSync(guard, JSON.stringify({ pid: process.ppid, token: 'dead-guard', ...startField }));
+
+    let clock = 0;
+    let swapped = false;
+    await assert.rejects(
+      withStateLockAsync(setup.root, () => assert.fail('must not enter while live replacement owns lock'), {
+        waitMs: 50,
+        now: () => (swapped ? (clock += 20) : 0),
+        probe: async pid => {
+          if (pid === process.pid) return null;
+          swapped = true;
+          fs.writeFileSync(lock, liveLock);
+          return mismatchToken;
+        },
+      }),
+      err => err.reason === 'state_busy' && err.code !== 'LOCK_RECOVERY_INTERRUPTED',
+    );
+    assert.equal(fs.readFileSync(lock, 'utf8'), liveLock);
+  });
+
+  await t.test('transaction retries transient LOCK_CHANGED on post-probe guard and lock re-reads', {
+    skip: !['win32', 'darwin'].includes(process.platform),
+  }, async sub => {
+    for (const failTarget of ['guard', 'lock']) {
+      await sub.test(`LOCK_CHANGED on ${failTarget}`, async s => {
+        const setup = await fixture(s);
+        const lock = path.join(setup.root, 'state.lock');
+        const guard = path.join(setup.root, 'state.lock.recovery');
+        const alt = path.join(setup.root, 'alt.json');
+        fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-lock' }));
+        fs.writeFileSync(guard, JSON.stringify({ pid: process.ppid, token: 'dead-guard', ...startField }));
+        fs.writeFileSync(alt, JSON.stringify({ pid: process.pid, token: 'alt-token' }));
+
+        const origLstat = fs.lstatSync;
+        let armed = false;
+        let injected = false;
+        const targetFile = failTarget === 'guard' ? guard : lock;
+        s.mock.method(fs, 'lstatSync', (file, opts) => {
+          if (armed && !injected && file === targetFile && opts?.bigint) {
+            injected = true;
+            // After triggering LOCK_CHANGED once, clear both files so the retry acquires cleanly.
+            try { fs.unlinkSync(lock); } catch {}
+            try { fs.unlinkSync(guard); } catch {}
+            return origLstat(alt, opts);
+          }
+          return origLstat(file, opts);
+        });
+        const got = await withStateLockAsync(setup.root, () => `recovered-${failTarget}`, {
+          probe: async pid => {
+            if (pid === process.pid) return null;
+            armed = true;
+            return mismatchToken;
+          },
+        });
+        assert.equal(got, `recovered-${failTarget}`);
+        assert.equal(injected, true);
+      });
+    }
+  });
+
+  await t.test('transaction still throws LOCK_RECOVERY_INTERRUPTED when both guard and lock keep the same dead identities', {
+    skip: !['win32', 'darwin'].includes(process.platform),
+  }, async sub => {
+    const setup = await fixture(sub);
+    const lock = path.join(setup.root, 'state.lock');
+    const guard = path.join(setup.root, 'state.lock.recovery');
+    const deadLock = JSON.stringify({ pid: DEAD_PID, token: 'dead-lock' });
+    const deadGuard = JSON.stringify({ pid: process.ppid, token: 'dead-guard', ...startField });
+    fs.writeFileSync(lock, deadLock);
+    fs.writeFileSync(guard, deadGuard);
+
+    await assert.rejects(
+      withStateLockAsync(setup.root, () => assert.fail('must not acquire on genuinely interrupted recovery'), {
+        probe: async pid => (pid === process.pid ? null : mismatchToken),
+      }),
+      { code: 'LOCK_RECOVERY_INTERRUPTED', reason: 'state_unavailable' },
+    );
+    assert.equal(fs.readFileSync(lock, 'utf8'), deadLock);
+    assert.equal(fs.readFileSync(guard, 'utf8'), deadGuard);
+  });
+
+  await t.test('inspectStateLocks re-reads guardPath after prove(guard) for ENOENT, replacement, transient race, and unchanged dead guard', {
+    skip: !['win32', 'darwin'].includes(process.platform),
+  }, async sub => {
+    const expectedWarning = { status: 'warning', detail: 'The lock changed while it was inspected; retry bridge_doctor.' };
+
+    // 1. guardPath unlinked (ENOENT) while proving guard -> undefined (not fail).
+    {
+      const setup = await fixture(sub);
+      const lock = path.join(setup.root, 'state.lock');
+      const guard = path.join(setup.root, 'state.lock.recovery');
+      fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-lock' }));
+      fs.writeFileSync(guard, JSON.stringify({ pid: process.ppid, token: 'guard-1', ...startField }));
+      const res = await inspectStateLocks(setup.root, {
+        probe: async () => { fs.unlinkSync(guard); return mismatchToken; },
+      });
+      assert.equal(res, undefined);
+    }
+
+    // 2. guardPath replaced while proving guard -> undefined (not fail).
+    {
+      const setup = await fixture(sub);
+      const lock = path.join(setup.root, 'state.lock');
+      const guard = path.join(setup.root, 'state.lock.recovery');
+      fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-lock' }));
+      fs.writeFileSync(guard, JSON.stringify({ pid: process.ppid, token: 'guard-old', ...startField }));
+      const res = await inspectStateLocks(setup.root, {
+        probe: async () => {
+          fs.writeFileSync(guard, JSON.stringify({ pid: process.pid, token: 'guard-new' }));
+          return mismatchToken;
+        },
+      });
+      assert.equal(res, undefined);
+    }
+
+    // 3. guardPath hits persistent LOCK_CHANGED on post-probe re-read -> transient warning (not fail).
+    {
+      const setup = await fixture(sub);
+      const lock = path.join(setup.root, 'state.lock');
+      const guard = path.join(setup.root, 'state.lock.recovery');
+      const alt = path.join(setup.root, 'alt-guard.json');
+      fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-lock' }));
+      fs.writeFileSync(guard, JSON.stringify({ pid: process.ppid, token: 'guard-race', ...startField }));
+      fs.writeFileSync(alt, JSON.stringify({ pid: process.pid, token: 'alt-guard' }));
+      const origLstat = fs.lstatSync;
+      let armed = false;
+      sub.mock.method(fs, 'lstatSync', (file, opts) => {
+        if (armed && file === guard && opts?.bigint) return origLstat(alt, opts);
+        return origLstat(file, opts);
+      });
+      const res = await inspectStateLocks(setup.root, {
+        probe: async () => { armed = true; return mismatchToken; },
+      });
+      assert.deepEqual(res, expectedWarning);
+      fs.lstatSync.mock.restore();
+    }
+
+    // 4. Both lock and guard unchanged and dead -> fail with offline recovery guidance.
+    {
+      const setup = await fixture(sub);
+      const lock = path.join(setup.root, 'state.lock');
+      const guard = path.join(setup.root, 'state.lock.recovery');
+      fs.writeFileSync(lock, JSON.stringify({ pid: DEAD_PID, token: 'dead-lock' }));
+      fs.writeFileSync(guard, JSON.stringify({ pid: process.ppid, token: 'guard-dead', ...startField }));
+      const res = await inspectStateLocks(setup.root, { probe: async () => mismatchToken });
+      assert.equal(res.status, 'fail');
+      assert.match(res.detail, /Recovery was interrupted/);
+    }
+  });
+});
+
+test('R9 C7-P1-3: warmOwnStart, inspectStateLocks, and lock-policy asyncStart never kill singleton WindowsProcessHelper on timeout', {
+  skip: process.platform !== 'win32',
+  timeout: 20_000,
+}, async t => {
+  const setup = await fixture(t);
+  const helperFile = path.join(setup.root, 'r9-slow-query-helper.mjs');
+  fs.writeFileSync(helperFile, `
+    import { createInterface } from 'node:readline';
+    process.stdout.write('R\\n');
+    createInterface({ input: process.stdin }).on('line', line => {
+      const pid = Number(line.trim());
+      // Fast answer for self warmup, 950ms answer for foreign PID so 750ms/250ms budgets expire mid-flight!
+      const delayMs = pid === Number(process.argv[2]) ? 10 : 950;
+      setTimeout(() => {
+        process.stdout.write('S:1337000000' + String(pid).padStart(8, '0') + '\\n');
+      }, delayMs);
+    });
+  `);
+  const script = `
+    import assert from 'node:assert/strict';
+    import childProcess from 'node:child_process';
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import { syncBuiltinESMExports } from 'node:module';
+    const [root, helperFile] = process.argv.slice(1);
+    const origSpawn = childProcess.spawn;
+    let helperSpawns = 0;
+    let helperKills = 0;
+    let helperPid = null;
+    childProcess.spawn = (command, args, options) => {
+      if (typeof command === 'string' && path.basename(command).toLowerCase() === 'powershell.exe' && args.at(-1)?.includes("WriteLine('R')")) {
+        helperSpawns++;
+        const child = origSpawn(process.execPath, [helperFile, String(process.pid)], options);
+        helperPid = child.pid;
+        const origKill = child.kill.bind(child);
+        child.kill = (...kargs) => { helperKills++; return origKill(...kargs); };
+        return child;
+      }
+      return origSpawn(command, args, options);
+    };
+    syncBuiltinESMExports();
+    const { testing, readProcessStart, stopProcessProbe } = await import(${JSON.stringify(new URL('../lib/providers/claude/process.mjs', import.meta.url).href)});
+    const observedKillOnAbort = [];
+    const origQuery = testing.WindowsProcessHelper.prototype.query;
+    testing.WindowsProcessHelper.prototype.query = function(pid, signal, opts) {
+      observedKillOnAbort.push({ pid, killOnAbort: opts?.killOnAbort });
+      return origQuery.call(this, pid, signal, opts);
+    };
+    const { withStateLockAsync, inspectStateLocks } = await import(${JSON.stringify(new URL('../lib/state-lock.mjs', import.meta.url).href)});
+    const expectedFt = pid => '1337000000' + String(pid).padStart(8, '0');
+    try {
+      // 1. warmOwnStart passes killOnAbort: false and boots the single helper.
+      const d1 = path.join(root, 'd1');
+      await withStateLockAsync(d1, async () => {});
+      assert.equal(helperSpawns, 1);
+      assert.equal(helperKills, 0);
+      const firstHelperPid = helperPid;
+      assert.equal(observedKillOnAbort.at(-1)?.killOnAbort, false, 'warmOwnStart must pass killOnAbort: false');
+
+      // 2. inspectStateLocks 750ms asyncStart timeout abandons non-destructively without killing the helper.
+      const d2 = path.join(root, 'd2');
+      fs.mkdirSync(d2, { recursive: true });
+      fs.writeFileSync(path.join(d2, 'state.lock'), JSON.stringify({
+        pid: process.ppid, token: 'slow-owner', procStartFt: expectedFt(process.ppid),
+      }));
+      fs.writeFileSync(path.join(d2, 'state.lock.recovery'), JSON.stringify({
+        pid: 2147483647, token: 'dead-guard',
+      }));
+      const inspected = await inspectStateLocks(d2);
+      assert.equal(inspected?.status, 'warning');
+      assert.equal(helperSpawns, 1, 'inspectStateLocks timeout must NOT respawn helper');
+      assert.equal(helperKills, 0, 'inspectStateLocks timeout must NOT kill singleton helper');
+      assert.equal(observedKillOnAbort.at(-1)?.killOnAbort, false, 'inspectStateLocks asyncStart must default killOnAbort: false');
+
+      // Wait for the drained abandoned reply, verify exact 1:1 stdio framing on same helper PID.
+      assert.deepEqual(await readProcessStart(process.pid, { platform: 'win32' }), { start: expectedFt(process.pid) });
+      assert.equal(helperPid, firstHelperPid);
+      assert.equal(helperKills, 0);
+
+      // 3. policy().start inside transaction() (dead lock + live-PID guard with short 250ms budget) also preserves helper!
+      const d3 = path.join(root, 'd3');
+      fs.mkdirSync(d3, { recursive: true });
+      fs.writeFileSync(path.join(d3, 'state.lock'), JSON.stringify({ pid: 2147483647, token: 'dead-lock' }));
+      fs.writeFileSync(path.join(d3, 'state.lock.recovery'), JSON.stringify({
+        pid: process.ppid, token: 'slow-guard', procStartFt: expectedFt(process.ppid),
+      }));
+      await assert.rejects(withStateLockAsync(d3, () => assert.fail('must time out busy'), { waitMs: 250 }), { reason: 'state_busy' });
+      assert.equal(helperSpawns, 1, 'policy().start timeout must NOT respawn helper');
+      assert.equal(helperKills, 0, 'policy().start timeout must NOT kill singleton helper');
+      assert.equal(observedKillOnAbort.at(-1)?.killOnAbort, false, 'policy().start asyncStart must default killOnAbort: false');
+
+      // Follow-up query still succeeds on the exact same helper PID with aligned framing.
+      assert.deepEqual(await readProcessStart(process.pid, { platform: 'win32' }), { start: expectedFt(process.pid) });
+      assert.equal(helperPid, firstHelperPid);
+      assert.equal(helperKills, 0);
+    } finally {
+      stopProcessProbe();
+    }
+    fs.writeSync(1, 'ready\\n');
+  `;
+  const child = worker(t, script, [setup.root, helperFile], { watchdogMs: 15_000 });
+  await child.ready;
+  const result = await child.closed;
+  assert.equal(result.code, 0);
+});
+
+test('R9 C7-P2-5: probeWhileHeld removes its abort listener in finally even when probe stays pending after lock release', {
+  skip: !['win32', 'darwin'].includes(process.platform),
+}, async t => {
+  const setup = await fixture(t);
+  const lock = path.join(setup.root, 'state.lock');
+  const startField = process.platform === 'win32'
+    ? { procStartFt: '133700000000000100' }
+    : { procStartUtc: '2026-10-15T07:08:09.000Z' };
+  const controller = new AbortController();
+  const resolvers = [];
+  t.after(() => { for (const resolve of resolvers) resolve(null); });
+
+  for (let round = 0; round < 5; round++) {
+    fs.writeFileSync(lock, JSON.stringify({ pid: process.ppid, token: `foreign-${round}`, ...startField }));
+    let release;
+    try {
+      const got = await withStateLockAsync(setup.root, () => `round-${round}`, {
+        signal: controller.signal,
+        probe: pid => {
+          if (pid === process.pid) return null;
+          // Unlink only after probeWhileHeld has started its probe so changed deterministically wins the race.
+          release = setTimeout(() => { try { fs.unlinkSync(lock); } catch {} }, 25);
+          return new Promise(resolve => { resolvers.push(resolve); });
+        },
+      });
+      assert.equal(got, `round-${round}`);
+    } finally {
+      clearTimeout(release);
+    }
+    assert.equal(
+      getEventListeners(controller.signal, 'abort').length,
+      0,
+      `signal must retain zero abort listeners after round ${round} while probes are still pending`,
+    );
+  }
+  assert.equal(resolvers.length, 5, 'all 5 hanging probes ran and were detached cleanly in finally');
 });

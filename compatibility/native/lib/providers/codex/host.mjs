@@ -75,23 +75,30 @@ function checkDirectory(directory) {
 export function publishCodexHost({ stateDir, pipePath, threadId, pid = process.pid, signal, skipIfFreshMs = 0 } = {}) {
   throwIfStopped(signal);
   const now = Date.now();
-  const record = validateHost({ schemaVersion: 1, pipePath, threadId, pid, publishedAt: now });
+  const baseRecord = validateHost({ schemaVersion: 1, pipePath, threadId, pid, publishedAt: now });
   const { directory, file } = registryPaths(stateDir);
   const canonicalPipe = value => canonicalLocalSocket(value) ?? value;
   const key = host => `${canonicalPipe(host.pipePath)}\0${host.threadId}`;
-  const freshMatch = existing => {
+  const useFreshSkip = Number.isFinite(skipIfFreshMs) && skipIfFreshMs > 0;
+  const freshMatch = (existing, refNow) => {
     const primary = existing?.[0];
     if (!primary) return null;
-    if (canonicalPipe(primary.pipePath) !== canonicalPipe(record.pipePath) || primary.threadId !== record.threadId) return null;
-    if (now < primary.publishedAt || (now - primary.publishedAt) >= skipIfFreshMs) return null;
+    if (canonicalPipe(primary.pipePath) !== canonicalPipe(baseRecord.pipePath) || primary.threadId !== baseRecord.threadId) return null;
+    if (refNow < primary.publishedAt || (refNow - primary.publishedAt) >= skipIfFreshMs) return null;
     return primary;
   };
   const persist = prior => {
     throwIfStopped(signal);
+    const writeNow = Date.now();
+    if (useFreshSkip) {
+      const matched = freshMatch(prior, writeNow);
+      if (matched) return { skipped: true, record: matched };
+    }
     if (fs.existsSync(file)) {
       const stat = fs.lstatSync(file);
       if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Codex host registry entry must be a regular file.');
     }
+    const record = validateHost({ ...baseRecord, publishedAt: writeNow });
     const present = localSocketPresence();
     const candidates = [record, ...prior.filter(host => key(host) !== key(record) && present(host.pipePath) !== false)]
       .slice(0, MAX_HOSTS);
@@ -106,12 +113,12 @@ export function publishCodexHost({ stateDir, pipePath, threadId, pid = process.p
     replaceTextSync(file, serialized);
     return record;
   };
-  if (Number.isFinite(skipIfFreshMs) && skipIfFreshMs > 0) {
+  if (useFreshSkip) {
     if (signal) {
       return (async () => {
         let primary = null;
         try {
-          primary = freshMatch(await getCodexHosts({ stateDir: directory, signal }));
+          primary = freshMatch(await getCodexHosts({ stateDir: directory, signal }), now);
         } catch (error) {
           throwIfStopped(signal);
           // Missing, changed, or unreadable host file falls through to the locked write path.
@@ -124,7 +131,7 @@ export function publishCodexHost({ stateDir, pipePath, threadId, pid = process.p
     }
     let primary = null;
     try {
-      primary = freshMatch(getCodexHosts({ stateDir: directory }));
+      primary = freshMatch(getCodexHosts({ stateDir: directory }), now);
     } catch {
       // Fall through to the locked write path.
     }

@@ -160,6 +160,7 @@ export function buildPackages({ sourceRoot = root, outputDir = path.join(root, '
   const plugin = path.join(marketplaceSource, 'plugins', PLUGIN_NAME);
   const portable = path.join(temp, 'portable');
   let keepStaging = false;
+  let buildFailed = false;
   try {
     for (const entry of nativeBundleEntries(bundle)) put(safeChild(plugin, entry.name), entry.data);
     for (const relative of PORTABLE_RUNTIME_FILES) {
@@ -196,13 +197,25 @@ export function buildPackages({ sourceRoot = root, outputDir = path.join(root, '
     return { version, archives: archives.map(a => path.join(destination, a.name)), marketplace,
       sha256: path.join(destination, 'SHA256SUMS'), entries: pluginEntries.length };
   } catch (error) {
+    buildFailed = true;
     keepStaging = error instanceof PackageRollbackError;
     throw error;
   } finally {
-    if (!keepStaging && fs.existsSync(temp)) {
-      const resolved = fs.realpathSync(temp);
-      if (path.dirname(resolved) !== fs.realpathSync(destination) || !path.basename(resolved).startsWith('.package-')) throw new Error('Unsafe package cleanup target');
-      fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    if (!keepStaging) {
+      const stat = fs.lstatSync(temp, { throwIfNoEntry: false });
+      if (stat) {
+        if (stat.isSymbolicLink()) throw new Error('Unsafe package cleanup target');
+        const resolved = fs.realpathSync(temp);
+        if (path.dirname(resolved) !== fs.realpathSync(destination) || !path.basename(resolved).startsWith('.package-')) {
+          throw new Error('Unsafe package cleanup target');
+        }
+        if (buildFailed) {
+          try { fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+          catch { /* do not mask the original build error */ }
+        } else {
+          fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        }
+      }
     }
   }
 }

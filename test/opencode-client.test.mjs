@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
+import { startCall } from '../lib/call-time.mjs';
 import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import {
   deterministicPromptId,
@@ -361,6 +362,7 @@ test('security H2 & L10d: listOpenCodeSessions and sendOpenCodePrompt abort stal
   let listMode = 'stall';
   let promptMode = 'stall';
   let promptHits = 0;
+  let onPromptHeadersFlushed = null;
 
   const stub = await startOpenCodeStub(t, (req, res) => {
     if (req.url === '/api/info') {
@@ -390,6 +392,7 @@ test('security H2 & L10d: listOpenCodeSessions and sendOpenCodePrompt abort stal
       if (promptMode === 'stall') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.flushHeaders();
+        onPromptHeadersFlushed?.();
         return;
       }
     }
@@ -430,7 +433,10 @@ test('security H2 & L10d: listOpenCodeSessions and sendOpenCodePrompt abort stal
   assert.ok(Date.now() - t1 < 3000, 'stalled POST /prompt body must abort within timeoutMs');
 
   const acSend = new AbortController();
-  setTimeout(() => acSend.abort(new Error('cancel-send')), 70);
+  onPromptHeadersFlushed = () => {
+    onPromptHeadersFlushed = null;
+    setTimeout(() => acSend.abort(new Error('cancel-send')), 25);
+  };
   await assert.rejects(
     sendOpenCodePrompt({ sessionId: 'ses_target_1', messageId: 'stall-2', text: 'Hi', opencode, signal: acSend.signal, timeoutMs: 10_000 }),
     err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true && err.name === 'AbortError',
@@ -1101,4 +1107,507 @@ test('R8 [C6 P2-2]: mid-pagination MULTI_AGENT_BRIDGE_OPENCODE_URL restart conve
     }),
     err => err.reason === 'route_unverified' && err.deliveryUnknown === false && err.serviceChanged === true,
   );
+});
+
+test('R9 [C6 P1-1]: fetchSessionsPage bounds /api/session/active below call deadline, skips when <=500ms left, and aborts immediately on /api/session failure', async t => {
+  // 1. Stalled /api/session/active under finite deadline degrades gracefully without failing succeeded /api/session listing.
+  {
+    let activeHits = 0;
+    let activeSocketsClosed = 0;
+    const sockets = new Set();
+    const server = http.createServer((req, res) => {
+      req.on('error', () => {});
+      res.on('error', () => {});
+      if (req.url === '/api/info') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ version: '2.6.0', pid: process.pid }));
+        return;
+      }
+      if (req.url === '/api/session/active') {
+        activeHits++;
+        res.once('close', () => { activeSocketsClosed++; });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.flushHeaders();
+        return; // intentionally stalls forever
+      }
+      if (req.url.startsWith('/api/session?')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'ses_active_stall_ok', title: 'Listed Despite Active Stall' }], cursor: { next: null } }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    server.on('connection', s => {
+      sockets.add(s);
+      s.on('error', () => {});
+      s.once('close', () => sockets.delete(s));
+    });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); });
+    });
+    t.after(async () => {
+      for (const s of sockets) s.destroy();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+    });
+    const opencode = { url: `http://127.0.0.1:${server.address().port}` };
+
+    const call = startCall({ deadlineMs: 6_000 });
+    try {
+      const t0 = Date.now();
+      const res = await listOpenCodeSessions({ env: {}, opencode, signal: call.signal, timeoutMs: 8_000 });
+      const elapsed = Date.now() - t0;
+      assert.deepEqual(res.conversations.map(c => [c.id, c.status]), [['ses_active_stall_ok', 'idle']]);
+      assert.equal(activeHits, 1);
+      assert.ok(elapsed < 5_500, `active probe must cap at 2.5s below 6s call deadline (elapsed ${elapsed}ms)`);
+    } finally {
+      call.dispose();
+    }
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.ok(activeSocketsClosed >= 1, 'timed-out active socket must be closed');
+  }
+
+  // 2. Active probe is capped at remainingMs(signal) - 500 when finite budget < 3s, and skipped completely when <= 500ms remains.
+  {
+    let activeCalls = 0;
+    let activeTimerMs = null;
+    const origSetTimeout = globalThis.setTimeout;
+    const fastOpencode = {
+      url: 'http://127.0.0.1:4194',
+      fetch: url => {
+        const { pathname } = new URL(url);
+        if (pathname === '/api/info') return Promise.resolve(Response.json({ version: '2.6.0', pid: process.pid }));
+        if (pathname === '/api/session/active') {
+          activeCalls++;
+          return Promise.resolve(Response.json({}));
+        }
+        return Promise.resolve(Response.json({ data: [{ id: 'ses_tight_ok', title: 'Tight OK' }], cursor: { next: null } }));
+      },
+    };
+
+    // 2a. With 1_600ms call deadline and 8_000ms readTimeoutMs, activeBudget is strictly <= rem - 500 (<= 1_100ms, < 2_500ms).
+    const midCall = startCall({ deadlineMs: 1_600 });
+    const timerMock = t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+      if (typeof ms === 'number' && ms > 0 && ms <= 1_100) activeTimerMs = ms;
+      return origSetTimeout(fn, ms, ...args);
+    });
+    try {
+      const res = await listOpenCodeSessions({ env: {}, opencode: fastOpencode, signal: midCall.signal, timeoutMs: 8_000 });
+      assert.deepEqual(res.conversations.map(c => c.id), ['ses_tight_ok']);
+      assert.equal(activeCalls, 1);
+      assert.ok(activeTimerMs !== null && activeTimerMs > 0 && activeTimerMs <= 1_100, `expected activeBudget <= 1100ms, got ${activeTimerMs}`);
+    } finally {
+      timerMock.mock.restore();
+      midCall.dispose();
+    }
+
+    // 2b. With <= 500ms remaining, /api/session/active is skipped completely.
+    const tightCall = startCall({ deadlineMs: 450 });
+    try {
+      const callsBefore = activeCalls;
+      const res = await listOpenCodeSessions({ env: {}, opencode: fastOpencode, signal: tightCall.signal, timeoutMs: 8_000 });
+      assert.deepEqual(res.conversations.map(c => c.id), ['ses_tight_ok']);
+      assert.equal(activeCalls, callsBefore, '/api/session/active must be skipped when <= 500ms remains');
+    } finally {
+      tightCall.dispose();
+    }
+  }
+
+  // 3. When /api/session returns status !== 200 or rejects, activeController aborts /api/session/active immediately.
+  {
+    for (const failMode of ['status_500', 'reject_reset']) {
+      let activeAborted = false;
+      let activeStarted = false;
+      const opencode = {
+        url: 'http://127.0.0.1:4195',
+        fetch: (url, { signal }) => {
+          const { pathname } = new URL(url);
+          if (pathname === '/api/info') return Promise.resolve(Response.json({ version: '2.6.0', pid: process.pid }));
+          if (pathname === '/api/session/active') {
+            activeStarted = true;
+            return new Promise((_resolve, reject) => {
+              const onAbort = () => {
+                activeAborted = true;
+                reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+              };
+              if (signal?.aborted) onAbort();
+              else signal?.addEventListener('abort', onAbort, { once: true });
+            });
+          }
+          if (failMode === 'status_500') return Promise.resolve(new Response('boom', { status: 500 }));
+          return Promise.reject(Object.assign(new Error('reset'), { code: 'ECONNRESET' }));
+        },
+      };
+      const t0 = Date.now();
+      await assert.rejects(
+        listOpenCodeSessions({ env: {}, opencode, timeoutMs: 8_000 }),
+        err => err.reason === 'route_unavailable',
+      );
+      const elapsed = Date.now() - t0;
+      assert.equal(activeStarted, true, `${failMode}: active probe started`);
+      assert.equal(activeAborted, true, `${failMode}: activeController must abort immediately`);
+      assert.ok(elapsed < 500, `${failMode}: must not wait for active timeout (took ${elapsed}ms)`);
+    }
+  }
+});
+
+test('R9 [C6 P1-4]: getOpenCodeSession refreshes disk discovery once on target_unavailable when registrations change and makes zero extra HTTP calls otherwise', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r9-get-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+
+  const writeReg = (file, port, pid = process.pid) => fs.writeFileSync(
+    path.join(stateDir, file),
+    JSON.stringify({ url: `http://127.0.0.1:${port}`, pid, version: '2.6.0' }),
+  );
+  writeReg('service.json', 4301);
+
+  const requests = [];
+  let spawnBetaOnFirstMiss = true;
+  const opencode = {
+    stateDir,
+    fetch: async url => {
+      const { port, pathname } = new URL(url);
+      requests.push(`${port}${pathname}`);
+      if (pathname === '/api/info') return Response.json({ version: '2.6.0', pid: process.pid });
+      if (port === '4301' && pathname === '/api/session/ses_newly_registered') {
+        if (spawnBetaOnFirstMiss) {
+          spawnBetaOnFirstMiss = false;
+          writeReg('service-beta.json', 4302);
+        }
+        return new Response(null, { status: 404 });
+      }
+      if (port === '4302' && pathname === '/api/session/ses_newly_registered') {
+        return Response.json({ data: { id: 'ses_newly_registered', title: 'Late Beta Session' } });
+      }
+      return new Response(null, { status: 404 });
+    },
+  };
+
+  // 1. New channel appears on disk after initial discovery -> retries once and finds session.
+  const found = await getOpenCodeSession({ env: {}, sessionId: 'ses_newly_registered', opencode });
+  assert.equal(found.session.id, 'ses_newly_registered');
+  assert.equal(found.serviceIdentity.channel, 'beta');
+  assert.ok(requests.includes('4302/api/session/ses_newly_registered'));
+
+  // 2. Truly missing session with no disk change -> zero extra HTTP retry requests!
+  requests.length = 0;
+  await assert.rejects(
+    getOpenCodeSession({ env: {}, sessionId: 'ses_truly_missing', opencode }),
+    err => err.reason === 'target_unavailable',
+  );
+  assert.deepEqual(requests, [
+    '4301/api/info',
+    '4301/api/session/ses_truly_missing',
+    '4302/api/info',
+    '4302/api/session/ses_truly_missing',
+  ]);
+
+  // 3. Corrupt sibling file appears on disk (issues.length changes 0 -> 1) -> retries once and fails closed with state_unavailable.
+  let corruptOnMiss = true;
+  const opencodeCorrupt = {
+    stateDir,
+    fetch: async url => {
+      const { port, pathname } = new URL(url);
+      if (pathname === '/api/info') return Response.json({ version: '2.6.0', pid: process.pid });
+      if (port === '4301' && corruptOnMiss) {
+        corruptOnMiss = false;
+        fs.writeFileSync(path.join(stateDir, 'service-corrupt.json'), '{bad-json');
+      }
+      return new Response(null, { status: 404 });
+    },
+  };
+  await assert.rejects(
+    getOpenCodeSession({ env: {}, sessionId: 'ses_missing_corrupt', opencode: opencodeCorrupt }),
+    err => err.reason === 'state_unavailable',
+  );
+});
+
+test('R9 [C6 P2-1, P2-2, P2-3]: pinned pagination ignores unrelated corrupt siblings, channel-transition cursors survive vanished prior channels, and non-advancing cursors fail with protocol_incompatible', async t => {
+  // 1. [C6 P2-1] Unrelated corrupt sibling must not mask serviceChanged stale-cursor or route_unverified timeout on pinned page.
+  {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r9-p21-'));
+    t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(stateDir, 'service.json'), JSON.stringify({
+      url: 'http://127.0.0.1:4311', pid: process.pid, version: '2.6.0',
+    }));
+
+    let infoMode = 'ok';
+    const opencode = {
+      stateDir,
+      fetch: async (url, { signal }) => {
+        const { pathname } = new URL(url);
+        if (pathname === '/api/info') {
+          if (infoMode === 'changed') return Response.json({ pid: process.pid, version: '2.7.0' });
+          if (infoMode === 'timeout') {
+            return new Promise((_resolve, reject) => {
+              signal?.addEventListener('abort', () => reject(Object.assign(new Error('timeout'), { name: 'AbortError' })), { once: true });
+            });
+          }
+          return Response.json({ pid: process.pid, version: '2.6.0' });
+        }
+        if (pathname === '/api/session/active') return Response.json({});
+        return Response.json({ data: [{ id: 'ses_p1' }], cursor: { next: 'cur_p2' } });
+      },
+    };
+
+    const page1 = await listOpenCodeSessions({ env: {}, opencode });
+    assert.ok(page1.nextCursor);
+
+    // Add unrelated corrupt sibling file before page 2!
+    fs.writeFileSync(path.join(stateDir, 'service-corrupt.json'), '{not-json');
+
+    // (a) serviceChanged (version mismatch on pinned service): without clearing issues, corrupt sibling would mask as state_unavailable!
+    // Write matching version in service.json? Wait: service.json has version '2.6.0' -> probe returns route_unverified on version mismatch.
+    // Use no version pin in service.json so expectedService.version check triggers serviceChanged: true!
+    fs.writeFileSync(path.join(stateDir, 'service.json'), JSON.stringify({
+      url: 'http://127.0.0.1:4311', pid: process.pid,
+    }));
+    infoMode = 'changed';
+    await assert.rejects(
+      listOpenCodeSessions({ env: {}, opencode, cursor: page1.nextCursor }),
+      err => err.reason === 'invalid_argument' && /cursor/i.test(err.message),
+      'corrupt sibling must not mask serviceChanged stale-cursor detection',
+    );
+
+    // (b) Transient timeout on pinned channel -> route_unverified, NOT state_unavailable from corrupt sibling!
+    infoMode = 'timeout';
+    await assert.rejects(
+      listOpenCodeSessions({ env: {}, opencode, cursor: page1.nextCursor, timeoutMs: 80 }),
+      err => err.reason === 'route_unverified',
+      'corrupt sibling must not mask transient route_unverified timeout on pinned page',
+    );
+  }
+
+  // 2. [C6 P2-2] Channel-transition cursor (!page.cursor) survives disappearance/rotation of exhausted prior disk channel in disk order.
+  {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r9-p22-'));
+    t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+    const writeCh = (name, port) => fs.writeFileSync(
+      path.join(stateDir, name),
+      JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid, version: '2.6.0' }),
+    );
+    writeCh('service.json', 4321);
+    writeCh('service-alpha.json', 4322);
+    writeCh('service-beta.json', 4323);
+    writeCh('service-gamma.json', 4324);
+
+    const visitedPorts = [];
+    const opencode = {
+      stateDir,
+      fetch: async url => {
+        const { port, pathname, searchParams } = new URL(url);
+        if (pathname === '/api/info') return Response.json({ pid: process.pid, version: '2.6.0' });
+        if (pathname === '/api/session/active') return Response.json({});
+        visitedPorts.push([port, searchParams.get('cursor')]);
+        // service-alpha has 2 pages so we can also test strict mid-channel stale cursor when alpha disappears!
+        const next = port === '4322' && !searchParams.get('cursor') ? 'alpha_p2' : null;
+        return Response.json({ data: [{ id: `ses_${port}_${next ?? 'end'}` }], cursor: { next } });
+      },
+    };
+
+    // Page 1: service.json (default) finishes -> transition cursor (!page.cursor).
+    const p1 = await listOpenCodeSessions({ env: {}, opencode });
+    assert.ok(p1.nextCursor);
+    assert.deepEqual(p1.conversations.map(c => c.id), ['ses_4321_end']);
+
+    // Prior channel service.json disappears before Page 2 -> must still advance to service-alpha.json!
+    fs.unlinkSync(path.join(stateDir, 'service.json'));
+    const p2 = await listOpenCodeSessions({ env: {}, opencode, cursor: p1.nextCursor });
+    assert.ok(p2.nextCursor);
+    assert.deepEqual(p2.conversations.map(c => c.id), ['ses_4322_alpha_p2']);
+
+    // Finish alpha (page 2 of alpha -> transition cursor to beta).
+    const p3 = await listOpenCodeSessions({ env: {}, opencode, cursor: p2.nextCursor });
+    assert.ok(p3.nextCursor);
+    assert.deepEqual(p3.conversations.map(c => c.id), ['ses_4322_end']);
+
+    // Mid-channel cursor p2.nextCursor MUST remain strictly stale if alpha disappears!
+    fs.unlinkSync(path.join(stateDir, 'service-alpha.json'));
+    await assert.rejects(
+      listOpenCodeSessions({ env: {}, opencode, cursor: p2.nextCursor }),
+      err => err.reason === 'invalid_argument',
+      'non-null mid-channel cursor must remain strictly stale when its channel disappears',
+    );
+
+    // Exhausted-channel transition cursor p3.nextCursor STILL advances past vanished alpha to beta!
+    const p4 = await listOpenCodeSessions({ env: {}, opencode, cursor: p3.nextCursor });
+    assert.ok(p4.nextCursor);
+    assert.deepEqual(p4.conversations.map(c => c.id), ['ses_4323_end']);
+
+    // Now delete beta AND re-add alpha (channel < 'beta') -> transition cursor from beta must skip alpha and advance strictly to gamma!
+    fs.unlinkSync(path.join(stateDir, 'service-beta.json'));
+    writeCh('service-alpha.json', 4322);
+    const p5 = await listOpenCodeSessions({ env: {}, opencode, cursor: p4.nextCursor });
+    assert.equal(p5.nextCursor, null);
+    assert.deepEqual(p5.conversations.map(c => c.id), ['ses_4324_end']);
+    assert.deepEqual(visitedPorts, [
+      ['4321', null],
+      ['4322', null],
+      ['4322', 'alpha_p2'],
+      ['4323', null],
+      ['4324', null],
+    ]);
+
+    // If remaining channel gamma is also removed before transitioning -> stale invalid_argument!
+    fs.unlinkSync(path.join(stateDir, 'service-gamma.json'));
+    await assert.rejects(
+      listOpenCodeSessions({ env: {}, opencode, cursor: p4.nextCursor }),
+      err => err.reason === 'invalid_argument',
+    );
+  }
+
+  // 3. [C6 P2-3] Non-advancing upstream cursor is rejected as protocol_incompatible (liveServiceError: true).
+  {
+    const opencode = {
+      url: 'http://127.0.0.1:4331',
+      fetch: async url => {
+        const { pathname } = new URL(url);
+        if (pathname === '/api/info') return Response.json({ pid: process.pid, version: '2.6.0' });
+        if (pathname === '/api/session/active') return Response.json({});
+        return Response.json({ data: [{ id: 'ses_loop_1' }], cursor: { next: 'stuck_cursor_token' } });
+      },
+    };
+    const p1 = await listOpenCodeSessions({ env: {}, opencode });
+    assert.ok(p1.nextCursor);
+    await assert.rejects(
+      listOpenCodeSessions({ env: {}, opencode, cursor: p1.nextCursor }),
+      err => err.reason === 'protocol_incompatible' && err.liveServiceError === true && /non-advancing/i.test(err.message),
+    );
+    const panelRes = await listPanelCatalog({ config: { env: {}, opencode }, cursor: p1.nextCursor });
+    assert.equal(panelRes.next_cursor, null);
+    assert.ok(panelRes.warnings.some(w => /incompatible OpenCode server/i.test(w)));
+  }
+});
+
+test('R9 [C7 P1-2]: Transfer-Encoding: identity (and non-final chunked) 409 + TCP RST rejects as delivery_unconfirmed, never id_conflict', async t => {
+  // 1. Real TCP socket sending HTTP 409 + Transfer-Encoding: identity + partial JSON + TCP RST.
+  {
+    const sockets = new Set();
+    const server = net.createServer(socket => {
+      sockets.add(socket);
+      socket.setNoDelay(true);
+      socket.on('error', () => {});
+      socket.once('close', () => sockets.delete(socket));
+      let headers = '';
+      const onData = chunk => {
+        headers += chunk.toString('latin1');
+        if (!headers.includes('\r\n\r\n')) return;
+        socket.off('data', onData);
+        socket.resume();
+        const requestLine = headers.slice(0, headers.indexOf('\r\n'));
+        if (requestLine.startsWith('GET /api/info ')) {
+          const body = JSON.stringify({ version: '2.5.0', pid: process.pid });
+          socket.end(
+            'HTTP/1.1 200 OK\r\n' +
+            'Content-Type: application/json\r\n' +
+            `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+            'Connection: close\r\n\r\n' +
+            body,
+          );
+          return;
+        }
+        if (requestLine.startsWith('POST /api/session/ses_te_identity/prompt ')) {
+          socket.write(
+            'HTTP/1.1 409 Conflict\r\n' +
+            'Transfer-Encoding: identity\r\n' +
+            'Content-Type: application/json\r\n' +
+            'Connection: close\r\n\r\n' +
+            '{"error":{"code":"session_',
+            () => {
+              setTimeout(() => {
+                if (!socket.destroyed) socket.resetAndDestroy();
+              }, 25);
+            },
+          );
+          return;
+        }
+        socket.end('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      };
+      socket.on('data', onData);
+    });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); });
+    });
+    t.after(async () => {
+      for (const s of sockets) s.destroy();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+    });
+
+    const url = `http://127.0.0.1:${server.address().port}`;
+    for (const [label, text] of [['small_post', 'hello'], ['large_post', 'z'.repeat(512 * 1024)]]) {
+      await assert.rejects(
+        sendOpenCodePrompt({
+          sessionId: 'ses_te_identity',
+          messageId: `msg-te-identity-${label}`,
+          text,
+          opencode: { url },
+        }),
+        err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true,
+        `${label}: Transfer-Encoding: identity 409 + TCP RST must reject as delivery_unconfirmed, never id_conflict`,
+      );
+    }
+  }
+
+  // 2. Deterministic Transfer-Encoding header matrix: non-final chunked fails closed; gzip, chunked preserves complete 409.
+  {
+    const sessionId = 'ses_te_matrix';
+    let teHeader;
+    const mock = t.mock.method(http, 'request', (options, onResponse) => {
+      const req = new EventEmitter();
+      req.destroy = () => {};
+      req.end = () => {
+        const socket = { remoteAddress: '127.0.0.1' };
+        req.emit('socket', socket);
+        if (options.path === '/api/info') {
+          const infoBody = JSON.stringify({ version: '2.5.0', pid: process.pid });
+          onResponse(Object.assign(Readable.from([infoBody]), {
+            socket,
+            complete: true,
+            statusCode: 200,
+            headers: { 'content-length': String(Buffer.byteLength(infoBody)) },
+          }));
+          return;
+        }
+        const body = JSON.stringify({ error: { code: 'session_busy', message: 'Busy' } });
+        const res = new EventEmitter();
+        res.socket = socket;
+        res.complete = false;
+        res.destroy = () => {};
+        res.statusCode = 409;
+        res.headers = { 'transfer-encoding': teHeader };
+        onResponse(res);
+        queueMicrotask(() => {
+          req.emit('error', Object.assign(new Error('write ECONNRESET'), { code: 'ECONNRESET' }));
+          queueMicrotask(() => {
+            res.emit('data', Buffer.from(body));
+            res.complete = true;
+            res.emit('end');
+          });
+        });
+      };
+      return req;
+    });
+    try {
+      const opencode = { url: 'http://127.0.0.1:4341' };
+      for (const badTe of ['identity', 'chunked, identity', ['chunked', 'gzip'], 'gzip']) {
+        teHeader = badTe;
+        await assert.rejects(
+          sendOpenCodePrompt({ sessionId, messageId: `msg-bad-te-${String(badTe)}`, text: 'hi', opencode }),
+          err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true,
+          `Transfer-Encoding ${JSON.stringify(badTe)} must NOT defer ECONNRESET`,
+        );
+      }
+      for (const goodTe of ['chunked', 'gzip, chunked', ['gzip', 'chunked']]) {
+        teHeader = goodTe;
+        await assert.rejects(
+          sendOpenCodePrompt({ sessionId, messageId: `msg-good-te-${String(goodTe)}`, text: 'hi', opencode }),
+          err => err.reason === 'target_busy' && err.deliveryUnknown === false,
+          `Transfer-Encoding ${JSON.stringify(goodTe)} ends with chunked and may safely defer ECONNRESET`,
+        );
+      }
+    } finally {
+      mock.mock.restore();
+    }
+  }
 });

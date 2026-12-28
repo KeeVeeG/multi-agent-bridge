@@ -158,22 +158,68 @@ export function throwIfStopped(signal) {
 /** Start the clock of one tool call. `cancelSignal` carries the client's cancellation. */
 export function startCall({ cancelSignal, deadlineMs = CALL_DEADLINE_MS, startedAt = now() } = {}) {
   const controller = new AbortController();
-  const deadline = startedAt + deadlineMs;
+  const parentDeadline = deadlineOf(cancelSignal);
+  const safeMs = Math.max(0, deadlineMs);
+  const rawDeadline = startedAt + safeMs;
+  const parentBinds = parentDeadline !== undefined && parentDeadline <= rawDeadline;
+  const deadline = parentBinds ? parentDeadline : rawDeadline;
+  const parentBinding = !parentBinds ? null
+    : attemptSignals.has(cancelSignal) ? attemptSignals.get(cancelSignal) : cancelSignal;
   deadlines.set(controller.signal, deadline);
-  callStates.set(controller.signal, { startedAt, deadlineMs, phase: undefined });
+  callStates.set(controller.signal, { startedAt, deadlineMs: safeMs, phase: undefined });
+  if (parentBinds) attemptSignals.set(controller.signal, parentBinding);
   if (cancelSignal && (rootSignals.has(cancelSignal) || callStates.has(cancelSignal))) {
     rootSignals.set(controller.signal, rootSignalOf(cancelSignal));
   }
-  const timer = setTimeout(() => controller.abort(new CallDeadlineError(controller.signal)), Math.ceil(Math.max(0, deadline - now())));
-  timer.unref?.();
-  const onCancel = () => controller.abort(cancelSignal.reason ?? cancelledError());
+  if (cancelSignal?.aborted) {
+    controller.abort(cancelSignal.reason ?? cancelledError());
+    return {
+      signal: controller.signal,
+      deadline,
+      cancel() {},
+      dispose() {},
+    };
+  }
+  if (parentBinds && now() >= parentDeadline) {
+    controller.abort(parentBinding ? new CallDeadlineError(parentBinding) : new AttemptTimeoutError());
+    return {
+      signal: controller.signal,
+      deadline,
+      cancel() {},
+      dispose() {},
+    };
+  }
+  let disposed = false;
+  let timer = null;
+  let onCancel = null;
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    clearTimeout(timer);
+    timer = null;
+    if (onCancel) cancelSignal?.removeEventListener('abort', onCancel);
+    onCancel = null;
+  }
+  onCancel = () => {
+    dispose();
+    controller.abort(cancelSignal.reason ?? cancelledError());
+  };
   cancelSignal?.addEventListener('abort', onCancel, { once: true });
-  if (cancelSignal?.aborted) onCancel();
+  timer = setTimeout(() => {
+    dispose();
+    controller.abort(parentBinds
+      ? (parentBinding ? new CallDeadlineError(parentBinding) : new AttemptTimeoutError())
+      : new CallDeadlineError(controller.signal));
+  }, Math.ceil(Math.max(0, deadline - now())));
+  timer.unref?.();
   return {
     signal: controller.signal,
     deadline,
-    cancel(reason) { controller.abort(reason ?? cancelledError()); },
-    dispose() { clearTimeout(timer); cancelSignal?.removeEventListener('abort', onCancel); },
+    cancel(reason) {
+      dispose();
+      controller.abort(reason ?? cancelledError());
+    },
+    dispose,
   };
 }
 

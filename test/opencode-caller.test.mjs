@@ -495,3 +495,114 @@ test('OpenCode async discovery hot paths (isRelevant, listPanelCatalog, resolveO
     signal,
   }));
 });
+
+test('R9 [C6 P1-4]: resolveOpenCodeCaller refreshes disk discovery once when a new channel registers between initial discovery and 404', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r9-caller-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ocDir = path.join(root, 'opencode');
+  fs.mkdirSync(ocDir, { recursive: true });
+
+  let defaultHits = 0;
+  let betaHits = 0;
+  let betaChild = false;
+  let triggerWrite = null;
+
+  const listen = handler => new Promise((resolve, reject) => {
+    const sockets = new Set();
+    const server = http.createServer((req, res) => {
+      req.on('error', () => {});
+      res.on('error', () => {});
+      handler(req, res);
+    });
+    server.on('connection', s => {
+      sockets.add(s);
+      s.on('error', () => {});
+      s.once('close', () => sockets.delete(s));
+    });
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      t.after(async () => {
+        for (const s of sockets) s.destroy();
+        if (server.listening) await new Promise(done => server.close(done));
+      });
+      resolve(`http://127.0.0.1:${server.address().port}`);
+    });
+  });
+
+  const defaultUrl = await listen((req, res) => {
+    if (req.url === '/api/info') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ version: '2.5.0', pid: process.pid }));
+      return;
+    }
+    if (req.url.startsWith('/api/session/')) {
+      defaultHits++;
+      if (triggerWrite) {
+        const fn = triggerWrite;
+        triggerWrite = null;
+        fn();
+      }
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const betaUrl = await listen((req, res) => {
+    if (req.url === '/api/info') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ version: '2.5.0', pid: process.pid }));
+      return;
+    }
+    if (req.url === '/api/session/ses_late_caller') {
+      betaHits++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: { id: 'ses_late_caller', ...(betaChild ? { parentID: 'ses_root' } : {}) } }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  fs.writeFileSync(path.join(ocDir, 'service.json'), JSON.stringify({
+    url: defaultUrl, pid: process.pid, version: '2.5.0',
+  }));
+  const registerBeta = () => fs.writeFileSync(path.join(ocDir, 'service-beta.json'), JSON.stringify({
+    url: betaUrl, pid: process.pid, version: '2.5.0',
+  }));
+
+  // 1. Initial discovery in resolveOpenCodeCaller sees only service.json; service-beta.json appears during 404 -> retry finds caller!
+  triggerWrite = registerBeta;
+  const verified = await resolveOpenCodeCaller({
+    env: { XDG_STATE_HOME: root },
+    opencodeClient: true,
+    metadata: { [OPENCODE_META_KEY]: 'ses_late_caller' },
+  });
+  assert.deepEqual(verified, { kind: 'opencode', sessionId: 'ses_late_caller', standalone: false });
+  assert.equal(betaHits, 1);
+
+  // 2. Same scenario for a subagent on the newly registered channel -> still refuses with access_denied!
+  fs.unlinkSync(path.join(ocDir, 'service-beta.json'));
+  betaChild = true;
+  triggerWrite = registerBeta;
+  await assert.rejects(
+    resolveOpenCodeCaller({
+      env: { XDG_STATE_HOME: root },
+      opencodeClient: true,
+      metadata: { [OPENCODE_META_KEY]: 'ses_late_caller' },
+    }),
+    err => err.reason === 'access_denied',
+  );
+
+  // 3. Genuine non-existent caller with unchanged disk registrations -> zero extra HTTP retries, throws caller_invalid.
+  defaultHits = 0;
+  await assert.rejects(
+    resolveOpenCodeCaller({
+      env: { XDG_STATE_HOME: root },
+      opencodeClient: true,
+      metadata: { [OPENCODE_META_KEY]: 'ses_unknown_caller' },
+    }),
+    err => err.reason === 'caller_invalid',
+  );
+  assert.equal(defaultHits, 1, 'unchanged disk discovery must make zero extra HTTP requests');
+});

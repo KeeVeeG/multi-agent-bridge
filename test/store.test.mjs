@@ -7,8 +7,10 @@ import { Worker } from 'node:worker_threads';
 import test from 'node:test';
 import {
   defaultStateDir, createSession, getSession, loadSession, readSession, updateSession,
-  recordMessage, finishMessage, getMessages, withStateLock, allocateOrder, retryableFailure,
+  recordMessage, finishMessage, getMessages, withStateLock, withStateLockAsync, allocateOrder, retryableFailure,
 } from '../lib/store.mjs';
+import * as calls from '../lib/call-store.mjs';
+import { startCall } from '../lib/call-time.mjs';
 import { reasonOf } from '../lib/outcome.mjs';
 import { readBoundedJson, replaceTextSync } from '../lib/state-files.mjs';
 import { isLocalAbsolutePath, pinnedPowerShellPath, scrubChildEnv } from '../lib/child-env.mjs';
@@ -1138,4 +1140,137 @@ test('R8 C8-P2-3: NODE_OPTIONS splits strictly on ASCII space (0x20), never on t
     NODE_OPTIONS: '--max-old-space-size=2048',
     KEEP: '1',
   });
+});
+
+test('R9 C7-P2-7: async allocateOrder and call-store.recordMessage yield asynchronously without Atomics.wait while sync allocateOrder stays synchronous', async t => {
+  const setup = await fixture(t);
+  const session = createSession({ ...setup, threadId: 'r9-async-order' });
+  const clockFile = path.join(setup.stateDir, 'order', 'clock.json');
+  const altClock = path.join(setup.root, 'r9-alt-clock.json');
+
+  // 1. Synchronous allocateOrder still returns a number directly (not a Promise).
+  const firstOrder = allocateOrder(session);
+  assert.equal(typeof firstOrder, 'number');
+  fs.writeFileSync(altClock, `${firstOrder + 50}\n`);
+
+  // 2. Async allocateOrder with withStateLockAsync retries STATE_CHANGED without calling Atomics.wait and keeps event loop responsive.
+  {
+    let atomicsWaits = 0;
+    const origWait = Atomics.wait;
+    t.mock.method(Atomics, 'wait', (...args) => { atomicsWaits++; return origWait.apply(Atomics, args); });
+    const origLstat = fs.lstatSync;
+    let swapHits = 0;
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      if (target === clockFile && opts?.bigint && ++swapHits <= 5) return origLstat(altClock, opts);
+      return origLstat(target, opts);
+    });
+    let ticks = 0;
+    const heartbeat = setInterval(() => { ticks++; }, 5);
+    try {
+      const nextOrder = await allocateOrder(session, { lock: withStateLockAsync, save: calls.saveJson });
+      assert.ok(nextOrder > firstOrder);
+      assert.equal(swapHits, 7, '5 failed pre-open checks + before/after checks on 6th attempt');
+      assert.equal(atomicsWaits, 0, 'async allocateOrder must never block event loop with Atomics.wait');
+      assert.ok(ticks >= 2, `event loop timers must tick during async clock retries (got ${ticks})`);
+    } finally {
+      clearInterval(heartbeat);
+      fs.lstatSync.mock.restore();
+      Atomics.wait.mock.restore();
+    }
+  }
+
+  // 3. call-store.recordMessage retries Windows sharing errors on clock.json asynchronously without Atomics.wait.
+  if (process.platform === 'win32') {
+    let atomicsWaits = 0;
+    const origWait = Atomics.wait;
+    t.mock.method(Atomics, 'wait', (...args) => { atomicsWaits++; return origWait.apply(Atomics, args); });
+    const origOpen = fs.openSync;
+    let sharingHits = 0;
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      if (target === clockFile && ++sharingHits <= 3) {
+        throw Object.assign(new Error('Defender scan on clock.json'), { code: 'EBUSY' });
+      }
+      return origOpen(target, ...args);
+    });
+    let ticks = 0;
+    const heartbeat = setInterval(() => { ticks++; }, 5);
+    try {
+      const recorded = await calls.recordMessage(session, {
+        id: 'r9-async-win-sharing',
+        direction: 'to_claude',
+        message: 'Async clock retry under Windows sharing contention.',
+      });
+      assert.equal(recorded.created, true);
+      assert.equal(sharingHits, 4);
+      assert.equal(atomicsWaits, 0, 'call-store.recordMessage must never invoke Atomics.wait on clock.json contention');
+      assert.ok(ticks >= 2, `event loop must remain responsive during Windows sharing retries (got ${ticks})`);
+    } finally {
+      clearInterval(heartbeat);
+      fs.openSync.mock.restore();
+      Atomics.wait.mock.restore();
+    }
+  }
+
+  // 4. Signal abort and call deadline interrupt async clock retries immediately with ABORT_ERR / BRIDGE_DEADLINE (never state_unavailable).
+  {
+    const origLstat = fs.lstatSync;
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      if (target === clockFile && opts?.bigint) return origLstat(altClock, opts);
+      return origLstat(target, opts);
+    });
+    let atomicsWaits = 0;
+    const origWait = Atomics.wait;
+    t.mock.method(Atomics, 'wait', (...args) => { atomicsWaits++; return origWait.apply(Atomics, args); });
+    try {
+      const controller = new AbortController();
+      const abortTimer = setTimeout(() => controller.abort(), 35);
+      const t0 = performance.now();
+      try {
+        await assert.rejects(
+          allocateOrder(session, { lock: withStateLockAsync, save: calls.saveJson, signal: controller.signal }),
+          { code: 'ABORT_ERR' },
+        );
+      } finally { clearTimeout(abortTimer); }
+      assert.ok(performance.now() - t0 < 400, 'abort must interrupt async clock retry well before 1000ms timeout');
+
+      const call = startCall({ deadlineMs: 45 });
+      const t1 = performance.now();
+      try {
+        await assert.rejects(
+          allocateOrder(session, { lock: withStateLockAsync, save: calls.saveJson, signal: call.signal }),
+          { code: 'BRIDGE_DEADLINE' },
+        );
+      } finally { call.dispose(); }
+      assert.ok(performance.now() - t1 < 400, 'call deadline must interrupt async clock retry well before 1000ms timeout');
+      assert.equal(atomicsWaits, 0);
+      assert.equal(fs.existsSync(path.join(setup.stateDir, 'order', 'state.lock')), false, 'order lock must be released after abort/deadline');
+    } finally {
+      fs.lstatSync.mock.restore();
+      Atomics.wait.mock.restore();
+    }
+  }
+
+  // 5. Custom async pause option enters async mode even with a custom lock wrapper.
+  {
+    const origLstat = fs.lstatSync;
+    let swapHits = 0;
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      if (target === clockFile && opts?.bigint && ++swapHits <= 2) return origLstat(altClock, opts);
+      return origLstat(target, opts);
+    });
+    const pauses = [];
+    try {
+      const promise = allocateOrder(session, {
+        lock: (_, fn) => fn(),
+        pause: async ms => { pauses.push(ms); },
+      });
+      assert.equal(typeof promise?.then, 'function');
+      const order = await promise;
+      assert.ok(order > firstOrder);
+      assert.equal(pauses.length, 2);
+      assert.ok(pauses.every(ms => ms > 0 && ms <= 25));
+    } finally {
+      fs.lstatSync.mock.restore();
+    }
+  }
 });

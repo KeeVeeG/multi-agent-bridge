@@ -451,6 +451,8 @@ async function scanNative(root, before, signal, warnings) {
         nativeProjects.push({ key: project.key, identity: projectIdentity, values });
       } catch (error) {
         checkCancellation(signal);
+        await verifyDirectory(rootIdentity);
+        checkCancellation(signal);
         if (next?.project === project.key) {
           next = { project: project.key, file: project.key === before?.project ? before.file : '' };
         }

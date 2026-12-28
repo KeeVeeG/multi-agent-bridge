@@ -183,6 +183,7 @@
   const LIMIT = 65536;
   const CATALOG_PAGES = 5;
   const KEEP_HISTORIES = 6;
+  const MAX_HISTORY_ROWS = 500;
   const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
   const APP_ID = /^[a-z0-9_-]{1,64}$/;
   const DIRECTION_ID = /^to_[a-z0-9_-]{1,64}$/;
@@ -511,6 +512,9 @@
     state.connectionError = next;
     $('connection-error').textContent = next;
     $('connection-error').hidden = !next;
+    if (next && !state.ready && !state.stopped) {
+      $('connection-label').textContent = state.ownerChanged ? 'Disconnected' : 'Not connected';
+    }
     if (changed || next) renderChats();
   }
 
@@ -596,6 +600,16 @@
   function freezeOwner() {
     if (!state.ownerChanged) saveFrozenDrafts();
     state.ownerChanged = true; state.ready = false;
+    if (poll !== null && typeof clearInterval === 'function') clearInterval(poll);
+    poll = null;
+    const frozenError = new Error(ownerChangedMessage);
+    for (const [id, pending] of [...rpcPending]) {
+      clearTimeout(pending.timer);
+      pending.timer = null;
+      if (pending.keepOnStop) continue;
+      rpcPending.delete(id);
+      pending.reject(frozenError);
+    }
     while (initialPanelWaiters.length) {
       const waiter = initialPanelWaiters.shift(); clearTimeout(waiter.timer); waiter.resolve(null);
     }
@@ -963,7 +977,7 @@
     if (cache) { state.histories.delete(key); state.histories.set(key, cache); return cache; }
     cache = { rows: [], index: new Map(), nodes: new Map(), cursor: null, hasMore: false, loaded: false, loading: false, again: false,
       olderLoading: false, olderWarnings: [], olderError: '', error: '', warnings: [], incomplete: false, generation: 0,
-      newestPrefix: [], olderPrefix: [] };
+      newestPrefix: [], olderPrefix: [], expanded: false };
     state.histories.set(key, cache);
     // P05: an open panel keeps only a few conversations' pages.
     for (const k of state.histories.keys()) {
@@ -990,9 +1004,39 @@
     return rowsOf(data, provider).map(row => ({ ...row, notice_retryable: false }));
   }
   function setRows(cache, rows) {
-    const changed = rows.length !== cache.rows.length || rows.some((row, index) => keyOf(row) !== keyOf(cache.rows[index]) || row.message !== cache.rows[index].message || signatureOf(row) !== signatureOf(cache.rows[index]));
-    cache.rows = rows; cache.index = new Map(rows.map(row => [keyOf(row), row]));
+    const merged = rows.map(row => {
+      const prev = cache.index.get(keyOf(row));
+      if (!prev || prev.message !== row.message) return row;
+      let next = row;
+      if (prev.status === 'submitted' && next.status !== 'submitted') {
+        next = { ...next, status: 'submitted', accepted_into_queue: prev.accepted_into_queue || next.accepted_into_queue, primary_note: prev.primary_note ?? next.primary_note };
+      } else if (prev.accepted_into_queue && !next.accepted_into_queue) {
+        next = { ...next, accepted_into_queue: true };
+      }
+      if (prev.notice_status === 'submitted' && next.notice_status !== 'submitted') {
+        next = { ...next, notice_status: 'submitted', notice_retryable: false, notice_claimed: false, notice_reason: undefined, notice_omitted: false };
+      }
+      return next;
+    });
+    const changed = merged.length !== cache.rows.length || merged.some((row, index) => keyOf(row) !== keyOf(cache.rows[index]) || row.message !== cache.rows[index].message || signatureOf(row) !== signatureOf(cache.rows[index]));
+    cache.rows = merged; cache.index = new Map(merged.map(row => [keyOf(row), row]));
     return changed;
+  }
+  function pruneCacheNodes(key, cache) {
+    const overlays = state.outbox.get(key);
+    const refusals = state.refusals.get(key);
+    const pending = state.sends.get(key);
+    const chat = state.chats.get(key);
+    const p = providerFor(chat?.app ?? state.defaultApp);
+    const pendingKey = pending ? `${p.direction}:${pending.id}` : null;
+    const prefixKeys = cache.newestPrefix.length || cache.olderPrefix.length
+      ? new Set(cache.newestPrefix.concat(cache.olderPrefix).map(keyOf))
+      : null;
+    for (const nodeKey of [...cache.nodes.keys()]) {
+      if (cache.index.has(nodeKey) || overlays?.has(nodeKey) || prefixKeys?.has(nodeKey) || nodeKey === pendingKey) continue;
+      if (refusals?.size && nodeKey.startsWith(`${p.direction}:`) && refusals.has(nodeKey.slice(p.direction.length + 1))) continue;
+      cache.nodes.delete(nodeKey);
+    }
   }
   function checkPage(chat, data) {
     if (data.session_id !== chat.session_id || (data.app ?? state.defaultApp) !== chat.app || !Array.isArray(data.messages)) {
@@ -1000,15 +1044,19 @@
     }
   }
   function restartBoundary(cache) {
-    cache.restart = true; cache.cursor = null; cache.hasMore = false; cache.generation++;
+    cache.restart = true; cache.cursor = null; cache.hasMore = false; cache.expanded = false; cache.generation++;
   }
   // Receipt facts survive confirming pages; permission to post a copy is a separate,
   // current claim check. Never use a read started before the latest write to grant it.
   function confirmReceipts(key, page, readVersion) {
     let changed = false;
+    const chatOutbox = state.outbox.get(key);
+    if (!chatOutbox) return false;
     for (const saved of page) {
-      const row = state.outbox.get(key)?.get(keyOf(saved));
+      const rowKey = keyOf(saved);
+      const row = chatOutbox.get(rowKey);
       if (!row || row.message !== saved.message || row.version > readVersion || state.noticeRetries.has(`${key}\0${row.id}`)) continue;
+      row.confirmed = true;
       const before = signatureOf(row);
       if (saved.accepted_into_queue) row.accepted_into_queue = true;
       if (saved.notice_status === 'submitted') {
@@ -1027,10 +1075,16 @@
         if (saved.notice_retryable && ['retry_unknown', 'retry_refused'].includes(row.notice_note)) row.notice_note = undefined;
       }
       changed ||= before !== signatureOf(row);
+      if (saved.status === 'submitted' && saved.notice_status === 'submitted'
+          && row.notice_note !== 'settlement_failed' && row.primary_note !== 'settlement_failed'
+          && (!row.accepted_into_queue || saved.accepted_into_queue)) {
+        chatOutbox.delete(rowKey);
+      }
     }
+    if (!chatOutbox.size) state.outbox.delete(key);
     return changed;
   }
-  function applyNewest(chat, cache, data, inspecting, readVersion) {
+  function applyNewest(chat, cache, data, inspecting, readVersion, { quiet = false } = {}) {
     const p = providerFor(chat.app);
     checkPage(chat, data);
     const warnings = strings(data.warnings).concat(strings([data.warning]));
@@ -1046,17 +1100,33 @@
       const next = typeof data.next_cursor === 'string' ? data.next_cursor : null; const more = data.has_more === true && Boolean(next);
       const keys = new Set(page.map(keyOf));
       const first = cache.rows.findIndex(row => keys.has(keyOf(row)));
-      if (!more) { changed = setRows(cache, page) || cache.hasMore; cache.cursor = null; cache.hasMore = false; }
-      else if (cache.restart || !cache.rows.length || first < 0) {
+      let replaced = false;
+      if (!more) {
+        changed = setRows(cache, page) || cache.hasMore;
+        cache.cursor = null; cache.hasMore = false; cache.expanded = false; replaced = true;
+      } else if (cache.restart || !cache.rows.length || first < 0) {
         // Nothing shown, or a gap: start over from this page; earlier pages load again on request.
-        changed = setRows(cache, page) || cache.cursor !== next; cache.cursor = next; cache.hasMore = true; cache.generation++;
-      } else changed = setRows(cache, cache.rows.slice(0, first).filter(row => !keys.has(keyOf(row))).concat(page));
+        changed = setRows(cache, page) || cache.cursor !== next;
+        cache.cursor = next; cache.hasMore = true; cache.generation++; cache.expanded = false; replaced = true;
+      } else {
+        const merged = cache.rows.slice(0, first).filter(row => !keys.has(keyOf(row))).concat(page);
+        const pane = $('timeline');
+        const atBottom = state.selected !== chat.key || (pane.scrollHeight - pane.scrollTop - pane.clientHeight < 70);
+        if (first > 0 && !cache.olderLoading && ((quiet && !cache.expanded && atBottom) || merged.length > MAX_HISTORY_ROWS)) {
+          changed = setRows(cache, page) || cache.cursor !== next || !cache.hasMore;
+          cache.cursor = next; cache.hasMore = true; cache.generation++; cache.expanded = false; replaced = true;
+          cache.olderError = ''; cache.olderWarnings = [];
+        } else {
+          changed = setRows(cache, merged);
+        }
+      }
       if (cache.newestPrefix.length) { cache.newestPrefix = []; changed = true; }
-      if ((!more || cache.restart || first < 0) && cache.olderPrefix.length) { cache.olderPrefix = []; changed = true; }
+      if (replaced && cache.olderPrefix.length) { cache.olderPrefix = []; changed = true; }
       if (cache.restart) { cache.restart = false; cache.olderError = ''; cache.olderWarnings = []; changed = true; }
       changed = confirmReceipts(chat.key, page, readVersion) || changed;
       // Only a row in this response is evidence; retained pages may predate the send.
       changed = settleFromHistory(chat, inspecting, page) || changed;
+      if (replaced) pruneCacheNodes(chat.key, cache);
     }
     return { rows: changed, alert: changed || was.join('|') !== [cache.incomplete, cache.warnings.join('\n'), cache.error].join('|') };
   }
@@ -1071,7 +1141,7 @@
       const { data } = await callTool('panel_history', panelArgs(chat, { limit: 100, ...(state.historyOrder ? { history_order: state.historyOrder } : {}) }));
       if (state.stopped || state.ownerChanged || state.histories.get(key) !== cache) return;
       if (order !== state.historyOrder) { cache.again = true; return; }
-      const changed = applyNewest(chat, cache, data, inspecting, readVersion);
+      const changed = applyNewest(chat, cache, data, inspecting, readVersion, { quiet });
       if (state.selected === key) {
         if (changed.rows || !cache.rows.length) renderTimeline({ preserve: true });
         renderComposer(); if (changed.alert) renderAlert();
@@ -1083,7 +1153,12 @@
       if (!quiet) announce('Could not load history.');
     } finally {
       cache.loading = false;
-      if (cache.again) { cache.again = false; loadHistory(key, { quiet: true }); }
+      if (cache.again && !state.stopped && !state.ownerChanged && state.histories.get(key) === cache) {
+        cache.again = false;
+        loadHistory(key, { quiet: true });
+      } else {
+        cache.again = false;
+      }
     }
   }
   async function loadOlder() {
@@ -1091,7 +1166,7 @@
     if (!chat || !cache?.cursor || cache.olderLoading || !state.ready || state.stopped || state.ownerChanged) return;
     const p = providerFor(chat.app);
     const cursor = cache.cursor; const generation = cache.generation;
-    cache.olderLoading = true; cache.olderError = ''; renderTimeline({ preserve: true });
+    cache.olderLoading = true; cache.expanded = true; cache.olderError = ''; renderTimeline({ preserve: true });
     const inspecting = unknownSend(key), readVersion = receiptVersion;
     let added = false;
     try {
@@ -1193,15 +1268,17 @@
     renderSelected(key);
     if (!state.stopped && verdict.delivered !== false) loadHistory(key, { quiet: true });
   }
-  function handOff(chat, pending, row) {
+  function handOff(chat, pending, row, { store = true } = {}) {
     const key = chat.key, p = providerFor(chat.app);
     state.sends.delete(key); state.contacted.add(key);
     if ((state.revisions.get(key) || 0) === pending.revision && state.drafts.get(key) === pending.message) {
       state.drafts.set(key, ''); if (state.selected === key) { $('message').value = ''; resizeComposer(); }
     }
     if (row) {
-      if (!state.outbox.has(key)) state.outbox.set(key, new Map());
-      row.version = ++receiptVersion; state.outbox.get(key).set(keyOf(row), row);
+      if (store) {
+        if (!state.outbox.has(key)) state.outbox.set(key, new Map());
+        row.version = ++receiptVersion; state.outbox.get(key).set(keyOf(row), row);
+      }
       announce(`${demo ? 'Added to the demo.' : `Handed to ${p.display_name}${row.accepted_into_queue ? ' (queued)' : ''}.`} ${noticeLine(row, p)?.[0] ?? ''}`.trim());
     }
     if (state.selected === key) renderChats();
@@ -1217,7 +1294,8 @@
     const confirmed = rows.find(row => row.direction === p.direction && row.id === pending.id && row.message === pending.message && row.status === 'submitted');
     if (confirmed) {
       consumeRestored(key, pending, { draft: state.drafts.get(key) === pending.message || !state.drafts.get(key) });
-      handOff(chat, pending, { ...confirmed }); return true;
+      const alreadySettled = confirmed.status === 'submitted' && confirmed.notice_status === 'submitted' && confirmed.primary_note !== 'settlement_failed';
+      handOff(chat, pending, { ...confirmed, confirmed: true }, { store: !alreadySettled }); return true;
     }
     const firstCheck = !pending.inspected; pending.inspected = true; return firstCheck;
   }
@@ -1226,10 +1304,13 @@
     const retryKey = `${key}\0${messageId}`;
     if (!chat || demo || !state.ready || state.ownerChanged || state.noticeRetries.has(retryKey)) return;
     const p = providerFor(chat.app);
-    const row = timelineRows(key, history(key)).find(r => r.direction === p.direction && r.id === messageId);
-    if (!row || !noticeRetryable(row)) return;
+    const cache = history(key);
+    const found = timelineRows(key, cache).find(r => r.direction === p.direction && r.id === messageId);
+    if (!found || !noticeRetryable(found)) return;
+    const rowKey = keyOf(found);
+    const row = state.outbox.get(key)?.get(rowKey) ?? { ...found, ...(cache.index.has(rowKey) ? { confirmed: true } : {}) };
     if (!state.outbox.has(key)) state.outbox.set(key, new Map());
-    state.outbox.get(key).set(keyOf(row), row); state.noticeRetries.add(retryKey); renderSelected(key);
+    state.outbox.get(key).set(rowKey, row); state.noticeRetries.add(retryKey); renderSelected(key);
     try {
       const { data } = await callTool('panel_retry_notice', panelArgs(chat, { message_id: messageId }));
       if (!matchesDelivery(data.delivery, chat, messageId, row.message)) throw failed('The response did not match this message.');
@@ -1406,7 +1487,12 @@
       if (!row || row.message !== saved.message) return saved;
       return row;
     });
-    for (const [rowKey, row] of overlays ?? []) if (!cache.index.has(rowKey)) extra.push(row);
+    const oldestShown = cache.hasMore && cache.rows.length ? timestamp(cache.rows[0].created_at) : 0;
+    for (const [rowKey, row] of overlays ?? []) {
+      if (cache.index.has(rowKey) || row.confirmed === true) continue;
+      if (oldestShown && timestamp(row.created_at) < oldestShown) continue;
+      extra.push(row);
+    }
     for (const refusal of state.refusals.get(key)?.values() ?? []) {
       const i = rows.findIndex(row => row.direction === p.direction && row.id === refusal.id && row.message === refusal.message);
       if (i >= 0 && rows[i].status === 'submitted') continue;
@@ -1667,7 +1753,7 @@
       await refresh(false, await waitForInitialPanel());
       initialLoad = true;
     } catch (error) { $('connection-label').textContent = 'Not connected'; showConnectionError(error.message); }
-    if (!state.stopped) poll = setInterval(() => { if (!state.stopped && document.visibilityState === 'visible' && state.ready) refresh(true); }, 12000);
+    if (!state.stopped && !state.ownerChanged && hostOrigin) poll = setInterval(() => { if (!state.stopped && !state.ownerChanged && document.visibilityState === 'visible' && state.ready) refresh(true); }, 12000);
   }
   </script>
 </body>

@@ -26,6 +26,10 @@ if (hasUnsafeNodeDebug()) {
     if (result.error) throw result.error;
     process.exitCode = result.status ?? 1;
   } finally {
-    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    try {
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
+    } catch (error) {
+      process.stderr.write(`Warning: could not remove temporary test home ${home}: ${error.code || error.message}\n`);
+    }
   }
 }

@@ -1801,3 +1801,255 @@ test('R8 [C5 P2-4]: sendToClaude checks throwIfStopped(signal) after mod-inbox f
     nowMock.mock.restore();
   }
 });
+
+test('R9 [C5 P2-1]: WindowsProcessHelper synchronous batch abort of >=3 sibling controllers spawns zero unnecessary cold helpers', async () => {
+  // 1. All 4 controllers aborted synchronously while J1 is active -> zero replacement spawns!
+  {
+    const { spawned, helper } = fakeHelper(() => null);
+    try {
+      const controllers = Array.from({ length: 4 }, () => new AbortController());
+      const queries = controllers.map((c, idx) => helper.query(idx + 1, c.signal));
+      await new Promise(setImmediate); // Helper is ready and J1 is active; J2..J4 are queued.
+      assert.equal(spawned.length, 1);
+
+      for (const c of controllers) c.abort();
+      for (const q of queries) await assert.rejects(q, { transient: true });
+      await new Promise(setImmediate);
+      assert.equal(spawned.length, 1, 'batch abort of >=3 siblings must not spawn a cold PowerShell process');
+      assert.equal(spawned[0].child.killed, true);
+    } finally {
+      helper.stop();
+    }
+  }
+
+  // 2. Partial synchronous batch abort (J1, J2 aborted while J3 stays live) spawns exactly one replacement helper for J3.
+  {
+    let allowReply = false;
+    const { spawned, helper } = fakeHelper(pid => (allowReply ? `S:${pid}000` : null));
+    try {
+      const c1 = new AbortController();
+      const c2 = new AbortController();
+      const c3 = new AbortController();
+      const q1 = helper.query(11, c1.signal);
+      const q2 = helper.query(12, c2.signal);
+      const q3 = helper.query(13, c3.signal);
+      await new Promise(setImmediate);
+      assert.equal(spawned.length, 1);
+
+      allowReply = true;
+      c1.abort();
+      c2.abort();
+      await assert.rejects(q1, { transient: true });
+      await assert.rejects(q2, { transient: true });
+      assert.deepEqual(await q3, { start: '13000' });
+      assert.equal(spawned.length, 2, 'remaining live sibling must spawn exactly one replacement helper');
+    } finally {
+      helper.stop();
+    }
+  }
+});
+
+test('R9 [C5 P1-4]: early transport drop mid-verifyTarget immediately aborts verifyClaudeProcess probe chain on both mod and native transports', {
+  skip: !['win32', 'darwin'].includes(process.platform) && 'Native Claude process identity supports Windows and macOS.',
+}, async t => {
+  const { createClaudeModInbox } = await import('../lib/providers/claude/mod-inbox.mjs');
+  const fixture = await nativeFixture(t);
+  const registryDir = path.join(fixture.root, 'sessions-r9-verify-abort');
+  fs.mkdirSync(registryDir, { recursive: true });
+  const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:04 2026';
+  const pidDomain = process.platform === 'win32' ? `win32:${os.hostname().toLowerCase()}` : 'darwin';
+  const token = '8'.repeat(32);
+  const sessionId = randomUUID();
+
+  // 1. Native pipe transport: server closes socket mid-verifyTarget -> active probe aborts immediately on attempt 1 (no 45s retry chain).
+  {
+    let serverSocket;
+    let onConn;
+    const connected = new Promise(resolve => { onConn = resolve; });
+    const pipePath = process.platform === 'win32'
+      ? `\\\\.\\pipe\\LOCAL\\r9-abort-${randomUUID().replaceAll('-', '')}`
+      : path.join(os.tmpdir(), `r9-abort-${randomUUID().slice(0, 10)}.sock`);
+    const srv = net.createServer(sock => { serverSocket = sock; onConn(); });
+    await new Promise(resolve => srv.listen(pipePath, resolve));
+    t.after(() => { serverSocket?.destroy(); srv.close(); });
+
+    fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({
+      pid: process.pid, sessionId, entrypoint: 'cli', procStart, pidDomain,
+      messagingSocketPath: pipePath, cwd: fixture.cwd, name: 'Native Drop Test', status: 'idle',
+    }));
+    const keyHash = createHash('sha256').update(canonicalClaudeSocket(pipePath)).digest('hex');
+    fs.writeFileSync(path.join(registryDir, `${process.pid}.${keyHash}.key`), JSON.stringify({
+      peerToken: token, [process.platform === 'win32' ? 'procStartFt' : 'procStart']: procStart, pidDomain,
+    }));
+
+    const resolved = await resolveClaudeSession(sessionId, { registryDir, probe: async () => ({ start: procStart }) });
+    let probeCalls = 0;
+    let probeAborted = false;
+    let inProbe;
+    const probeStarted = new Promise(resolve => { inProbe = resolve; });
+    const hungProbe = (_pid, { signal } = {}) => {
+      probeCalls++;
+      inProbe();
+      return new Promise((_resolve, reject) => {
+        const onAbort = () => {
+          probeAborted = true;
+          reject(Object.assign(new Error('probe aborted'), { transient: true }));
+        };
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    };
+
+    const sending = sendToClaude({ ...resolved, message: 'Native drop mid-verify', probe: hungProbe });
+    await Promise.all([connected, probeStarted]);
+    serverSocket.end();
+    await assert.rejects(sending, err => err.reason === 'target_unavailable' && err.deliveryUnknown === false);
+    await new Promise(setImmediate);
+    assert.equal(probeAborted, true, 'native transport drop must immediately abort active probe signal');
+    assert.equal(probeCalls, 1, 'aborted verifyTarget must not loop through 3x15s inquire retries');
+  }
+
+  // 2. Mod transport: mod server closes mid-verifyTarget -> active probe aborts immediately on attempt 1.
+  {
+    const pipe = await mockPipe(t);
+    fs.writeFileSync(path.join(registryDir, `${process.pid}.json`), JSON.stringify({
+      pid: process.pid, sessionId, entrypoint: 'cli', procStart, pidDomain,
+      messagingSocketPath: pipe.pipePath, cwd: fixture.cwd, name: 'Mod Drop Test', status: 'idle',
+    }));
+    const keyHash = createHash('sha256').update(canonicalClaudeSocket(pipe.pipePath)).digest('hex');
+    fs.writeFileSync(path.join(registryDir, `${process.pid}.${keyHash}.key`), JSON.stringify({
+      peerToken: token, [process.platform === 'win32' ? 'procStartFt' : 'procStart']: procStart, pidDomain,
+    }));
+    const resolved = await resolveClaudeSession(sessionId, { registryDir, probe: async () => ({ start: procStart }) });
+    const inbox = createClaudeModInbox(fixture.stateDir, resolved);
+    await inbox.ready();
+
+    let probeCalls = 0;
+    let probeAborted = false;
+    let inProbe;
+    const probeStarted = new Promise(resolve => { inProbe = resolve; });
+    const hungProbe = (_pid, { signal } = {}) => {
+      probeCalls++;
+      inProbe();
+      return new Promise((_resolve, reject) => {
+        const onAbort = () => {
+          probeAborted = true;
+          reject(Object.assign(new Error('mod probe aborted'), { transient: true }));
+        };
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    };
+
+    const sending = sendToClaude({
+      ...resolved,
+      stateDir: fixture.stateDir,
+      message: 'Mod drop mid-verify',
+      probe: hungProbe,
+    });
+    await probeStarted;
+    const rejected = assert.rejects(sending, err => err.reason === 'target_unverified' && !err.deliveryUnknown);
+    await inbox.close();
+    await rejected;
+    await new Promise(setImmediate);
+    assert.equal(probeAborted, true, 'mod transport drop must immediately abort active probe signal');
+    assert.equal(probeCalls, 1, 'aborted mod verifyTarget must not loop through 3x15s inquire retries');
+  }
+});
+
+test('R9 [C5 P2-2]: native sendToClaude checks throwIfStopped before socket connect and classifies deadlineBinding connect timeouts as CallDeadlineError', async t => {
+  const pipePath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\LOCAL\\r9-deadline-${randomUUID().replaceAll('-', '')}`
+    : `/tmp/r9-deadline-${randomUUID().slice(0, 10)}.sock`;
+  const token = '9'.repeat(32);
+
+  // 1. Direct/handoff sendToClaude without stateDir checks monotonically expired signal before opening socket.
+  {
+    let now = 80_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 5_000, startedAt: now });
+    let connects = 0;
+    const connectMock = t.mock.method(net, 'connect', () => {
+      connects++;
+      return new EventEmitter();
+    });
+    syncBuiltinESMExports();
+    try {
+      now += 6_000; // Expired monotonically before signal.aborted flipped.
+      await assert.rejects(
+        sendToClaude({ socketPath: pipePath, token, message: 'expired direct send', signal: call.signal }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+      assert.equal(connects, 0);
+    } finally {
+      connectMock.mock.restore();
+      syncBuiltinESMExports();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 2. Tight fractional deadline (<= MAX_CONNECT_MS) rounds up with Math.ceil and classifies early connect timer firing as CallDeadlineError, never target_busy.
+  {
+    let now = 90_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 50.4, startedAt: now });
+    const origSetTimeout = globalThis.setTimeout;
+    const recordedDelays = [];
+    let capturedEarly = false;
+    const connectMock = t.mock.method(net, 'connect', () => Object.assign(new EventEmitter(), { destroy() {} }));
+    const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      recordedDelays.push(delay);
+      if (delay === 51 && !capturedEarly) {
+        capturedEarly = true;
+        return origSetTimeout(() => {
+          // Advance only 49ms so remainingMs(signal) is still +1.4ms > 0 and signal.aborted is false.
+          now += 49;
+          fn();
+        }, 15);
+      }
+      return origSetTimeout(fn, delay, ...rest);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        sendToClaude({ socketPath: pipePath, token, message: 'tight deadline connect', signal: call.signal }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+      assert.ok(recordedDelays.includes(51), `expected Math.ceil(50.4)=51ms connect delay, saw ${JSON.stringify(recordedDelays)}`);
+      assert.equal(capturedEarly, true);
+    } finally {
+      timeoutMock.mock.restore();
+      connectMock.mock.restore();
+      syncBuiltinESMExports();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 3. When remainingMs(signal) > MAX_CONNECT_MS (deadlineBinding is false), connect timeout still reports target_busy.
+  {
+    let now = 100_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 50_000, startedAt: now });
+    const origSetTimeout = globalThis.setTimeout;
+    const connectMock = t.mock.method(net, 'connect', () => Object.assign(new EventEmitter(), { destroy() {} }));
+    const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (delay === 10_000) return origSetTimeout(fn, 15);
+      return origSetTimeout(fn, delay, ...rest);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        sendToClaude({ socketPath: pipePath, token, message: 'non-binding connect timeout', signal: call.signal }),
+        err => err.reason === 'target_busy' && err.deliveryUnknown === false,
+      );
+    } finally {
+      timeoutMock.mock.restore();
+      connectMock.mock.restore();
+      syncBuiltinESMExports();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+});

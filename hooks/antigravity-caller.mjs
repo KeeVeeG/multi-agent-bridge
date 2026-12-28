@@ -6,12 +6,14 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { isLocalAbsolutePath, scrubChildEnv } from '../lib/child-env.mjs';
 import { diagEvent } from '../lib/diagnostics.mjs';
 import { isMainModule, releaseOwnCwd } from '../lib/entry-point.mjs';
 import { hasUnsafeNodeDebug } from '../lib/node-debug.mjs';
 import { reasonOf } from '../lib/outcome.mjs';
+import { waitForSharingRetry } from '../lib/state-files.mjs';
 import { defaultStateDir } from '../lib/store.mjs';
 import {
   assertNotAntigravitySubagent,
@@ -38,6 +40,8 @@ const ALLOWED_HOOK_EVENTS = new Set(['SessionStart', 'PreInvocation', 'PreToolUs
 const DEAD_HOST_MARKER_RE = /^dead-host-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.notified$/;
 const AUTOSTART_MARKER_RE = /^autostart-[0-9a-f]{16}\.lock$/;
 const AUTOSTART_COOLDOWN_MS = 30_000;
+const AUTOSTART_FUTURE_SKEW_MS = 60_000;
+const AUTOSTART_GUARD_STALE_MS = 5_000;
 const DEAD_HOST_NOTICE = 'Multi-Agent Bridge notice: the previously running Antigravity bridge host exited (for example after a Language Server restart), so peer apps cannot reach this session. If peer communication is needed, restart it in the background with: node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs';
 
 function resolveHookStateDir(env, getPinned, platform = process.platform) {
@@ -55,6 +59,9 @@ function resolveHookStateDir(env, getPinned, platform = process.platform) {
 }
 
 function readBoundedStream(stream, maxBytes) {
+  if (!stream) return Promise.resolve('');
+  if (stream.errored) return Promise.reject(stream.errored);
+  if (stream.destroyed || stream.readableEnded) return Promise.resolve('');
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -62,10 +69,27 @@ function readBoundedStream(stream, maxBytes) {
     const finish = (error, value) => {
       if (done) return;
       done = true;
+      stream.off?.('data', onData);
+      stream.off?.('end', onEnd);
+      stream.off?.('close', onClose);
+      const detachError = setImmediate(() => {
+        stream.off?.('error', onError);
+      });
+      detachError.unref?.();
       if (error) reject(error);
       else resolve(value);
     };
-    stream.on('data', chunk => {
+    const decodeAndFinish = () => {
+      if (done) return;
+      try {
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, total));
+        finish(null, text);
+      } catch (error) {
+        finish(error);
+      }
+    };
+    const onData = chunk => {
+      if (done) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
       total += buf.length;
       if (total > maxBytes) {
@@ -74,16 +98,18 @@ function readBoundedStream(stream, maxBytes) {
         return;
       }
       chunks.push(buf);
-    });
-    stream.on('error', error => finish(error));
-    stream.on('end', () => {
-      try {
-        const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, total));
-        finish(null, text);
-      } catch (error) {
-        finish(error);
-      }
-    });
+    };
+    const onError = error => finish(error);
+    const onEnd = () => decodeAndFinish();
+    const onClose = () => {
+      if (done) return;
+      if (stream.errored) return finish(stream.errored);
+      decodeAndFinish();
+    };
+    stream.on('data', onData);
+    stream.on('error', onError);
+    stream.on('end', onEnd);
+    stream.once('close', onClose);
   });
 }
 
@@ -125,12 +151,41 @@ function readMarkerTimestamp(filePath, stat) {
   }
 }
 
+function unlinkWithSharingRetry(targetPath, budgetMs = 250) {
+  const until = performance.now() + budgetMs;
+  for (;;) {
+    try {
+      fs.unlinkSync(targetPath);
+      return;
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      if (waitForSharingRetry(error, until)) continue;
+      throw error;
+    }
+  }
+}
+
+function writeExclusiveWithSharingRetry(targetPath, payload, budgetMs = 250) {
+  const until = performance.now() + budgetMs;
+  for (;;) {
+    try {
+      fs.writeFileSync(targetPath, payload, { flag: 'wx', mode: 0o600 });
+      return;
+    } catch (error) {
+      if (waitForSharingRetry(error, until)) continue;
+      throw error;
+    }
+  }
+}
+
 function isAutoStartMarkerExpired(stat, parsedTs, now) {
   const mtimeAge = now - stat.mtimeMs;
+  if (mtimeAge >= AUTOSTART_COOLDOWN_MS || mtimeAge < -AUTOSTART_FUTURE_SKEW_MS) return true;
   if (Number.isSafeInteger(parsedTs) && parsedTs > 0) {
-    return (now - parsedTs) >= AUTOSTART_COOLDOWN_MS || mtimeAge >= AUTOSTART_COOLDOWN_MS;
+    const tsAge = now - parsedTs;
+    return tsAge >= AUTOSTART_COOLDOWN_MS || tsAge < -AUTOSTART_FUTURE_SKEW_MS;
   }
-  return mtimeAge >= AUTOSTART_COOLDOWN_MS;
+  return false;
 }
 
 function removeExpiredAutoStartMarker(dir, name, now) {
@@ -142,15 +197,38 @@ function removeExpiredAutoStartMarker(dir, name, now) {
   };
   if (!expired()) return false;
   // Both takeover and cleanup must recheck after winning exclusive access.
-  // Abandoned guards are pruned with the hook's other temporary files.
+  // Abandoned guards are pruned once stale here or with the hook's other temporary files.
   const guard = path.join(dir, '.tmp-' + name);
-  fs.writeFileSync(guard, '', { flag: 'wx', mode: 0o600 });
+  const acquireGuard = () => {
+    try {
+      writeExclusiveWithSharingRetry(guard, '', 250);
+      return true;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      let stat;
+      try {
+        stat = fs.lstatSync(guard);
+      } catch (statError) {
+        if (statError.code !== 'ENOENT') throw statError;
+        writeExclusiveWithSharingRetry(guard, '', 250);
+        return true;
+      }
+      if (!stat.isFile() || stat.isSymbolicLink()) return false;
+      if (now - stat.mtimeMs > AUTOSTART_GUARD_STALE_MS || stat.mtimeMs - now > AUTOSTART_FUTURE_SKEW_MS) {
+        unlinkWithSharingRetry(guard, 250);
+        writeExclusiveWithSharingRetry(guard, '', 250);
+        return true;
+      }
+      return false;
+    }
+  };
+  if (!acquireGuard()) return false;
   try {
     if (!expired()) return false;
-    fs.unlinkSync(file);
+    unlinkWithSharingRetry(file, 250);
     return true;
   } finally {
-    try { fs.unlinkSync(guard); } catch { /* best effort */ }
+    try { unlinkWithSharingRetry(guard, 250); } catch { /* best effort */ }
   }
 }
 
@@ -177,7 +255,7 @@ function claimAutoStartCooldown({ stateDir, lsKey, now }) {
 
   const tryCreate = () => {
     try {
-      fs.writeFileSync(markerPath, payload, { flag: 'wx', mode: 0o600 });
+      writeExclusiveWithSharingRetry(markerPath, payload, 250);
       return true;
     } catch (error) {
       if (error.code === 'EEXIST') return null;

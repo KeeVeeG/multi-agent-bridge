@@ -1,6 +1,6 @@
 // Pure Node.js HTTP+JSON client for OpenCode v2 local service endpoints (anomalyco/opencode@v2.5.0).
 import crypto from 'node:crypto';
-import { beforeWrite, throwIfStopped } from '../../call-time.mjs';
+import { beforeWrite, remainingMs, throwIfStopped } from '../../call-time.mjs';
 import { annotateDiag, hashRef } from '../../diagnostics.mjs';
 import { failure } from '../../outcome.mjs';
 import { sanitizeSingleLine } from '../../peer-framing.mjs';
@@ -183,16 +183,23 @@ async function resolveListPage({ discovery, cursor, ...options }) {
   let candidates = all;
   if (page) {
     const index = registrationIndex(all, page.service);
-    if (index < 0) throw stale();
-    // Exhaust the selected service's own cursor before advancing to a sibling with no cursor.
-    candidates = page.cursor ? [all[index]] : all.slice(index + 1);
+    if (index < 0) {
+      if (page.cursor || page.service.source !== 'disk') throw stale();
+      candidates = all.filter(
+        r => r.source === 'disk' && r.channel !== 'default' &&
+          (page.service.channel === 'default' || r.channel > page.service.channel),
+      );
+    } else {
+      // Exhaust the selected service's own cursor before advancing to a sibling with no cursor.
+      candidates = page.cursor ? [all[index]] : all.slice(index + 1);
+    }
     if (!hasLive(candidates)) throw stale();
   }
   let service;
   try {
     service = await resolveLiveOpenCodeService({
       ...options,
-      discovery: { ...discovered, registrations: candidates },
+      discovery: { ...discovered, registrations: candidates, issues: page ? [] : discovered.issues },
       expectedService: page?.cursor ? page.service : undefined,
     });
   } catch (error) {
@@ -235,8 +242,16 @@ async function fetchSessionsPage(service, { limit, upstreamCursor, signal, readT
 
   const headers = buildHeaders(service);
 
-  const [sessionsRes, activeRes] = await Promise.all([
-    requestBounded(`${service.origin}/api/session?${params.toString()}`, {
+  const activeController = new AbortController();
+  const onSignalAbort = () => activeController.abort(signal.reason);
+  signal?.addEventListener('abort', onSignalAbort, { once: true });
+  if (signal?.aborted) onSignalAbort();
+
+  let sessionsRes;
+  let activeRes;
+  try {
+    const rem = remainingMs(signal);
+    const sessionsReq = requestBounded(`${service.origin}/api/session?${params.toString()}`, {
       method: 'GET',
       pinnedAddress: service.address,
       headers,
@@ -247,24 +262,44 @@ async function fetchSessionsPage(service, { limit, upstreamCursor, signal, readT
       env,
       fetchImpl: service.fetchImpl,
       lookupImpl: service.lookupImpl,
-    }).catch(error => { throw classifyReadFetchError(error, signal, { afterServiceResolved: true }); }),
-    requestBounded(`${service.origin}/api/session/active`, {
-      method: 'GET',
-      pinnedAddress: service.address,
-      headers,
-      maxBytes: MAX_SINGLE_RESPONSE_BYTES,
-      shouldReadBody: status => status === 200,
-      signal,
-      timeoutMs: readTimeoutMs,
-      env,
-      fetchImpl: service.fetchImpl,
-      lookupImpl: service.lookupImpl,
-    }).catch(error => {
-      throwIfStopped(signal);
-      if (error?.reason === 'access_denied') throw error;
-      return { status: 0, text: '', error };
-    }),
-  ]);
+    }).then(
+      res => {
+        if (res.status !== 200) activeController.abort();
+        return res;
+      },
+      error => {
+        activeController.abort();
+        throw classifyReadFetchError(error, signal, { afterServiceResolved: true });
+      },
+    );
+
+    const activeReq = rem > 500
+      ? (() => {
+          const activeBudget = Math.min(readTimeoutMs, 2_500, Math.max(1, Math.trunc(rem - 500)));
+          return requestBounded(`${service.origin}/api/session/active`, {
+            method: 'GET',
+            pinnedAddress: service.address,
+            headers,
+            maxBytes: MAX_SINGLE_RESPONSE_BYTES,
+            shouldReadBody: status => status === 200,
+            signal: activeController.signal,
+            timeoutMs: activeBudget,
+            env,
+            fetchImpl: service.fetchImpl,
+            lookupImpl: service.lookupImpl,
+          }).catch(error => {
+            throwIfStopped(signal);
+            if (error?.reason === 'access_denied') throw error;
+            return { status: 0, text: '' };
+          });
+        })()
+      : Promise.resolve({ status: 0, text: '' });
+
+    [sessionsRes, activeRes] = await Promise.all([sessionsReq, activeReq]);
+  } finally {
+    activeController.abort();
+    signal?.removeEventListener('abort', onSignalAbort);
+  }
 
   if (sessionsRes.status !== 200) {
     throw classifyReadStatus(sessionsRes.status);
@@ -307,6 +342,9 @@ async function fetchSessionsPage(service, { limit, upstreamCursor, signal, readT
   const next = typeof rawNext === 'string' && rawNext.trim() ? rawNext.trim() : null;
   if (next?.length > 512) {
     throw failure('OpenCode returned an invalid pagination cursor.', 'protocol_incompatible', { liveServiceError: true });
+  }
+  if (upstreamCursor && next === upstreamCursor) {
+    throw failure('OpenCode returned a non-advancing pagination cursor.', 'protocol_incompatible', { liveServiceError: true });
   }
 
   return { rawItems, activeMap, next };
@@ -523,6 +561,13 @@ export async function listOpenCodeSessions({
   return { conversations, nextCursor, warnings: [] };
 }
 
+function registrationFingerprint(discovered) {
+  const regs = (discovered?.registrations ?? []).map(
+    reg => `${reg.origin}|${reg.source}|${reg.channel}|${reg.pid ?? ''}`,
+  );
+  return `${discovered?.issues?.length ?? 0}\n${regs.join('\n')}`;
+}
+
 /**
  * Look up a single OpenCode session by exact ID to verify existence, parentID (subagent), and archived state.
  */
@@ -566,8 +611,17 @@ export async function getOpenCodeSession({
     };
   }
 
-  return resolveLiveOpenCodeService({
-    discovery,
+  assertSafeNodeDebug(env);
+  const discoverOptions = {
+    env,
+    signal,
+    opencode,
+    platform,
+    fsImpl,
+    fallbackToOsHome,
+  };
+  const initialDiscovery = discovery ?? await discoverOpenCodeRegistrationsAsync(discoverOptions);
+  const resolveOptions = {
     readSession: service => readOpenCodeSession(service, { sessionId, env, signal, timeoutMs }),
     env,
     signal,
@@ -579,7 +633,23 @@ export async function getOpenCodeSession({
     isAlive,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     fallbackToOsHome,
-  });
+  };
+  try {
+    return await resolveLiveOpenCodeService({ ...resolveOptions, discovery: initialDiscovery });
+  } catch (error) {
+    if (
+      error?.reason !== 'target_unavailable' ||
+      !(initialDiscovery.registrations.some(r => r.fromDisk) || initialDiscovery.configured)
+    ) {
+      throw error;
+    }
+    throwIfStopped(signal);
+    const freshDiscovery = await discoverOpenCodeRegistrationsAsync(discoverOptions);
+    if (registrationFingerprint(freshDiscovery) === registrationFingerprint(initialDiscovery)) {
+      throw error;
+    }
+    return resolveLiveOpenCodeService({ ...resolveOptions, discovery: freshDiscovery });
+  }
 }
 
 async function readOpenCodeSession(service, { sessionId, env, signal, timeoutMs }) {
@@ -762,7 +832,14 @@ export async function sendOpenCodePrompt({
     });
   } catch (error) {
     if (error?.deliveryUnknown === false && error?.reason) {
-      throwIfStopped(signal);
+      try {
+        throwIfStopped(signal);
+      } catch (stopErr) {
+        throw Object.assign(stopErr, {
+          deliveryUnknown: false,
+          reason: stopErr?.reason ?? (stopErr?.code === 'BRIDGE_DEADLINE' || stopErr?.code === 'ATTEMPT_TIMEOUT' ? 'deadline' : 'cancelled'),
+        });
+      }
       throw error;
     }
     // Once POST /prompt is dispatched, any timeout, abort, or transport failure leaves delivery unconfirmed.

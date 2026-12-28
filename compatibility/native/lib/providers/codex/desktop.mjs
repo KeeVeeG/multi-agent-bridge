@@ -3,7 +3,7 @@
 import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { listSshCodexChats, sendSshCodex } from './ssh.mjs';
-import { beforeWrite, monotonicNow, stopError } from '../../call-time.mjs';
+import { beforeWrite, monotonicNow, stopError, throwIfStopped } from '../../call-time.mjs';
 import { diagSpan, hashRef } from '../../diagnostics.mjs';
 import { markDeliveryUnknown, normalizeCodexThreadId, rpcReplyKind, unconfirmedReply } from './daemon.mjs';
 import { failure } from '../../outcome.mjs';
@@ -29,30 +29,44 @@ function encodeFrame(message) {
   return frame;
 }
 
+function preConnectTimeoutError(rpcMethod, elapsedMs = 0) {
+  return Object.assign(
+    new Error('Codex Desktop did not accept the connection before the local request timeout.'),
+    {
+      code: 'DESKTOP_TIMEOUT',
+      reason: 'route_unverified',
+      wrote: false,
+      phase: 'connect',
+      ...(rpcMethod ? { rpcMethod } : {}),
+      elapsedMs,
+    },
+  );
+}
+
+function throwIfDesktopStopped(signal, rpcMethod) {
+  try {
+    throwIfStopped(signal);
+  } catch (error) {
+    if (error?.code === 'ATTEMPT_TIMEOUT') throw preConnectTimeoutError(rpcMethod, 0);
+    throw error;
+  }
+}
+
 // Class (b): one framed request to the local Desktop pipe. A submitted call is reported unconfirmed and
 // never repeated; discovery passes the sub-budgets in DESKTOP_TIMEOUTS instead.
 function request(pipePath, method, params, { timeoutMs = 30000, connectTimeoutMs, mutating = false, signal } = {}) {
-  if (signal?.aborted) throw stopError(signal);
-  requiredText(pipePath, 'Codex Desktop pipe path');
   const rpcMethod = method === 'tools/call' && typeof params?.tool === 'string' && params.tool
     ? params.tool
     : method;
+  throwIfDesktopStopped(signal, rpcMethod);
+  requiredText(pipePath, 'Codex Desktop pipe path');
   if (!Number.isFinite(timeoutMs)) {
     throw new RangeError('Codex Desktop request timeout must be a finite number.');
   }
   if (timeoutMs <= 0) {
-    throw Object.assign(
-      new Error('Codex Desktop did not accept the connection before the local request timeout.'),
-      {
-        code: 'DESKTOP_TIMEOUT',
-        reason: 'route_unverified',
-        wrote: false,
-        phase: 'connect',
-        rpcMethod,
-        elapsedMs: 0,
-      },
-    );
+    throw preConnectTimeoutError(rpcMethod, 0);
   }
+  if (mutating) beforeWrite(signal);
   const id = 1;
   const frame = encodeFrame({ id, jsonrpc: '2.0', method, params });
   const detailMethod = method === 'tools/list' ? 'desktop_tools_list'
@@ -253,11 +267,34 @@ function request(pipePath, method, params, { timeoutMs = 30000, connectTimeoutMs
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) onAbort();
 
+    function checkStopped() {
+      if (signal?.aborted) { onAbort(); return true; }
+      try {
+        throwIfStopped(signal);
+        return false;
+      } catch (error) {
+        if (error?.code === 'ATTEMPT_TIMEOUT') {
+          onTimeout();
+          return true;
+        }
+        if (error?.code === 'BRIDGE_DEADLINE') {
+          span.annotate({
+            wrote: submitted,
+            err_code: 'BRIDGE_DEADLINE',
+            reason: mutating && submitted ? 'delivery_unconfirmed' : 'deadline',
+            detail: submitted ? 'desktop_reply_timeout' : 'desktop_connect_timeout',
+          });
+        }
+        fail(error);
+        return true;
+      }
+    }
+
     socket.on('connect', () => {
       clearTimeout(connectTimer);
       connectTimer = null;
       if (finished) return;
-      if (signal?.aborted) { onAbort(); return; }
+      if (checkStopped()) return;
       const elapsedMs = elapsed();
       const rem = timeoutMs - elapsedMs;
       if (rem <= 0 || elapsedMs >= effectiveConnectTimeoutMs) {
@@ -340,7 +377,10 @@ function request(pipePath, method, params, { timeoutMs = 30000, connectTimeoutMs
     socket.on('data', chunk => {
       if (finished || !chunk || chunk.length === 0) return;
       // Timers can run after socket callbacks on a busy event loop. Keep confirmed write receipts.
-      if (!mutating && monotonicNow() - startedAt >= timeoutMs) { onTimeout(); return; }
+      if (!mutating) {
+        if (checkStopped()) return;
+        if (monotonicNow() - startedAt >= timeoutMs) { onTimeout(); return; }
+      }
       chunks.push(chunk);
       bufferedBytes += chunk.length;
       while (!finished && bufferedBytes >= 4) {
@@ -425,7 +465,7 @@ function appToolResult(result) {
 
 /** Discover actual local Codex chats through the running Desktop app. */
 async function listNativeCodexChats({ pipePath, contextThreadId, limit = 30, pinnedIds, signal, timeoutMs = 10000, connectTimeoutMs, catalog }) {
-  if (signal?.aborted) throw stopError(signal);
+  throwIfDesktopStopped(signal, 'list_threads');
   requiredText(contextThreadId, 'Registered Codex context task id');
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CODEX_CHAT_LIMIT) {
     throw new Error(`limit must be between 1 and ${MAX_CODEX_CHAT_LIMIT}`);
@@ -518,7 +558,7 @@ export const desktopCompatible = catalog => Boolean(localMessageTool(catalog) &&
  * idempotency guarantee. On transport loss deliveryUnknown is set on the error.
  */
 async function sendNativeToCodex({ pipePath, contextThreadId, threadId, message, turnId, callId, signal, catalog, timeoutMs = 30000, connectTimeoutMs }) {
-  if (signal?.aborted) throw stopError(signal);
+  throwIfDesktopStopped(signal, 'send_message_to_thread');
   requiredText(contextThreadId, 'Registered Codex context task id');
   requiredText(threadId, 'Selected Codex task id');
   requiredText(message, 'Message');

@@ -5,11 +5,11 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beforeWrite, isCancelledError, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
-import { isLocalAbsolutePath, scrubChildEnv } from '../../child-env.mjs';
+import { isLocalAbsolutePath, scrubChildEnv, WIN32_DRIVE_ABS } from '../../child-env.mjs';
 import { annotateDiag, classifyStderr, diagSpan, hashRef } from '../../diagnostics.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../../node-debug.mjs';
 import { failure } from '../../outcome.mjs';
@@ -32,6 +32,7 @@ const NEGATIVE_CACHE_TTL_MS = 60_000;
 const MAX_TIMEOUT_BACKOFF = 1_000;
 const TIMEOUT_BACKOFF_TTL_MS = 30_000;
 const MAX_KNOWN_ROOT_IDS = 200;
+const MAX_OLDER_ROOT_CACHE = 2_000;
 const PREFER_DISK_TTL_MS = 10 * 60_000;
 const SNAPSHOT_TTL_MS = 60_000;
 const MAX_DIR_ENTRIES = 30_000;
@@ -82,6 +83,49 @@ function safeTargetStatusSuffix(targetStatus) {
   return typeof targetStatus === 'string' && VALID_TARGET_STATUSES.has(targetStatus)
     ? ` (target status: ${targetStatus})`
     : '';
+}
+
+function pinnedTaskkillPath(env = process.env) {
+  let raw;
+  if (env && typeof env === 'object') {
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === 'SYSTEMROOT') raw = env[key];
+    }
+  }
+  const candidate = typeof raw === 'string' && raw.trim() && !/[\r\n\0]/.test(raw)
+    ? path.win32.normalize(raw.trim())
+    : '';
+  const systemRoot = candidate && WIN32_DRIVE_ABS.test(candidate) ? candidate : 'C:\\Windows';
+  return path.win32.join(systemRoot, 'System32', 'taskkill.exe');
+}
+
+function terminateChild(child, { platform = process.platform, spawnImpl = spawn } = {}) {
+  if (!child) return;
+  try { child.kill?.(); } catch { /* best-effort kill */ }
+  const pid = child.pid;
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (typeof child.exitCode === 'number' || typeof child.signalCode === 'string') return;
+  if (platform === 'win32') {
+    try {
+      const killer = spawnImpl(pinnedTaskkillPath(process.env), ['/T', '/F', '/PID', String(pid)], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+        env: scrubChildEnv(process.env),
+      });
+      killer?.on?.('error', () => {});
+      killer?.unref?.();
+    } catch {
+      // Best-effort process-tree termination on Windows.
+    }
+    return;
+  }
+  const sigkillTimer = setTimeout(() => {
+    if (typeof child.exitCode === 'number' || typeof child.signalCode === 'string') return;
+    try { child.kill?.('SIGKILL'); } catch { /* already exited */ }
+  }, 1_500);
+  sigkillTimer.unref?.();
+  child.once?.('exit', () => clearTimeout(sigkillTimer));
 }
 
 function classifySpawnError(error) {
@@ -246,19 +290,52 @@ export function createAntigravityListState() {
     notFoundCache: new Map(),
     timeoutBackoffCache: new Map(),
     knownRootIds: new Set(),
+    knownRootMtimes: new Map(),
+    olderRootCache: new Map(),
+    backfillBackedOffUntil: 0,
     preferDiskIndexUntil: 0,
     boundConversationsDir: null,
     lastSnapshot: null,
-    recordKnownRoot(id) {
-      if (typeof id !== 'string') return;
+    recordKnownRoot(id, mtimeMs) {
+      if (typeof id !== 'string') return false;
       const trimmed = id.trim();
-      if (!trimmed || state.subagentIds.has(trimmed)) return;
-      if (state.knownRootIds.has(trimmed)) state.knownRootIds.delete(trimmed);
-      state.knownRootIds.add(trimmed);
-      while (state.knownRootIds.size > MAX_KNOWN_ROOT_IDS) {
-        const oldest = state.knownRootIds.values().next().value;
-        state.knownRootIds.delete(oldest);
+      if (!trimmed || state.subagentIds.has(trimmed)) return false;
+      const hasMtime = typeof mtimeMs === 'number' && Number.isFinite(mtimeMs);
+      const effectiveMtime = hasMtime ? mtimeMs : Date.now();
+      if (state.knownRootIds.has(trimmed)) {
+        const prev = state.knownRootMtimes.get(trimmed);
+        state.knownRootMtimes.set(trimmed, hasMtime ? effectiveMtime : Math.max(prev ?? 0, effectiveMtime));
+        state.olderRootCache.delete(trimmed);
+        state.knownRootIds.delete(trimmed);
+        state.knownRootIds.add(trimmed);
+        return true;
       }
+      if (state.knownRootIds.size >= MAX_KNOWN_ROOT_IDS) {
+        let minId = null;
+        let minMtime = Infinity;
+        for (const existingId of state.knownRootIds) {
+          const existingMtime = state.knownRootMtimes.get(existingId) ?? -Infinity;
+          if (existingMtime < minMtime) {
+            minMtime = existingMtime;
+            minId = existingId;
+          }
+        }
+        if (hasMtime ? effectiveMtime <= minMtime : effectiveMtime < minMtime) {
+          setBoundedMap(state.olderRootCache, trimmed, { mtimeMs: effectiveMtime, checkedAt: performance.now() }, MAX_OLDER_ROOT_CACHE);
+          return false;
+        }
+        if (minId !== null) {
+          state.knownRootIds.delete(minId);
+          state.knownRootMtimes.delete(minId);
+          if (Number.isFinite(minMtime)) {
+            setBoundedMap(state.olderRootCache, minId, { mtimeMs: minMtime, checkedAt: performance.now() }, MAX_OLDER_ROOT_CACHE);
+          }
+        }
+      }
+      state.olderRootCache.delete(trimmed);
+      state.knownRootIds.add(trimmed);
+      state.knownRootMtimes.set(trimmed, effectiveMtime);
+      return true;
     },
     clearSnapshot() {
       state.lastSnapshot = null;
@@ -276,6 +353,8 @@ export function createAntigravityListState() {
 function forgetRoot(state, id) {
   if (!state) return;
   state.knownRootIds.delete(id);
+  state.knownRootMtimes?.delete(id);
+  state.olderRootCache?.delete(id);
   // A partial scan may retain unrelated rows, but a definitive change in
   // visibility must survive every later timeout, including after cache eviction.
   const rows = state.lastSnapshot?.conversations;
@@ -314,6 +393,17 @@ function hasFreshCacheTime(cache, id, now, ttlMs = NEGATIVE_CACHE_TTL_MS) {
   const entry = cache.get(id);
   if (!entry) return false;
   if (now - entry.checkedAt > ttlMs || now < entry.checkedAt) {
+    cache.delete(id);
+    return false;
+  }
+  return true;
+}
+
+function hasFreshOlderRootCache(cache, id, mtimeMs) {
+  if (!cache || typeof mtimeMs !== 'number' || !Number.isFinite(mtimeMs)) return false;
+  const entry = cache.get(id);
+  if (!entry) return false;
+  if (entry.mtimeMs !== mtimeMs) {
     cache.delete(id);
     return false;
   }
@@ -986,7 +1076,8 @@ async function listViaRpc({ lsAddress, csrfToken, limit, signal, timeoutMs, stat
     }
     const visible = toPublicListConversation(normalized);
     conversations.push(visible);
-    state?.recordKnownRoot(visible.conversation_id);
+    const updatedMs = parseUpdatedAtMs(visible.updated_at);
+    state?.recordKnownRoot(visible.conversation_id, Number.isFinite(updatedMs) ? updatedMs : undefined);
     if (conversations.length >= limit) break;
   }
   if (metrics) {
@@ -1012,7 +1103,7 @@ function applyScannedRecord({ record, mtimeMs, state, roots, seenRoots, now }) {
     recordNegativeCache(state?.archivedCache, record.conversation_id, mtimeMs, now);
     return;
   }
-  state?.recordKnownRoot(record.conversation_id);
+  state?.recordKnownRoot(record.conversation_id, mtimeMs);
   state?.archivedCache.delete(record.conversation_id);
   state?.notFoundCache.delete(record.conversation_id);
   state?.timeoutBackoffCache?.delete(record.conversation_id);
@@ -1202,7 +1293,10 @@ async function scanDiskBackedConversations({
   const diskById = new Map(ownedSurface.candidates.map(item => [item.id, item.mtimeMs]));
   const remainingProbeCap = Math.max(0, MAX_DISK_PROBE_IDS - ownershipProbeCalls);
 
-  // 1. Re-query previously known roots FIRST so bursts of new subagent files never drop active roots.
+  // 1. Re-query the newest known roots FIRST (up to stopTarget) so bursts of new subagent files
+  //    never drop active roots, while keeping older known roots behind mustCheckCount so stopTarget
+  //    and foregroundCapAt still cap foreground RPC volume.
+  let olderKnownEntries = [];
   if (state?.knownRootIds?.size > 0) {
     const knownEntries = [...state.knownRootIds]
       .reverse()
@@ -1213,13 +1307,15 @@ async function scanDiskBackedConversations({
         if (leftHas && rightHas && right.mtimeMs !== left.mtimeMs) return right.mtimeMs - left.mtimeMs;
         if (leftHas !== rightHas) return leftHas ? -1 : 1;
         return left.recency - right.recency;
-      });
-    for (const entry of knownEntries) {
-      if (queue.length >= remainingProbeCap) break;
-      if (queuedIds.has(entry.id) || state.subagentIds.has(entry.id)) continue;
+      })
+      .filter(entry => !queuedIds.has(entry.id) && !state.subagentIds.has(entry.id));
+    const headKnownCount = Math.min(knownEntries.length, stopTarget);
+    for (let i = 0; i < headKnownCount && queue.length < remainingProbeCap; i++) {
+      const entry = knownEntries[i];
       queuedIds.add(entry.id);
-      queue.push({ id: entry.id, mtimeMs: entry.mtimeMs, priority: 'known' });
+      queue.push({ id: entry.id, mtimeMs: entry.mtimeMs, priority: 'known', isKnown: true, uncached: false });
     }
+    olderKnownEntries = knownEntries.slice(headKnownCount);
   }
 
   // 2. Prioritize recent active caller-hook conversation IDs present on this surface (always live-verified).
@@ -1235,15 +1331,17 @@ async function scanDiskBackedConversations({
       if (hasFreshNegativeCache(state?.notFoundCache, id, mtimeMs, now)) continue;
       if (hasFreshNegativeCache(state?.timeoutBackoffCache, id, mtimeMs, now, TIMEOUT_BACKOFF_TTL_MS)) continue;
       queuedIds.add(id);
-      queue.push({ id, mtimeMs, priority: 'seed' });
+      const isKnown = Boolean(state?.knownRootIds?.has(id));
+      queue.push({ id, mtimeMs, priority: 'seed', isKnown, uncached: !isKnown });
     }
   }
 
+  const olderKnownSet = new Set(olderKnownEntries.map(entry => entry.id));
   let cacheSkipped = ownedSurface.skippedCount ?? 0;
   let backedOffCount = 0;
   const uncachedDisk = [];
   for (const candidate of ownedSurface.candidates) {
-    if (queuedIds.has(candidate.id)) continue;
+    if (queuedIds.has(candidate.id) || olderKnownSet.has(candidate.id)) continue;
     if (state?.subagentIds.has(candidate.id)) { cacheSkipped++; continue; }
     if (hasFreshNegativeCache(state?.archivedCache, candidate.id, candidate.mtimeMs, now)) { cacheSkipped++; continue; }
     if (hasFreshNegativeCache(state?.notFoundCache, candidate.id, candidate.mtimeMs, now)) { cacheSkipped++; continue; }
@@ -1251,26 +1349,40 @@ async function scanDiskBackedConversations({
       backedOffCount++;
       continue;
     }
+    if (state?.knownRootIds?.size >= stopTarget && hasFreshOlderRootCache(state?.olderRootCache, candidate.id, candidate.mtimeMs)) {
+      cacheSkipped++;
+      continue;
+    }
     uncachedDisk.push(candidate);
   }
 
   // 3. Always probe a small newest-first slice so brand-new roots are not hidden by known roots,
-  //    then queue remaining uncached disk candidates up to MAX_DISK_PROBE_IDS.
+  //    then queue any remaining older known roots and uncached disk candidates behind mustCheckCount.
   const freshHeadCount = Math.min(FRESH_NEW_ROOT_PROBE, uncachedDisk.length);
   let addedUncachedCount = 0;
   for (let i = 0; i < freshHeadCount && queue.length < remainingProbeCap; i++) {
     const candidate = uncachedDisk[i];
     if (queuedIds.has(candidate.id)) continue;
     queuedIds.add(candidate.id);
-    queue.push({ ...candidate, priority: 'fresh' });
+    queue.push({ ...candidate, priority: 'fresh', isKnown: false, uncached: true });
     addedUncachedCount++;
   }
   const mustCheckCount = queue.length;
+  let unqueuedKnownCount = 0;
+  for (const entry of olderKnownEntries) {
+    if (queuedIds.has(entry.id)) continue;
+    if (queue.length >= remainingProbeCap) {
+      unqueuedKnownCount++;
+      continue;
+    }
+    queuedIds.add(entry.id);
+    queue.push({ id: entry.id, mtimeMs: entry.mtimeMs, priority: 'scan', isKnown: true, uncached: false });
+  }
   for (let i = freshHeadCount; i < uncachedDisk.length && queue.length < remainingProbeCap; i++) {
     const candidate = uncachedDisk[i];
     if (queuedIds.has(candidate.id)) continue;
     queuedIds.add(candidate.id);
-    queue.push({ ...candidate, priority: 'scan' });
+    queue.push({ ...candidate, priority: 'scan', isKnown: false, uncached: true });
     addedUncachedCount++;
   }
 
@@ -1367,7 +1479,7 @@ async function scanDiskBackedConversations({
         }
         if (error?.reason === 'route_unverified') {
           timeouts++;
-          if (item.priority !== 'known' && typeof item.mtimeMs === 'number') {
+          if (!item.isKnown && item.priority !== 'known' && typeof item.mtimeMs === 'number') {
             recordNegativeCache(state?.timeoutBackoffCache, item.id, item.mtimeMs, performance.now(), MAX_TIMEOUT_BACKOFF);
           }
           if (performance.now() >= softStopAt) {
@@ -1400,14 +1512,22 @@ async function scanDiskBackedConversations({
   throwIfStopped(signal);
 
   const sorted = sortDiskScanRoots(roots);
-  const hasMoreUncached = nextIndex < queue.length || uncachedDisk.length > addedUncachedCount || backedOffCount > 0;
-  const partial = sorted.length < stopTarget && (hitTimeLimit || timeouts > 0 || hasMoreUncached);
+  let hasRemainingUncachedInQueue = false;
+  for (let i = nextIndex; i < queue.length; i++) {
+    if (queue[i].uncached) {
+      hasRemainingUncachedInQueue = true;
+      break;
+    }
+  }
+  const hasProbeableUncached = hasRemainingUncachedInQueue || uncachedDisk.length > addedUncachedCount;
+  const hasUncheckedKnown = nextIndex < queue.length || unqueuedKnownCount > 0;
+  const partial = sorted.length < stopTarget && (hitTimeLimit || timeouts > 0 || hasProbeableUncached || hasUncheckedKnown || backedOffCount > 0);
   const freshSnap = state?.snapshotIfFresh(SNAPSHOT_TTL_MS);
   if (sorted.length === 0 && partial) {
     if (freshSnap) {
       return {
         owned: true,
-        metrics: { scanned: scannedCount, skipped: skippedCount, cacheHit: true, partial: true, hasMoreUncached: true },
+        metrics: { scanned: scannedCount, skipped: skippedCount, cacheHit: true, partial: true, hasMoreUncached: hasProbeableUncached },
         result: { conversations: freshSnap.slice(0, limit), warnings: [ANTIGRAVITY_STALE_LIST_WARNING] },
       };
     }
@@ -1421,7 +1541,7 @@ async function scanDiskBackedConversations({
   }
   return {
     owned: true,
-    metrics: { scanned: scannedCount, skipped: skippedCount, cacheHit: cacheSkipped > 0, partial, hasMoreUncached },
+    metrics: { scanned: scannedCount, skipped: skippedCount, cacheHit: cacheSkipped > 0, partial, hasMoreUncached: hasProbeableUncached },
     result: { conversations: sorted.slice(0, limit), warnings },
   };
 }
@@ -1442,6 +1562,10 @@ export async function backfillAntigravityDiskIndex({
   throwIfStopped(signal);
   const boundDir = listState?.boundConversationsDir;
   if (!boundDir) return { scanned: 0, remaining: 0, backedOff: false };
+  if (listState.backfillBackedOffUntil > performance.now() && listState.timeoutBackoffCache?.size > 0) {
+    return { scanned: 0, remaining: 0, backedOff: true };
+  }
+  listState.backfillBackedOffUntil = 0;
   const shouldSkipBeforeStat = id => {
     if (
       Boolean(attemptedIds?.has(id)) ||
@@ -1453,7 +1577,8 @@ export async function backfillAntigravityDiskIndex({
     const now = performance.now();
     return (
       hasFreshCacheTime(listState.archivedCache, id, now, NEGATIVE_CACHE_TTL_MS) ||
-      hasFreshCacheTime(listState.notFoundCache, id, now, NEGATIVE_CACHE_TTL_MS)
+      hasFreshCacheTime(listState.notFoundCache, id, now, NEGATIVE_CACHE_TTL_MS) ||
+      hasFreshCacheTime(listState.timeoutBackoffCache, id, now, TIMEOUT_BACKOFF_TTL_MS)
     );
   };
   const { candidates } = await scanDirCandidateIdsAsync(boundDir, platform, {
@@ -1471,6 +1596,7 @@ export async function backfillAntigravityDiskIndex({
     if (hasFreshNegativeCache(listState.archivedCache, candidate.id, candidate.mtimeMs, now)) continue;
     if (hasFreshNegativeCache(listState.notFoundCache, candidate.id, candidate.mtimeMs, now)) continue;
     if (hasFreshNegativeCache(listState.timeoutBackoffCache, candidate.id, candidate.mtimeMs, now, TIMEOUT_BACKOFF_TTL_MS)) continue;
+    if (hasFreshOlderRootCache(listState.olderRootCache, candidate.id, candidate.mtimeMs)) continue;
     uncached.push(candidate);
   }
   if (uncached.length === 0) return { scanned: 0, remaining: 0, backedOff: false };
@@ -1487,7 +1613,14 @@ export async function backfillAntigravityDiskIndex({
     if (waitForIdle) await waitForIdle(signal);
     throwIfStopped(signal);
     const item = batch[i];
-    if (attemptedIds?.has(item.id) || listState.knownRootIds.has(item.id) || listState.subagentIds.has(item.id)) continue;
+    if (
+      attemptedIds?.has(item.id) ||
+      listState.knownRootIds.has(item.id) ||
+      listState.subagentIds.has(item.id) ||
+      hasFreshOlderRootCache(listState.olderRootCache, item.id, item.mtimeMs)
+    ) {
+      continue;
+    }
     attemptedIds?.add(item.id);
     scanned++;
     try {
@@ -1519,8 +1652,10 @@ export async function backfillAntigravityDiskIndex({
         }
       } else if (error?.reason === 'route_unverified') {
         consecutiveTimeouts++;
-        recordNegativeCache(listState.timeoutBackoffCache, item.id, item.mtimeMs, performance.now(), MAX_TIMEOUT_BACKOFF);
+        const nowTimeout = performance.now();
+        recordNegativeCache(listState.timeoutBackoffCache, item.id, item.mtimeMs, nowTimeout, MAX_TIMEOUT_BACKOFF);
         if (consecutiveTimeouts >= timeoutCap) {
+          listState.backfillBackedOffUntil = nowTimeout + TIMEOUT_BACKOFF_TTL_MS;
           return { scanned, remaining: 0, backedOff: true };
         }
       } else if (isCancelledError(error) || error?.code === 'BRIDGE_DEADLINE') {
@@ -2313,6 +2448,9 @@ export async function sendAntigravityMessageDirect({
   env = process.env,
   signal,
   execFileImpl = execFile,
+  spawnImpl = spawn,
+  cliTimeoutMs = SEND_RPC_TIMEOUT_MS,
+  platform = process.platform,
   diagSpan: outerSpan,
   diagComp = 'antigravity',
   targetStatus,
@@ -2376,6 +2514,11 @@ export async function sendAntigravityMessageDirect({
 
     beforeWrite(signal);
     const startedAt = performance.now();
+    const effectiveCliTimeout = Number.isFinite(cliTimeoutMs) && cliTimeoutMs > 0
+      ? Math.min(SEND_RPC_TIMEOUT_MS, cliTimeoutMs)
+      : SEND_RPC_TIMEOUT_MS;
+    const waitMs = Math.max(1, Math.min(effectiveCliTimeout, remainingMs(signal)));
+    span.annotate({ budget_ms: Math.round(waitMs) });
 
     const annotateCliResult = ({ error, stdout = '', stderr = '', combined, wrote, detail, killedOverride }) => {
       const stdoutText = typeof stdout === 'string' ? stdout : Buffer.isBuffer(stdout) ? stdout.toString('utf8') : '';
@@ -2412,16 +2555,21 @@ export async function sendAntigravityMessageDirect({
     return new Promise((resolve, reject) => {
       let settled = false;
       let child;
+      let cliTimer = null;
       const finish = (error, value) => {
         if (settled) return;
         settled = true;
+        if (cliTimer) {
+          clearTimeout(cliTimer);
+          cliTimer = null;
+        }
         signal?.removeEventListener('abort', onAbort);
         if (error) reject(error);
         else resolve(value);
       };
 
       const onAbort = () => {
-        try { child?.kill?.(); } catch { /* best-effort kill */ }
+        terminateChild(child, { platform, spawnImpl });
         const deadline = signal?.reason?.code === 'BRIDGE_DEADLINE';
         const elapsedText = formatElapsedSeconds(performance.now() - startedAt);
         span.annotate({
@@ -2436,6 +2584,27 @@ export async function sendAntigravityMessageDirect({
       };
 
       signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+
+      cliTimer = setTimeout(() => {
+        if (settled) return;
+        terminateChild(child, { platform, spawnImpl });
+        const elapsedText = formatElapsedSeconds(performance.now() - startedAt);
+        span.annotate({
+          wrote: true,
+          killed: true,
+          detail: 'cli_timeout',
+        });
+        finish(failure(
+          `The Antigravity CLI send reached its time limit after ${elapsedText}${statusNote}; delivery is unconfirmed.`,
+          'delivery_unconfirmed',
+          { deliveryUnknown: true },
+        ));
+      }, waitMs);
+      cliTimer.unref?.();
 
       try {
         child = execFileImpl(
@@ -2458,6 +2627,21 @@ export async function sendAntigravityMessageDirect({
               if (preSpawn) {
                 annotateCliResult({ error, stdout, stderr, wrote: false, detail: 'cli_spawn_error' });
                 return finish(preSpawn);
+              }
+              if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+                annotateCliResult({
+                  error,
+                  stdout,
+                  stderr,
+                  wrote: true,
+                  killedOverride: true,
+                  detail: 'cli_killed',
+                });
+                return finish(failure(
+                  `Antigravity CLI send output exceeded the buffer limit after ${elapsedText}${statusNote}; delivery is unconfirmed.`,
+                  'delivery_unconfirmed',
+                  { deliveryUnknown: true },
+                ));
               }
               if (signal?.aborted || isCancelledError(error) || error.killed || error.signal) {
                 const deadline = signal?.reason?.code === 'BRIDGE_DEADLINE' || error.code === 'BRIDGE_DEADLINE' || error.code === 'ETIMEDOUT';
@@ -2546,6 +2730,12 @@ export async function sendAntigravityMessageDirect({
           detail: 'cli_spawn_error',
         });
         return finish(classifySpawnError(spawnError) ?? failure(`Antigravity send could not be started${errCode ? ` (${errCode})` : ''}.`, 'route_unavailable', { deliveryUnknown: false }));
+      }
+      if (!settled) {
+        try {
+          child?.stdin?.on?.('error', () => {});
+          child?.stdin?.end?.();
+        } catch { /* best-effort stdin close */ }
       }
     });
   };

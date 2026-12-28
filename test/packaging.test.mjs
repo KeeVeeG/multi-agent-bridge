@@ -1029,3 +1029,190 @@ test('R7 Item 4: syncManifests pre-validates compatibility/native before writing
     assert.equal(synced.manifest.name, PLUGIN_NAME);
   }
 });
+
+test('R9 C10 P2-3: syncManifests writes atomically via sibling .tmp- files, retries Windows sharing locks, and rechecks assertGeneratedTarget on retry', t => {
+  // 1. Atomic write via sibling .tmp- with flag 'wx' + renameSync; transient Windows EBUSY retries and leaves no .tmp- siblings.
+  {
+    const { source } = copySource(t);
+    const manifestPath = path.join(source, 'plugin.json');
+    const bumped = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    bumped.version = '9.9.1';
+    fs.writeFileSync(manifestPath, json(bumped));
+
+    const pkgPath = path.join(source, 'package.json');
+    const nativePkgPath = path.join(source, 'compatibility/native/package.json');
+    const origWrite = fs.writeFileSync;
+    const origRename = fs.renameSync;
+    const directWrites = [];
+    const tmpFlags = [];
+    let renameFaults = 0;
+
+    t.mock.method(fs, 'writeFileSync', (file, data, opts) => {
+      const target = path.resolve(String(file));
+      if (target === path.resolve(pkgPath) || target === path.resolve(nativePkgPath)) {
+        directWrites.push(target);
+      }
+      if (String(file).includes('.tmp-')) {
+        tmpFlags.push(opts?.flag);
+      }
+      return origWrite(file, data, opts);
+    });
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (process.platform === 'win32' && renameFaults === 0 && path.resolve(String(to)) === path.resolve(pkgPath)) {
+        renameFaults++;
+        throw Object.assign(new Error('transient package.json rename EBUSY'), { code: 'EBUSY' });
+      }
+      return origRename(from, to);
+    });
+
+    const synced = syncManifests(source);
+    assert.equal(synced.manifest.version, '9.9.1');
+    assert.deepEqual(directWrites, [], 'syncManifests must not overwrite targets directly via writeFileSync');
+    assert.ok(tmpFlags.length >= 3 && tmpFlags.every(flag => flag === 'wx'), 'atomic staging must use flag wx');
+    if (process.platform === 'win32') assert.equal(renameFaults, 1);
+    assert.equal(fs.readdirSync(source).some(name => name.includes('.tmp-')), false, 'no .tmp- files may remain in source');
+    assert.equal(fs.readdirSync(path.join(source, 'compatibility/native')).some(name => name.includes('.tmp-')), false);
+  }
+
+  // 2. If target is replaced with a hard link right before renameSync (or during a retry), writeAtomicWithRetry refuses and cleans up .tmp-.
+  {
+    const { directory, source } = copySource(t);
+    const unrelated = path.join(directory, 'unrelated-atomic-target');
+    fs.writeFileSync(unrelated, 'do-not-overwrite');
+    const pkgPath = path.join(source, 'package.json');
+    const origWrite = fs.writeFileSync;
+    let swapped = false;
+
+    t.mock.method(fs, 'writeFileSync', (file, data, opts) => {
+      const result = origWrite(file, data, opts);
+      if (!swapped && path.basename(String(file)).startsWith('package.json.tmp-')) {
+        swapped = true;
+        fs.unlinkSync(pkgPath);
+        fs.linkSync(unrelated, pkgPath);
+      }
+      return result;
+    });
+
+    assert.throws(() => syncManifests(source), /linked/);
+    assert.equal(swapped, true);
+    assert.equal(fs.readFileSync(unrelated, 'utf8'), 'do-not-overwrite');
+    assert.equal(fs.readdirSync(source).some(name => name.includes('.tmp-')), false, 'failed atomic write must unlink sibling .tmp- file');
+  }
+});
+
+test('R9 C10 P2-2: buildPackages checks lstatSync(temp).isSymbolicLink() before realpathSync(temp) and does not mask build error on cleanup EBUSY', t => {
+  // 1. Swapped symlink at .package-* throws Unsafe package cleanup target BEFORE realpathSync(temp) is called.
+  {
+    const { directory, source } = copySource(t);
+    const outputDir = path.join(directory, 'output');
+    const origLstat = fs.lstatSync;
+    const origRealpath = fs.realpathSync;
+    const realpathTargets = [];
+    let sawTempLstat = false;
+
+    t.mock.method(fs, 'lstatSync', (file, opts) => {
+      const res = origLstat(file, opts);
+      if (res && path.basename(String(file)).startsWith('.package-') && path.resolve(path.dirname(String(file))) === path.resolve(outputDir)) {
+        sawTempLstat = true;
+        return new Proxy(res, {
+          get(obj, prop) {
+            if (prop === 'isSymbolicLink') return () => true;
+            const val = obj[prop];
+            return typeof val === 'function' ? val.bind(obj) : val;
+          },
+        });
+      }
+      return res;
+    });
+    t.mock.method(fs, 'realpathSync', (file, opts) => {
+      realpathTargets.push(String(file));
+      return origRealpath(file, opts);
+    });
+
+    assert.throws(() => buildPackages({ sourceRoot: source, outputDir }), /Unsafe package cleanup target/);
+    assert.equal(sawTempLstat, true);
+    assert.equal(
+      realpathTargets.some(target => path.basename(target).startsWith('.package-')),
+      false,
+      'realpathSync must not be called on a symbolic link temp cleanup target',
+    );
+  }
+
+  // 2. Cleanup rmSync EBUSY after a build failure does not mask the original build error.
+  {
+    const { directory, source } = copySource(t);
+    const outputDir = path.join(directory, 'output-fail');
+    const origRename = fs.renameSync;
+    const origRm = fs.rmSync;
+    let rmThrew = false;
+
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (path.basename(String(to)) === 'SHA256SUMS') {
+        throw Object.assign(new Error('original package publish EIO'), { code: 'EIO' });
+      }
+      return origRename(from, to);
+    });
+    t.mock.method(fs, 'rmSync', (target, opts) => {
+      if (path.basename(String(target)).startsWith('.package-')) {
+        rmThrew = true;
+        throw Object.assign(new Error('cleanup EBUSY must not mask build error'), { code: 'EBUSY' });
+      }
+      return origRm(target, opts);
+    });
+
+    assert.throws(
+      () => buildPackages({ sourceRoot: source, outputDir }),
+      err => err?.code === 'EIO' && err.message === 'original package publish EIO',
+    );
+    assert.equal(rmThrew, true);
+  }
+});
+
+test('R9 C10 P1-4 & P2-5: CI integration jobs serialize with --test-concurrency=1 and scripts/test.mjs tolerates temp home cleanup EBUSY with higher retries', t => {
+  // 1. Verify .github/workflows/test.yml runs both multi-process integration jobs with --test-concurrency=1.
+  const workflow = fs.readFileSync(path.join(root, '.github/workflows/test.yml'), 'utf8');
+  assert.match(workflow, /node --test --test-concurrency=1 test\/integration\/opencode-bridge\.mjs test\/integration\/antigravity-bridge\.mjs test\/integration\/real-world-scenarios\.mjs/);
+  assert.match(workflow, /node --test --test-concurrency=1 test\/integration\/claude-inbox\.mjs test\/integration\/claude-mod-queue\.mjs/);
+
+  // 2. Execute scripts/test.mjs in a tiny isolated fixture where fs.rmSync throws EBUSY on the temp home:
+  //    must pass { maxRetries: 15, retryDelay: 200 }, log a warning to stderr, and keep exit code 0.
+  const dir = fixture(t);
+  const miniRoot = path.join(dir, 'mini-repo');
+  const tmpBase = path.join(dir, 'tmp');
+  fs.mkdirSync(path.join(miniRoot, 'scripts'), { recursive: true });
+  fs.mkdirSync(path.join(miniRoot, 'lib'), { recursive: true });
+  fs.mkdirSync(path.join(miniRoot, 'test'), { recursive: true });
+  fs.mkdirSync(tmpBase, { recursive: true });
+  fs.copyFileSync(path.join(root, 'scripts/test.mjs'), path.join(miniRoot, 'scripts/test.mjs'));
+  fs.copyFileSync(path.join(root, 'lib/node-debug.mjs'), path.join(miniRoot, 'lib/node-debug.mjs'));
+  fs.copyFileSync(path.join(root, 'test/fixture-env.mjs'), path.join(miniRoot, 'test/fixture-env.mjs'));
+  fs.writeFileSync(path.join(miniRoot, 'test/smoke.test.mjs'), "import test from 'node:test';\ntest('smoke', () => {});\n");
+
+  const recordPath = path.join(dir, 'rm-record.json');
+  const hookPath = path.join(dir, 'rm-hook.mjs');
+  fs.writeFileSync(hookPath, [
+    "import fs from 'node:fs';",
+    "import path from 'node:path';",
+    'const origRm = fs.rmSync;',
+    'fs.rmSync = (target, opts) => {',
+    "  if (path.basename(String(target)).startsWith('multi-agent-bridge-tests-')) {",
+    `    fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify({ target: String(target), opts }));`,
+    "    throw Object.assign(new Error('simulated temp home lock'), { code: 'EBUSY' });",
+    '  }',
+    '  return origRm(target, opts);',
+    '};',
+  ].join('\n'));
+
+  const env = { ...isolatedEnv(dir), TMPDIR: tmpBase, TEMP: tmpBase, TMP: tmpBase };
+  const result = spawnSync(process.execPath, ['--import', pathToFileURL(hookPath).href, path.join(miniRoot, 'scripts/test.mjs')], {
+    cwd: miniRoot,
+    env,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(result.status, 0, `scripts/test.mjs must keep exit code 0 when temp cleanup fails; stderr=${result.stderr}`);
+  assert.match(result.stderr, /Warning: could not remove temporary test home.*EBUSY/);
+  const recorded = JSON.parse(fs.readFileSync(recordPath, 'utf8'));
+  assert.equal(recorded.opts?.maxRetries, 15);
+  assert.equal(recorded.opts?.retryDelay, 200);
+});

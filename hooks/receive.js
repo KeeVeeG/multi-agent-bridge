@@ -96,13 +96,13 @@ function renewWhileSubmitting($, run) {
     timer = $.clock.after(RENEW_MS, () => {
       renewing = (run.server && !run.stopped ? callInbox($, run, { action: "renew" }) : Promise.resolve())
         .catch(() => { /* The next renewal or poll tries again. */ })
-        .then(() => { if (timer) arm(); });
+        .then(() => { if (timer && !run.stopped && run.server) arm(); else timer = null; });
       return renewing;
     });
   };
   arm();
   return async () => {
-    timer.cancel();
+    timer?.cancel();
     timer = null;
     await renewing; // Keep this run's MCP calls in order.
   };
@@ -177,9 +177,10 @@ function schedule($, run, state, delay) {
   run.timer = $.clock.after(delay, async () => {
     let wait = RETRY_MS;
     try { wait = await receive($, run, state); }
-    catch {
-      if (run.legacyClaim) await closeInbox($, run);
-      else run.reconnect = true;
+    catch (error) {
+      if (run.legacyClaim || (run.disposition && ["invalid_argument", "delivery_unconfirmed", "access_denied"].includes(error?.reason))) {
+        await closeInbox($, run);
+      } else run.reconnect = true;
     }
     schedule($, run, state, wait);
   });

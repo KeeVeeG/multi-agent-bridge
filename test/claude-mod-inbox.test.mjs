@@ -6,9 +6,10 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
+import { CallDeadlineError, deadlineOf, startCall } from '../lib/call-time.mjs';
 import { createClaudeModInbox, sendToClaudeMod } from '../lib/providers/claude/mod-inbox.mjs';
 import { claudeModReceiver } from '../lib/providers/claude/mod-receiver.mjs';
+import { withStateLockAsync } from '../lib/state-lock.mjs';
 
 function fixture(t) {
   const stateDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-mod-')));
@@ -926,5 +927,250 @@ test('R8 [C5 P2-1]: sendToClaudeMod rounds tight deadlines up with Math.ceil and
     } finally {
       call.dispose();
     }
+  }
+});
+
+test('R9 [C5 P1-1]: sender finishing upload after shutdown signal aborts never receives a false 202 Accepted', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+  assert.equal((await f.send({ message: 'head' })).status, 'queued');
+
+  let releaseVerify, verifyEntered;
+  const inVerify = new Promise(resolve => { verifyEntered = resolve; });
+  const uploading = f.send({
+    message: 'late-uploader',
+    verify: () => {
+      verifyEntered();
+      return new Promise(resolve => { releaseVerify = resolve; });
+    },
+  });
+  await inVerify;
+
+  let forwardEntered, releaseForward;
+  const inForward = new Promise(resolve => { forwardEntered = resolve; });
+  const shutdown = new AbortController();
+  const forwarded = [];
+  const closing = inbox.close({
+    signal: shutdown.signal,
+    forward: async item => {
+      forwarded.push(item.text);
+      forwardEntered();
+      await new Promise(resolve => { releaseForward = resolve; });
+    },
+  });
+
+  await inForward;
+  // Abort shutdown while forward() is still pending (closing === true, closed === false),
+  // then allow the already-admitted sender to finish uploading its body.
+  shutdown.abort();
+  releaseVerify();
+  await assert.rejects(uploading, error => error.reason === 'delivery_unconfirmed' && error.deliveryUnknown === true);
+  releaseForward();
+  await closing;
+  assert.deepEqual(forwarded, ['head']);
+  assert.equal(inbox.hasPending(), false);
+});
+
+test('R9 [C5 P1-2]: close() retries transient Windows sharing errors on unlinkSync and ignores ENOENT', async t => {
+  // 1. Transient sharing errors on unlinkSync retry and succeed on Windows.
+  if (process.platform === 'win32') {
+    const f = fixture(t), inbox = f.open();
+    await inbox.ready();
+    assert.equal(fs.existsSync(f.registration), true);
+    const origUnlink = fs.unlinkSync;
+    let attempts = 0;
+    const mock = t.mock.method(fs, 'unlinkSync', (file, ...rest) => {
+      if (file === f.registration && attempts++ < 2) {
+        const code = attempts === 1 ? 'EPERM' : 'EBUSY';
+        throw Object.assign(new Error(`transient unlink ${code}`), { code });
+      }
+      return origUnlink.call(fs, file, ...rest);
+    });
+    try {
+      await inbox.close();
+      assert.equal(attempts, 3, 'close() must retry transient Windows sharing errors on unlinkSync');
+      assert.equal(fs.existsSync(f.registration), false);
+    } finally {
+      mock.mock.restore();
+    }
+  }
+
+  // 2. ENOENT on unlinkSync inside close() is ignored cleanly.
+  {
+    const f = fixture(t), inbox = f.open();
+    await inbox.ready();
+    const origUnlink = fs.unlinkSync;
+    let sawEnoent = false;
+    const mock = t.mock.method(fs, 'unlinkSync', (file, ...rest) => {
+      if (file === f.registration) {
+        origUnlink.call(fs, file, ...rest);
+        sawEnoent = true;
+        throw Object.assign(new Error('already removed'), { code: 'ENOENT' });
+      }
+      return origUnlink.call(fs, file, ...rest);
+    });
+    try {
+      await inbox.close();
+      assert.equal(sawEnoent, true);
+      assert.equal(fs.existsSync(f.registration), false);
+    } finally {
+      mock.mock.restore();
+    }
+  }
+});
+
+test('R9 [C5 P1-3 & C9 P1-4]: close() aborts in-flight yieldPrevious/startup, skips unlink lock when unpublished or aborted, and take() races ready() against signal', async t => {
+  const f = fixture(t);
+  const dir = path.dirname(f.registration);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+
+  // Stand up a silent TLS-PSK prior listener that accepts /yield and never replies.
+  const priorGen = randomUUID();
+  const key = Buffer.from(f.endpoint.token, 'hex');
+  const windowHeader = Buffer.from(JSON.stringify([
+    f.endpoint.pid, f.endpoint.sessionId, f.endpoint.procStart, f.endpoint.pidDomain,
+  ])).toString('base64url');
+  const silentSockets = new Set();
+  let yieldHits = 0;
+  let onYieldHit;
+  const silentServer = https.createServer({
+    minVersion: 'TLSv1.2',
+    maxVersion: 'TLSv1.2',
+    ciphers: 'PSK-AES128-GCM-SHA256',
+    pskCallback: (_socket, id) => (id === priorGen ? key : null),
+  }, () => {
+    yieldHits++;
+    onYieldHit?.();
+  });
+  silentServer.on('connection', sock => {
+    silentSockets.add(sock);
+    sock.once('close', () => silentSockets.delete(sock));
+  });
+  await new Promise(resolve => silentServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const sock of silentSockets) sock.destroy();
+    silentServer.close();
+  });
+  fs.writeFileSync(f.registration, JSON.stringify({
+    pid: f.endpoint.pid,
+    owner: process.pid,
+    window: windowHeader,
+    generation: priorGen,
+    port: silentServer.address().port,
+  }));
+
+  // 1. take({ signal }) cancelled while ready() is blocked in yieldPrevious rejects immediately without blocking 5s,
+  //    and close() aborts startAbort immediately and skips unlink lock because published === false.
+  {
+    const inbox = f.open();
+    const hitYield = new Promise(resolve => { onYieldHit = resolve; });
+    const takeAc = new AbortController();
+    const taking = inbox.take({ signal: takeAc.signal });
+    await hitYield;
+
+    const t0 = performance.now();
+    takeAc.abort();
+    await assert.rejects(taking, { code: 'ABORT_ERR' });
+    assert.ok(performance.now() - t0 < 1500, 'cancelled take() must not block on yieldPrevious');
+
+    // Hold state.lock while calling close() to prove close() skips unlink lock when !published and aborts yieldPrevious promptly.
+    let releaseLock;
+    let lockAcquired;
+    const locked = new Promise(resolve => { lockAcquired = resolve; });
+    const lockHolder = withStateLockAsync(dir, async () => {
+      lockAcquired();
+      await new Promise(resolve => { releaseLock = resolve; });
+    });
+    await locked;
+    try {
+      const c0 = performance.now();
+      await inbox.close();
+      assert.ok(performance.now() - c0 < 1500, 'close() must abort yieldPrevious and skip unlink lock when unpublished');
+    } finally {
+      releaseLock();
+      await lockHolder;
+    }
+    assert.ok(yieldHits >= 1);
+  }
+
+  // 2. close({ signal }) with an aborted signal (or signal aborting during contended lock) skips/aborts unlink lock immediately.
+  {
+    // Replace silent server registration cleanly by removing it first.
+    fs.unlinkSync(f.registration);
+    const inbox = f.open();
+    await inbox.ready();
+    let releaseLock, lockAcquired;
+    const locked = new Promise(resolve => { lockAcquired = resolve; });
+    const lockHolder = withStateLockAsync(dir, async () => {
+      lockAcquired();
+      await new Promise(resolve => { releaseLock = resolve; });
+    });
+    await locked;
+    try {
+      const ac = new AbortController();
+      const c0 = performance.now();
+      const closing = inbox.close({ signal: ac.signal });
+      setTimeout(() => ac.abort(), 50);
+      await closing;
+      assert.ok(performance.now() - c0 < 1500, 'close({ signal }) must abort unlink lock wait immediately when signal aborts');
+    } finally {
+      releaseLock();
+      await lockHolder;
+    }
+  }
+});
+
+test('R9 [C5 P1-4]: sendToClaudeMod passes a linked verifySignal preserving deadline and immediately aborts it on transport drop or timeout', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+
+  // 1. Finite deadline is preserved on verifySignal, and timeoutMs aborts verifySignal without aborting caller signal.
+  {
+    const call = startCall({ deadlineMs: 10_000 });
+    let capturedSignal;
+    try {
+      await assert.rejects(
+        f.send({
+          signal: call.signal,
+          timeoutMs: 250,
+          verify: verifySignal => {
+            capturedSignal = verifySignal;
+            return new Promise(() => {});
+          },
+        }),
+        error => error.reason === 'target_unverified' && !error.deliveryUnknown,
+      );
+      assert.ok(capturedSignal, 'verify() must receive per-attempt verifySignal');
+      assert.equal(deadlineOf(capturedSignal), deadlineOf(call.signal), 'verifySignal must preserve finite call deadline');
+      assert.equal(capturedSignal.aborted, true, 'verifySignal must be aborted immediately when sendToClaudeMod finishes early');
+      assert.equal(call.signal.aborted, false, 'outer call signal must remain untouched by per-attempt timeout');
+    } finally {
+      call.dispose();
+    }
+  }
+
+  // 2. Without deadline, verifySignal has no deadline and still aborts immediately on transport drop mid-verify.
+  {
+    const outer = new AbortController();
+    let capturedSignal;
+    let entered;
+    const inVerify = new Promise(resolve => { entered = resolve; });
+    const sending = f.send({
+      signal: outer.signal,
+      verify: verifySignal => {
+        capturedSignal = verifySignal;
+        entered();
+        return new Promise(() => {});
+      },
+    });
+    await inVerify;
+    assert.equal(deadlineOf(capturedSignal), undefined);
+    assert.equal(capturedSignal.aborted, false);
+    // Drop the server while verify() is still pending.
+    const rejected = assert.rejects(sending, error => error.reason === 'target_unverified' && !error.deliveryUnknown);
+    await inbox.close();
+    await rejected;
+    assert.equal(capturedSignal.aborted, true, 'verifySignal must abort immediately when mod transport drops mid-verify');
+    assert.equal(outer.signal.aborted, false);
   }
 });

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { FrameDecoder, MAX_MESSAGE_BYTES, encodeClose, encodePong, encodeText, readFrameLength, upgradeRequest } from '../lib/providers/codex/ws-jsonrpc.mjs';
+import { FrameBuffer, FrameDecoder, MAX_FRAGMENTS, MAX_MESSAGE_BYTES, encodeClose, encodePong, encodeText, readFrameLength, upgradeRequest } from '../lib/providers/codex/ws-jsonrpc.mjs';
 
 const UPGRADED = 'HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n';
 
@@ -217,4 +217,64 @@ test('R8 C3-P2-4: 2-byte invalid headers with extended length indicators fail im
   min64[1] = 127;
   min64.writeBigUInt64BE(65536n, 2);
   assert.deepEqual(readFrameLength(min64, 'too large'), { length: 65536, offset: 10 });
+});
+
+test('R9 C4-P1-4 & C4-P2-4: MAX_FRAGMENTS caps fragmentation and FrameBuffer bounds/releases scratch storage', () => {
+  assert.equal(MAX_FRAGMENTS, 4096);
+  const isProto = pattern => err => err.reason === 'protocol_incompatible' && pattern.test(err.message);
+
+  // 1. Exactly MAX_FRAGMENTS total frames (1 text + MAX_FRAGMENTS - 2 empty continuations + 1 final) succeeds.
+  const atLimit = new FrameDecoder({ upgraded: true });
+  const parts = [serverFrame(1, 'a', { fin: false })];
+  for (let i = 1; i < MAX_FRAGMENTS - 1; i++) parts.push(serverFrame(0, '', { fin: false }));
+  parts.push(serverFrame(0, 'z', { fin: true }));
+  assert.deepEqual(atLimit.push(Buffer.concat(parts)), [{ type: 'text', text: 'az' }]);
+
+  // 2. Exceeding MAX_FRAGMENTS rejects immediately on the (MAX_FRAGMENTS + 1)th frame header (even 0-byte continuation).
+  const overLimit = new FrameDecoder({ upgraded: true });
+  const prefix = [serverFrame(1, 'a', { fin: false })];
+  for (let i = 1; i < MAX_FRAGMENTS; i++) prefix.push(serverFrame(0, '', { fin: false }));
+  assert.deepEqual(overLimit.push(Buffer.concat(prefix)), []);
+  assert.throws(() => overLimit.push(Buffer.from([0x80, 0x00])), isProto(/fragment/i));
+
+  // 3. FrameDecoder.reset() clears partial state and scratch buffers.
+  overLimit.reset();
+  assert.deepEqual(overLimit.push(serverFrame(1, 'fresh')), [{ type: 'text', text: 'fresh' }]);
+
+  // 4. FrameBuffer releases >64 KiB scratch when !pending.length, caps doubling growth at MAX_MESSAGE_BYTES + 65536, and supports reset().
+  const fb = new FrameBuffer();
+  const big1 = Buffer.alloc(100_000, 0x41);
+  const big2 = Buffer.alloc(100_000, 0x42);
+  const combined = fb.append(big1, big2);
+  assert.equal(combined.length, 200_000);
+  assert.ok(combined.buffer.byteLength >= 200_000);
+  // Idle append (!pending.length) releases >64 KiB backing storage.
+  const idleChunk = Buffer.from('tiny');
+  assert.equal(fb.append(Buffer.alloc(0), idleChunk), idleChunk);
+  const smallCombined = fb.append(Buffer.from('ab'), Buffer.from('cd'));
+  assert.equal(smallCombined.toString(), 'abcd');
+  assert.notEqual(smallCombined.buffer, combined.buffer, 'expected >64 KiB scratch buffer to be released');
+  assert.ok(smallCombined.buffer.byteLength <= 65536, `expected fresh small backing buffer; got ${smallCombined.buffer.byteLength}`);
+
+  // Growth cap: appending across >half MAX_MESSAGE_BYTES caps allocation at MAX_MESSAGE_BYTES + 65536 (not 2x).
+  const capBuf = new FrameBuffer();
+  const fiveMiB = Buffer.alloc(5 * 1024 * 1024, 0x61);
+  const oneMiB = Buffer.alloc(1024 * 1024, 0x62);
+  const grown = capBuf.append(fiveMiB, oneMiB);
+  assert.equal(grown.length, 6 * 1024 * 1024);
+  assert.ok(grown.buffer.byteLength <= MAX_MESSAGE_BYTES + 65536, `expected growth capped at MAX_MESSAGE_BYTES + 65536, got ${grown.buffer.byteLength}`);
+
+  // Exact allocation when size > MAX_MESSAGE_BYTES + 65536.
+  const hugeA = Buffer.alloc(MAX_MESSAGE_BYTES + 40_000, 0x63);
+  const hugeB = Buffer.alloc(40_000, 0x64);
+  const exact = capBuf.append(hugeA, hugeB);
+  assert.equal(exact.length, MAX_MESSAGE_BYTES + 80_000);
+  assert.equal(exact.buffer.byteLength, MAX_MESSAGE_BYTES + 80_000);
+
+  // reset() drops retained scratch immediately.
+  capBuf.reset();
+  const afterReset = capBuf.append(Buffer.from('x'), Buffer.from('y'));
+  assert.equal(afterReset.toString(), 'xy');
+  assert.notEqual(afterReset.buffer, exact.buffer, 'expected reset() to drop huge backing buffer');
+  assert.ok(afterReset.buffer.byteLength <= 65536, `expected small buffer after reset(); got ${afterReset.buffer.byteLength}`);
 });

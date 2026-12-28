@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import { isUtf8 } from 'node:buffer';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainModule } from '../lib/entry-point.mjs';
+import { waitForSharingRetry } from '../lib/state-files.mjs';
 import { validateSshHostAlias } from '../lib/providers/codex/ssh.mjs';
 import { validateLoopbackUrl } from '../lib/providers/opencode/service.mjs';
 
@@ -511,6 +513,33 @@ function validateNativeDeploymentTargets(source, expectedNames = NATIVE_RUNTIME_
   return destination;
 }
 
+function writeAtomicWithRetry(target, data) {
+  const temporary = `${target}.tmp-${randomUUID()}`;
+  let existedBefore = false;
+  try {
+    try {
+      fs.writeFileSync(temporary, data, { flag: 'wx' });
+    } catch (error) {
+      if (error.code === 'EEXIST') existedBefore = true;
+      throw error;
+    }
+    const until = performance.now() + 1000;
+    for (;;) {
+      try {
+        assertGeneratedTarget(target);
+        fs.renameSync(temporary, target);
+        return;
+      } catch (error) {
+        if (!waitForSharingRetry(error, until)) throw error;
+      }
+    }
+  } finally {
+    if (!existedBefore) {
+      try { fs.unlinkSync(temporary); } catch {}
+    }
+  }
+}
+
 function syncNativeDeployment(bundle) {
   const expected = nativeBundleEntries(bundle);
   const destination = validateNativeDeploymentTargets(bundle.source, expected.map(entry => entry.name));
@@ -518,7 +547,7 @@ function syncNativeDeployment(bundle) {
     const target = path.join(destination, entry.name);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     assertGeneratedTarget(target);
-    fs.writeFileSync(target, entry.data);
+    writeAtomicWithRetry(target, entry.data);
   }
 }
 
@@ -558,11 +587,11 @@ export function syncManifests(sourceRoot = root) {
   for (const [relative, value] of Object.entries(files)) {
     const target = path.join(bundle.source, relative);
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, json(value));
+    writeAtomicWithRetry(target, json(value));
   }
   // The mirror is generated from the package metadata this pass writes, so one sync after a version bump aligns it.
   const packageJson = { ...bundle.packageJson, name: PACKAGE_NAME, version: bundle.manifest.version };
-  fs.writeFileSync(path.join(bundle.source, 'package.json'), json(packageJson));
+  writeAtomicWithRetry(path.join(bundle.source, 'package.json'), json(packageJson));
   if (!bundle.native) syncNativeDeployment({ ...bundle, packageJson });
   return checkManifests(bundle.source);
 }

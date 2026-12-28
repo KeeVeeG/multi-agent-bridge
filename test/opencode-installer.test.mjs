@@ -2471,3 +2471,149 @@ test('R8 C10 P1-2 & P1-3: legacy 1-line v2 OpenCode backup holding LEGACY_V2_RET
     assert.equal(fs.existsSync(legacyBackupClean), false, 'clean legacy v2 OpenCode backup without extra files may still be pruned');
   }
 });
+
+test('R9 C10 P1-2 & P1-3: OpenCode undoSkill/undoConfig retry unlink/rmdir + preserve backup marker on rmdir failure, and snapshotDirectory retries cleanup rmSync', async t => {
+  const hookFs = (methodName, wrap) => {
+    const original = fs[methodName];
+    fs[methodName] = wrap(original);
+    const restore = () => { fs[methodName] = original; };
+    t.after(restore);
+    return restore;
+  };
+
+  // 1. undoSkill and undoConfig retry transient EBUSY on unlinkSync(skillPath/configPath), marker unlink, and backupDir rmdir.
+  {
+    const { homeDir } = installerFixture(t);
+    const prepared = prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: {},
+      codex: false,
+      claude: false,
+      opencode: true,
+      log() {},
+      liveUpgrade: { enabled: true, fileTimeoutMs: 500 },
+    });
+    const skillPath = prepared.opencodeSkillPath;
+    const configPath = prepared.opencodeConfigPath;
+    const configBackupDir = path.join(path.dirname(configPath), '.multi-agent-bridge-backups');
+    const configMarkerPath = path.join(configBackupDir, '.bridge-installed');
+    let skillUnlinkAttempts = 0;
+    let configUnlinkAttempts = 0;
+    let markerUnlinkAttempts = 0;
+    let backupDirRmdirAttempts = 0;
+
+    const unhookUnlink = hookFs('unlinkSync', original => target => {
+      const resolved = path.resolve(String(target));
+      if (resolved === path.resolve(skillPath)) {
+        skillUnlinkAttempts++;
+        if (skillUnlinkAttempts === 1) throw Object.assign(new Error('transient skill unlink EBUSY'), { code: 'EBUSY' });
+      } else if (resolved === path.resolve(configPath)) {
+        configUnlinkAttempts++;
+        if (configUnlinkAttempts === 1) throw Object.assign(new Error('transient config unlink EBUSY'), { code: 'EBUSY' });
+      } else if (resolved === path.resolve(configMarkerPath)) {
+        markerUnlinkAttempts++;
+        if (markerUnlinkAttempts === 1) throw Object.assign(new Error('transient config backup marker unlink EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+    const unhookRmdir = hookFs('rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(configBackupDir)) {
+        backupDirRmdirAttempts++;
+        if (backupDirRmdirAttempts === 1) throw Object.assign(new Error('transient config backup rmdir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+
+    prepared.undo();
+    unhookUnlink();
+    unhookRmdir();
+
+    assert.equal(skillUnlinkAttempts, 2);
+    assert.equal(configUnlinkAttempts, 2);
+    assert.equal(markerUnlinkAttempts, 2);
+    assert.equal(backupDirRmdirAttempts, 2);
+    assert.equal(fs.existsSync(skillPath), false);
+    assert.equal(fs.existsSync(configPath), false);
+    assert.equal(fs.existsSync(configBackupDir), false);
+  }
+
+  // 2. Persistent EBUSY on rmdirSync(configBackupDir) recreates ownership marker so subsequent --opencode install succeeds.
+  {
+    const { homeDir } = installerFixture(t);
+    const prepared = prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: {},
+      codex: false,
+      claude: false,
+      opencode: true,
+      log() {},
+      liveUpgrade: { enabled: true, fileTimeoutMs: 60 },
+    });
+    const configBackupDir = path.join(path.dirname(prepared.opencodeConfigPath), '.multi-agent-bridge-backups');
+    const configMarkerPath = path.join(configBackupDir, '.bridge-installed');
+    const unhookRmdir = hookFs('rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(configBackupDir)) {
+        throw Object.assign(new Error('persistent config backup rmdir EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+    assert.throws(() => prepared.undo(), err => err?.code === 'EBUSY');
+    unhookRmdir();
+
+    assert.equal(fs.readFileSync(configMarkerPath, 'utf8'), 'multi-agent-bridge installer v2\n');
+    const reinstalled = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('no cli'); } });
+    assert.equal(fs.existsSync(reinstalled.opencodeConfigPath), true);
+  }
+
+  // 3. Failed snapshotDirectory in OpenCode live in-place upgrade retries transient EBUSY on failure-path rmSync.
+  {
+    const { homeDir } = installerFixture(t);
+    const first = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('no cli'); } });
+    const ocConfigDir = first.opencodeConfigDir;
+    const ocDestination = first.opencodeDestination;
+
+    let rmAttempts = 0;
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination)) {
+        throw Object.assign(new Error('forced in-place upgrade'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookCopy = hookFs('copyFileSync', original => (src, dst, mode) => {
+      if (String(dst).includes(`.${PLUGIN_NAME}.backup-`) && path.basename(String(dst)) === 'README.md') {
+        throw Object.assign(new Error('simulated snapshot fatal EIO'), { code: 'EIO' });
+      }
+      return original(src, dst, mode);
+    });
+    const unhookRm = hookFs('rmSync', original => (target, opts) => {
+      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        rmAttempts++;
+        if (rmAttempts === 1) throw Object.assign(new Error('transient snapshot cleanup rmSync EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target, opts);
+    });
+
+    await assert.rejects(
+      main(['--opencode'], {
+        homeDir,
+        env: {},
+        log() {},
+        execute() { assert.fail('no cli'); },
+        liveUpgrade: { enabled: true, dirTimeoutMs: 25, fileTimeoutMs: 1000 },
+      }),
+      /File operation failed \(EIO\)/,
+    );
+    unhookRename();
+    unhookCopy();
+    unhookRm();
+
+    assert.equal(rmAttempts, 2, 'snapshotDirectory failure-path rmSync must retry transient EBUSY');
+    assert.deepEqual(
+      fs.readdirSync(ocConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.backup-`)),
+      [],
+      'failed snapshot backup dir must be removed after retry',
+    );
+  }
+});

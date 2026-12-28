@@ -46,6 +46,7 @@ class WindowsProcessHelper {
     this.queue = [];
     this.active = null;
     this.idleTimer = null;
+    this.pumpDeferred = false;
   }
 
   query(pid, signal, { killOnAbort = true } = {}) {
@@ -94,8 +95,12 @@ class WindowsProcessHelper {
       }
     }
     this.settle(job, abortError(job.signal));
-    if (killedActive) queueMicrotask(() => this.pump());
-    else this.pump();
+    if (killedActive || !this.child) {
+      if (!this.pumpDeferred) {
+        this.pumpDeferred = true;
+        queueMicrotask(() => { this.pumpDeferred = false; this.pump(); });
+      }
+    } else this.pump();
   }
 
   start() {

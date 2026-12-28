@@ -567,3 +567,78 @@ test('R7#4: settle, release, and abandon renew the 40 s inbox lease alongside wa
     }
   }
 });
+
+test('R9 [C9 P1-4]: cancelled take while inbox ready() is blocked in yieldPrevious releases current.taking immediately', async t => {
+  const https = (await import('node:https')).default;
+  const stateDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-mod-recv-r9-')));
+  const liveEndpoint = {
+    pid: process.pid,
+    sessionId: randomUUID(),
+    procStart: '12345',
+    pidDomain: 'local',
+    entrypoint: 'cli',
+    socketPath: '/private/inbox',
+    token: randomBytes(16).toString('hex'),
+  };
+  const inboxDir = path.join(stateDir, 'claude-mod-inbox');
+  fs.mkdirSync(inboxDir, { recursive: true, mode: 0o700 });
+  const priorGen = randomUUID();
+  const key = Buffer.from(liveEndpoint.token, 'hex');
+  const windowHeader = Buffer.from(JSON.stringify([
+    liveEndpoint.pid, liveEndpoint.sessionId, liveEndpoint.procStart, liveEndpoint.pidDomain,
+  ])).toString('base64url');
+  let onYield;
+  let releaseYield;
+  const yieldHit = new Promise(resolve => { onYield = resolve; });
+  const sockets = new Set();
+  const priorServer = https.createServer({
+    minVersion: 'TLSv1.2',
+    maxVersion: 'TLSv1.2',
+    ciphers: 'PSK-AES128-GCM-SHA256',
+    pskCallback: (_sock, id) => (id === priorGen ? key : null),
+  }, (_req, res) => {
+    onYield();
+    releaseYield = () => { res.writeHead(204, { 'Content-Length': 0, Connection: 'close' }); res.end(); };
+  });
+  priorServer.on('connection', s => { sockets.add(s); s.once('close', () => sockets.delete(s)); });
+  await new Promise(resolve => priorServer.listen(0, '127.0.0.1', resolve));
+  fs.writeFileSync(path.join(inboxDir, `${liveEndpoint.pid}.json`), JSON.stringify({
+    pid: liveEndpoint.pid,
+    owner: process.pid,
+    window: windowHeader,
+    generation: priorGen,
+    port: priorServer.address().port,
+  }));
+
+  const inbox = createClaudeModInbox(stateDir, liveEndpoint);
+  const receiver = claudeModReceiver({
+    resolve: async () => liveEndpoint,
+    open: () => inbox,
+  });
+  const callArgs = { action: 'take', instance: randomUUID(), session_id: liveEndpoint.sessionId };
+  const baseCtx = { callerSessionId: liveEndpoint.sessionId, metadata: { 'claudecode/toolUseId': 'toolu_plugin_test' } };
+  try {
+    const ac1 = new AbortController();
+    const firstTake = receiver.call(callArgs, { ...baseCtx, signal: ac1.signal });
+    await yieldHit;
+    const t0 = performance.now();
+    ac1.abort();
+    await assert.rejects(firstTake, { code: 'ABORT_ERR' });
+    assert.ok(performance.now() - t0 < 1500, 'cancelled take must immediately unwind current.taking');
+
+    // Now let the prior server yield; a follow-up take must NOT hit target_busy!
+    releaseYield();
+    const ac2 = new AbortController();
+    const secondTake = receiver.call(callArgs, { ...baseCtx, signal: ac2.signal });
+    await inbox.ready();
+    assert.equal((await sendToClaudeMod({ stateDir, endpoint: liveEndpoint, message: 'after cancel', verify: async () => {} })).status, 'queued');
+    const claimed = await secondTake;
+    assert.equal(claimed.text, 'after cancel');
+  } finally {
+    await receiver.close();
+    await inbox.close();
+    for (const s of sockets) s.destroy();
+    priorServer.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

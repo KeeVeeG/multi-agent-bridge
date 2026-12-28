@@ -89,6 +89,13 @@ export async function runAntigravityHostSidecar({
 } = {}) {
   const logError = createStderrWriter(stderr);
   const exitOnStdinClose = argv.includes('--exit-on-stdin-close');
+  const ignoreStdinError = () => {};
+  let stdinErrorGuardAttached = false;
+  const attachStdinErrorGuard = () => {
+    if (!exitOnStdinClose || stdinErrorGuardAttached || !stdin) return;
+    stdinErrorGuardAttached = true;
+    stdin.on?.('error', ignoreStdinError);
+  };
   try {
     if (hasUnsafeNodeDebug(env)) {
       logError.write(`Antigravity bridge host did not start: ${UNSAFE_NODE_DEBUG_ADVICE}\n`);
@@ -179,6 +186,7 @@ export async function runAntigravityHostSidecar({
     process.on('SIGTERM', onStartupSigterm);
     startupListenersAttached = true;
     if (exitOnStdinClose) {
+      attachStdinErrorGuard();
       if (stdin.destroyed || stdin.readableEnded) {
         abortStartup('stdin_eof');
       } else {
@@ -358,6 +366,8 @@ export async function runAntigravityHostSidecar({
           stdin.off('end', onStdinClose);
           stdin.off('close', onStdinClose);
           stdin.off('error', onStdinClose);
+          stdin?.pause?.();
+          stdin?.unref?.();
         }
         diagEvent({
           comp: 'ag_host',
@@ -445,6 +455,13 @@ export async function runAntigravityHostSidecar({
     if (exitOnStdinClose) {
       stdin?.pause?.();
       stdin?.unref?.();
+      if (stdinErrorGuardAttached) {
+        stdinErrorGuardAttached = false;
+        const detachStdinGuard = setImmediate(() => {
+          stdin?.off?.('error', ignoreStdinError);
+        });
+        detachStdinGuard.unref?.();
+      }
     }
     logError.dispose();
   }
@@ -453,6 +470,7 @@ export async function runAntigravityHostSidecar({
 if (isMainModule(import.meta.url)) {
   releaseOwnCwd(import.meta.url);
   process.stderr.on('error', () => {});
+  process.stdin?.on?.('error', () => {});
   try {
     process.exitCode = await runAntigravityHostSidecar();
   } finally {

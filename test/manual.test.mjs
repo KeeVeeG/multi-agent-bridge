@@ -1675,3 +1675,191 @@ test('R8 C8-P1-2: doManualSend read-only fallback reconciles proven primary fail
     assert.equal(userFrames(f.claude).length, 0);
   });
 });
+
+test('R9 C8-P1-2: doManualSend rethrows deadline/abort errors and blocks non-submitted shadow replay when primary read fails', windowsOnly, async t => {
+  const fault = code => Object.assign(new Error(`Simulated ${code}`), { code });
+  const seedShadow = (f, shadow) => {
+    const route = { from: { kind: 'codex', id: f.owner }, to: { kind: 'claude', id: f.args.session_id } };
+    const fp = hash(JSON.stringify({ direction: 'to_claude', message: f.args.message, route }));
+    const now = Date.now();
+    fs.mkdirSync(path.dirname(f.ledgerFile), { recursive: true });
+    fs.writeFileSync(f.ledgerFile, JSON.stringify({
+      schemaVersion: 1,
+      owner_thread_id: f.owner,
+      records: {
+        [recordKey(f.args)]: {
+          message_id: f.args.message_id,
+          session_id: f.args.session_id,
+          fingerprint: fp,
+          manual: true,
+          notice_status: 'pending',
+          notice_attempted: false,
+          notice_retryable: false,
+          sender_pid: 2_147_483_647,
+          writer_id: randomUUID(),
+          attempt_id: randomUUID(),
+          createdAt: now,
+          updatedAt: now,
+          ...shadow,
+        },
+      },
+    }, null, 2) + '\n');
+  };
+
+  // 1. Aborted / deadline-expired signal during updateManualEntry must rethrow (never return read-only shadow replay).
+  await t.test('rethrows AbortError and CallDeadlineError even when shadow exists', async sub => {
+    const f = await setup(sub);
+    seedShadow(f, { send_status: 'submitted', notice_status: 'submitted', notice_attempted: true });
+    const lockDir = path.dirname(f.ledgerFile);
+
+    // Abort mid-lock attempt
+    const ac = new AbortController();
+    const origLink = fs.linkSync;
+    sub.mock.method(fs, 'linkSync', (src, dst) => {
+      if (path.dirname(dst) === lockDir) {
+        ac.abort();
+        throw fault('EEXIST');
+      }
+      return origLink(src, dst);
+    });
+    await assert.rejects(
+      manualSend(f.args, { ...f.context, signal: ac.signal }),
+      { name: 'AbortError' },
+    );
+    fs.linkSync.mock.restore();
+
+    // Deadline expiry mid-lock attempt
+    const call = startCall({ deadlineMs: 50 });
+    sub.after(() => call.dispose());
+    sub.mock.method(fs, 'linkSync', (src, dst) => {
+      if (path.dirname(dst) === lockDir) {
+        throw Object.assign(new Error('deadline hit'), { code: 'BRIDGE_DEADLINE', reason: 'deadline' });
+      }
+      return origLink(src, dst);
+    });
+    await assert.rejects(
+      manualSend(f.args, { ...f.context, signal: call.signal }),
+      { code: 'BRIDGE_DEADLINE' },
+    );
+    assert.equal(userFrames(f.claude).length, 0);
+  });
+
+  // 2. When primary read fails AND manual write fails, non-submitted shadows must NOT replay or set prePrimaryInterrupted.
+  await t.test('blocks non-submitted shadow replay when primary ledger is unreadable, but allows submitted shadow replay', async sub => {
+    for (const [label, shadow] of [
+      ['interrupted pre-primary sending shadow', { send_status: 'sending' }],
+      ['failed shadow', { send_status: 'failed', send_reason: 'target_unavailable' }],
+      ['uncertain shadow', { send_status: 'uncertain' }],
+    ]) {
+      const f = await setup(sub);
+      seedShadow(f, shadow);
+      const primarySession = createSession({ stateDir: f.stateDir, threadId: f.owner, cwd: f.cwd });
+      fs.writeFileSync(primarySession.stateFile, '{corrupt primary json');
+      const lockDir = path.dirname(f.ledgerFile);
+      const origLink = fs.linkSync;
+      const mock = sub.mock.method(fs, 'linkSync', (src, dst) => {
+        if (path.dirname(dst) === lockDir) throw fault('EROFS');
+        return origLink(src, dst);
+      });
+
+      await assert.rejects(
+        manualSend(f.args, f.context),
+        { reason: 'state_unavailable' },
+        `${label}: must rethrow state_unavailable instead of returning stale non-submitted shadow`,
+      );
+      await assert.rejects(
+        manualSend({ ...f.args, retry_failed: true }, f.context),
+        { reason: 'state_unavailable' },
+        `${label} (retry_failed): must rethrow state_unavailable`,
+      );
+      mock.mock.restore();
+      assert.equal(userFrames(f.claude).length, 0);
+    }
+
+    // Submitted shadow IS still safe to replay read-only when primary ledger is unreadable.
+    const fSubmitted = await setup(sub);
+    seedShadow(fSubmitted, { send_status: 'submitted', notice_status: 'submitted', notice_attempted: true });
+    const primarySession = createSession({ stateDir: fSubmitted.stateDir, threadId: fSubmitted.owner, cwd: fSubmitted.cwd });
+    fs.writeFileSync(primarySession.stateFile, '{corrupt primary json');
+    const lockDir = path.dirname(fSubmitted.ledgerFile);
+    const origLink = fs.linkSync;
+    sub.mock.method(fs, 'linkSync', (src, dst) => {
+      if (path.dirname(dst) === lockDir) throw fault('EROFS');
+      return origLink(src, dst);
+    });
+    const replay = await manualSend(fSubmitted.args, fSubmitted.context);
+    assert.equal(replay.delivery.status, 'submitted');
+    assert.equal(replay.notice_status, 'submitted');
+    assert.equal(userFrames(fSubmitted.claude).length, 0);
+  });
+});
+
+test('R9 C8-P1-3: settle() treats a concurrent submitted replay that claimed the notice as durable in both try and catch read-back paths', windowsOnly, async t => {
+  for (const mode of ['try', 'catch']) {
+    await t.test(`concurrent replay reconciled and claimed notice before settle (${mode} path)`, async sub => {
+      const f = await setup(sub);
+      const args = { ...f.args, message_id: `r9-c8-p1-3-${mode}-${randomUUID()}` };
+      const lockDir = path.dirname(f.ledgerFile);
+      const primaryDir = path.join(f.stateDir, hash(f.owner));
+      let primaryFinished = false;
+      let injectedReplay = false;
+      let replayDone;
+      const origRename = fs.renameSync;
+      const origLink = fs.linkSync;
+
+      // Detect when primary send commits 'submitted', then race a concurrent manualSend replay
+      // right before the original call's settle() acquires the manual lock.
+      sub.mock.method(fs, 'renameSync', (src, dst) => {
+        const res = origRename(src, dst);
+        if (path.dirname(dst) === primaryDir && path.basename(dst) === 'state.json') {
+          try {
+            const st = JSON.parse(fs.readFileSync(dst, 'utf8'));
+            if (Object.values(st.messages || {}).some(m => m.id === args.message_id && m.status === 'submitted')) {
+              primaryFinished = true;
+            }
+          } catch {}
+        }
+        return res;
+      });
+
+      // Intercept the manual ledger lock right after primary finished (when original call starts settle()).
+      // Rewrite disk to simulate a concurrent manualSend replay having reconciled send_status='submitted'
+      // and claimed/submitted the owner notice under a newer attempt_id.
+      sub.mock.method(fs, 'linkSync', (src, dst) => {
+        if (primaryFinished && !injectedReplay && path.dirname(dst) === lockDir) {
+          injectedReplay = true;
+          const ledger = JSON.parse(fs.readFileSync(f.ledgerFile, 'utf8'));
+          const entry = ledger.records[recordKey(args)];
+          assert.equal(entry.send_status, 'sending');
+          entry.send_status = 'submitted';
+          entry.notice_status = 'submitted';
+          entry.notice_attempted = true;
+          entry.attempt_id = randomUUID();
+          entry.updatedAt = Date.now();
+          fs.writeFileSync(f.ledgerFile, JSON.stringify(ledger, null, 2) + '\n');
+          replayDone = true;
+          if (mode === 'catch') {
+            throw Object.assign(new Error('Simulated lock EROFS after concurrent commit'), { code: 'EROFS' });
+          }
+        }
+        return origLink(src, dst);
+      });
+
+      const result = await manualSend(args, f.context);
+      sub.mock.restoreAll();
+      assert.equal(replayDone, true, 'must have simulated concurrent replay commit before settle');
+      assert.equal(result.delivery.status, 'submitted');
+      assert.notEqual(result.outcome.reason, 'settlement_failed', 'must not falsely report settlement_failed');
+      assert.equal(result.outcome.delivered, true);
+      assert.equal(result.notice_status, 'submitted');
+      assert.notEqual(result.notice_outcome?.reason, 'state_unavailable', 'must not falsely report state_unavailable');
+      assert.equal(userFrames(f.claude).length, 1);
+      assert.equal(f.notices.length, 0, 'original call must not repeat owner notice already claimed by concurrent replay');
+      assert.equal(
+        [...manualTesting.receipts.values()].some(r => r.id === args.message_id),
+        false,
+        'superseded receipt must be deleted cleanly',
+      );
+    });
+  }
+});

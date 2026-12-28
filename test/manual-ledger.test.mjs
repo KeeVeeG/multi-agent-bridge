@@ -764,18 +764,25 @@ test('R7-6: readersForSnapshot uses a lazy retry budget after slow cold I/O > 1 
       fs.writeFileSync(file, asJson({ schemaVersion: 1, owner_thread_id: f.paths.threadId, record: r }));
       return file;
     });
-    const staleSecond = `${files[1]}.stale`;
-    fs.writeFileSync(staleSecond, fs.readFileSync(files[1], 'utf8') + '   \n');
+    const staleByFile = new Map(files.map(file => {
+      const stale = `${file}.stale`;
+      fs.writeFileSync(stale, fs.readFileSync(file, 'utf8') + '   \n');
+      return [path.resolve(file), stale];
+    }));
+    const fileSet = new Set(staleByFile.keys());
 
     let fakeNow = 0;
     t.mock.method(performance, 'now', () => fakeNow);
     const origOpen = fs.openSync;
     const origLstat = fs.lstatSync;
+    let firstFile = null;
     let firstOpened = false;
     let injectedMismatch = false;
     t.mock.method(fs, 'openSync', (target, ...args) => {
       const fd = origOpen(target, ...args);
-      if (target === files[0] && !firstOpened) {
+      const resolved = typeof target === 'string' ? path.resolve(target) : null;
+      if (resolved && fileSet.has(resolved) && !firstOpened) {
+        firstFile = resolved;
         firstOpened = true;
         // Simulate > 1 s of healthy cold I/O before any contention occurs.
         fakeNow = 1500;
@@ -783,10 +790,11 @@ test('R7-6: readersForSnapshot uses a lazy retry budget after slow cold I/O > 1 
       return fd;
     });
     t.mock.method(fs, 'lstatSync', (target, opts) => {
-      // On the second file, inject one pre-open stat mismatch AFTER fakeNow >= 1500.
-      if (target === files[1] && firstOpened && !injectedMismatch) {
+      // On any other overflow file, inject one pre-open stat mismatch AFTER fakeNow >= 1500.
+      const resolved = typeof target === 'string' ? path.resolve(target) : null;
+      if (resolved && fileSet.has(resolved) && resolved !== firstFile && firstOpened && !injectedMismatch) {
         injectedMismatch = true;
-        return origLstat(staleSecond, opts);
+        return origLstat(staleByFile.get(resolved), opts);
       }
       return origLstat(target, opts);
     });
@@ -800,7 +808,9 @@ test('R7-6: readersForSnapshot uses a lazy retry budget after slow cold I/O > 1 
     assert.equal(injectedMismatch, true);
     assert.deepEqual(result.map(r => r.message_id).sort(), ['lazy-1', 'lazy-2']);
     t.mock.restoreAll();
-    if (fs.existsSync(staleSecond)) fs.unlinkSync(staleSecond);
+    for (const stale of staleByFile.values()) {
+      if (fs.existsSync(stale)) fs.unlinkSync(stale);
+    }
   }
 
   // 2. Async visitManualRecords / readManualRecords({ ..., signal }) uses fs.promises.opendir, retries asynchronously without Atomics.wait,

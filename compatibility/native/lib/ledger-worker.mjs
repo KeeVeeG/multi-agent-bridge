@@ -33,15 +33,27 @@ async function run({ id, method, args, stop, until }) {
     if (stop && Atomics.load(stop, 0)) throw cancelledError();
   };
   // Dispatch to this worker required a successful size probe in the parent.
-  const io = { load, observed: true, index(messages) {
-    if (cached?.value.messages !== messages) return store.messageIndex(messages);
-    return cached.index ??= store.messageIndex(messages);
-  }, lock: (_, fn) => fn(), async save(file, value, options) {
-    cached = undefined;
-    await saveJson(file, value, { ...options, check });
-    try { cached = { file, stamp: stamp(file), value }; }
-    catch { cached = undefined; }
-  } };
+  const mutates = method === 'record' || method === 'finish';
+  let mutating = false;
+  const io = {
+    load(session) {
+      const value = load(session);
+      if (mutates) mutating = true;
+      return value;
+    },
+    observed: true,
+    index(messages) {
+      if (cached?.value.messages !== messages) return store.messageIndex(messages);
+      return cached.index ??= store.messageIndex(messages);
+    },
+    lock: (_, fn) => fn(),
+    async save(file, value, options) {
+      cached = undefined;
+      await saveJson(file, value, { ...options, check });
+      try { cached = { file, stamp: stamp(file), value }; }
+      catch { cached = undefined; }
+    },
+  };
   try {
     check();
     let value;
@@ -55,8 +67,10 @@ async function run({ id, method, args, stop, until }) {
     } else throw new Error('Unknown saved-record operation.');
     parentPort.postMessage({ id, value });
   } catch (e) {
-    cached = undefined;
     const isStorageError = Boolean(e?.syscall) || ['EROFS', 'ENOSPC', 'EDQUOT'].includes(e?.code);
+    if ((mutating && e?.reason !== 'id_conflict') || isStorageError || e?.reason === 'state_unavailable') {
+      cached = undefined;
+    }
     const reason = e?.reason ?? (isStorageError ? 'state_unavailable' : undefined);
     parentPort.postMessage({ id, error: {
       message: e?.syscall ? 'Bridge storage could not be read or saved. Check space and permissions and run bridge_doctor.' : e?.message,

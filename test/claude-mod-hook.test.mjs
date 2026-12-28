@@ -427,3 +427,161 @@ test('a clear during a poll cannot deliver into the newly loaded chat', async ()
   assert.equal(replacement.session_id, 'second');
   assert.notEqual(replacement.instance, old.instance);
 });
+
+test('R9 [C9 P1-1]: definitive claim refusal during disposition closes inbox and rotates instance instead of livelocking', async () => {
+  for (const refusalReason of ['invalid_argument', 'delivery_unconfirmed', 'access_denied']) {
+    // Wire MCP isError response so callInbox extracts error.reason just like production.
+    const hooks = new Map(), timers = [], calls = [], prompts = [];
+    let phase = 0;
+    const $ = {
+      plugin: { name: 'multi-agent-bridge' },
+      session: { id: async () => 'sess-1' },
+      env: { get: async () => 'cli' },
+      settings: { read: async () => undefined },
+      clock: {
+        after(ms, callback) {
+          const timer = { ms, callback, cancelled: false, cancel() { this.cancelled = true; } };
+          timers.push(timer);
+          return timer;
+        },
+      },
+      mcp: {
+        connect: async () => ({ isConnected: true, server: 'own-bridge' }),
+        call: async (_server, _tool, args) => {
+          calls.push(args);
+          if (args.action === 'take') {
+            if (phase === 0) {
+              phase = 1;
+              return { structuredContent: { id: 'stuck', text: 'first prompt', recoverable: true, nativeHandoff: true } };
+            }
+            return { structuredContent: { id: 'recovered', text: 'second prompt', recoverable: true, nativeHandoff: true } };
+          }
+          if (args.action === 'settle' && args.id === 'stuck') {
+            return {
+              isError: true,
+              _meta: { 'multi-agent-bridge/outcome': { outcome: { reason: refusalReason } } },
+              content: [{ type: 'text', text: refusalReason }],
+            };
+          }
+          return { structuredContent: {} };
+        },
+      },
+      prompt: {
+        submit: async args => {
+          prompts.push(args);
+          return { text: args.text };
+        },
+      },
+    };
+    register((name, fn) => hooks.set(name, fn));
+    await hooks.get('session.start')($, { isInteractive: true, surface: null }, async () => ({}));
+    const tick = async () => {
+      const timer = timers.find(t => !t.cancelled);
+      assert.ok(timer, 'expected scheduled timer');
+      timer.cancel();
+      await timer.callback();
+    };
+
+    await tick(); // take -> submit -> settle throws refusalReason -> closeInbox(discard) -> rotates instance!
+    await tick(); // takes 'recovered' on new instance and settles cleanly!
+    assert.deepEqual(
+      calls.map(c => [c.action, c.id]),
+      [['take', undefined], ['settle', 'stuck'], ['discard', undefined], ['take', undefined], ['settle', 'recovered']],
+      `reason=${refusalReason} must close inbox and recover instead of retrying rejected settle forever`,
+    );
+    assert.notEqual(calls[3].instance, calls[0].instance, 'instance must rotate after closeInbox');
+    assert.deepEqual(prompts.map(p => p.text), ['first prompt', 'second prompt']);
+  }
+
+  // Transient error without a definitive reason still retries the exact disposition without closing inbox.
+  {
+    const hooks = new Map(), timers = [], calls = [], prompts = [];
+    let settleAttempts = 0;
+    const $ = {
+      plugin: { name: 'multi-agent-bridge' },
+      session: { id: async () => 'sess-2' },
+      env: { get: async () => 'cli' },
+      settings: { read: async () => undefined },
+      clock: {
+        after(ms, callback) {
+          const timer = { ms, callback, cancelled: false, cancel() { this.cancelled = true; } };
+          timers.push(timer);
+          return timer;
+        },
+      },
+      mcp: {
+        connect: async () => ({ isConnected: true, server: 'own-bridge' }),
+        call: async (_server, _tool, args) => {
+          calls.push(args);
+          if (args.action === 'take') return { structuredContent: { id: 'retry-me', text: 'once', recoverable: true, nativeHandoff: true } };
+          if (args.action === 'settle' && ++settleAttempts === 1) {
+            return {
+              isError: true,
+              _meta: { 'multi-agent-bridge/outcome': { outcome: { reason: 'caller_unverified' } } },
+              content: [{ type: 'text', text: 'transient' }],
+            };
+          }
+          return { structuredContent: {} };
+        },
+      },
+      prompt: {
+        submit: async args => {
+          prompts.push(args);
+          return { text: args.text };
+        },
+      },
+    };
+    register((name, fn) => hooks.set(name, fn));
+    await hooks.get('session.start')($, { isInteractive: true, surface: null }, async () => ({}));
+    const tick = async () => {
+      const timer = timers.find(t => !t.cancelled);
+      assert.ok(timer);
+      timer.cancel();
+      await timer.callback();
+    };
+    await tick();
+    await tick();
+    assert.deepEqual(calls.map(c => c.action), ['take', 'settle', 'settle']);
+    assert.equal(calls[2].instance, calls[0].instance);
+    assert.deepEqual(prompts.map(p => p.text), ['once']);
+  }
+});
+
+test('R9 [C9 P2-2]: renewWhileSubmitting never re-arms 8s renewal timers after stop() and cleans up safely when submit finishes', async () => {
+  const h = runtime();
+  let releaseSubmit, enterSubmit;
+  const entered = new Promise(resolve => { enterSubmit = resolve; });
+  h.submit = args => new Promise(resolve => {
+    releaseSubmit = () => resolve({ text: args.text });
+    enterSubmit();
+  });
+  h.dispatch = args => args.action === 'take'
+    ? { id: 'held-stop', text: 'long turn', recoverable: true, nativeHandoff: true }
+    : {};
+
+  await h.start();
+  const submitting = h.tick();
+  await entered;
+
+  // One 8s renewal timer is armed while prompt.submit is in flight.
+  const renewTimersBefore = h.timers.filter(t => t.ms === 8_000 && !t.cancelled);
+  assert.equal(renewTimersBefore.length, 1);
+
+  // Stop the run (session.end) while submit is still pending.
+  await h.emit('session.end', { sessionId: h.id });
+
+  // Fire the already-armed 8s renewal timer: must NOT call renew and must NOT re-arm another 8s timer!
+  renewTimersBefore[0].cancel();
+  await renewTimersBefore[0].callback();
+  assert.equal(h.calls.some(c => c.action === 'renew'), false, 'stopped run must not send renew');
+  assert.equal(
+    h.timers.filter(t => t.ms === 8_000 && !t.cancelled).length,
+    0,
+    'stopped run must never re-arm 8s renewal timer',
+  );
+
+  // When prompt.submit finally resolves, stopRenewing() calls timer?.cancel() safely without throwing TypeError.
+  releaseSubmit();
+  await submitting;
+  assert.ok(h.timers.every(t => t.cancelled), 'no active timers may remain after stopped submission unwinds');
+});

@@ -777,3 +777,110 @@ test('C9-P1-1: scripts/mcp.mjs avoids AbortSignal.any and classifies 5s initiali
     assert.equal(initFails.length, 0, 'clean shutdown abort must not log ag_host_init_failed');
   }
 });
+
+test('C9-P1-5: stop() pauses input and absorbs mid-shutdown stdin/stdout errors until antigravityHost.close() and receiver.close() finish', async t => {
+  const { withStateLockAsync } = await import('../lib/state-lock.mjs');
+
+  // 1. Mid-shutdown input & output error events while antigravityHost.close() is pending do not crash or abort cleanup,
+  //    and temporary error listeners are detached once shutdown settles.
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+
+    const client = server(t, undefined, {
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        MULTI_AGENT_BRIDGE_CLIENT: 'antigravity',
+        MULTI_AGENT_BRIDGE_LOG: 'off',
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42114',
+        ANTIGRAVITY_CSRF_TOKEN: 'c9-p1-5-mid-shutdown-token',
+        CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+      },
+    });
+    client.write(
+      request('init', 'initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'antigravity-client', version: '1' } }),
+      notification('notifications/initialized'),
+    );
+    const initReply = await client.response('init');
+    assert.ok(initReply?.result?.protocolVersion);
+    assert.equal(fs.existsSync(hostFile), true, 'Antigravity host must register antigravity-host.json on initialize');
+
+    // Hold the state lock so antigravityHost.close() pauses inside stop()'s async Promise.all window.
+    const lockHeld = deferred(), releaseLock = deferred();
+    const lockPromise = withStateLockAsync(fixture.stateDir, async () => {
+      lockHeld.resolve();
+      await releaseLock.promise;
+    });
+    t.after(async () => {
+      releaseLock.resolve();
+      await lockPromise;
+    });
+    await lockHeld.promise;
+
+    let finished = false;
+    client.done.then(() => { finished = true; });
+    client.input.end();
+    for (let i = 0; i < 6; i++) await turn();
+
+    assert.equal(finished, false, 'shutdown must still be awaiting antigravityHost.close()');
+    assert.equal(client.input.isPaused(), true, 'stop() must pause input during shutdown');
+    assert.doesNotThrow(() => client.input.emit('error', Object.assign(new Error('mid-shutdown stdin EPIPE'), { code: 'EPIPE' })));
+    assert.doesNotThrow(() => client.output.emit('error', Object.assign(new Error('mid-shutdown stdout EPIPE'), { code: 'EPIPE' })));
+
+    releaseLock.resolve();
+    await lockPromise;
+    await client.done;
+
+    assert.equal(finished, true);
+    assert.equal(fs.existsSync(hostFile), false, 'antigravityHost.close() must finish removing antigravity-host.json');
+    assert.equal(client.input.listenerCount('error'), 0, 'temporary input error listener must detach after shutdown');
+    assert.equal(client.output.listenerCount('error'), 0, 'temporary output error listener must detach after shutdown');
+  }
+
+  // 2. Destroying input with an error mid-shutdown preserves a once-listener when input.errored is set and finishes cleanup cleanly.
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+
+    const client = server(t, undefined, {
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        MULTI_AGENT_BRIDGE_CLIENT: 'antigravity',
+        MULTI_AGENT_BRIDGE_LOG: 'off',
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42115',
+        ANTIGRAVITY_CSRF_TOKEN: 'c9-p1-5-errored-input-token',
+        CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+      },
+    });
+    client.write(
+      request('init', 'initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'antigravity-client', version: '1' } }),
+      notification('notifications/initialized'),
+    );
+    await client.response('init');
+    assert.equal(fs.existsSync(hostFile), true);
+
+    const lockHeld = deferred(), releaseLock = deferred();
+    const lockPromise = withStateLockAsync(fixture.stateDir, async () => {
+      lockHeld.resolve();
+      await releaseLock.promise;
+    });
+    t.after(async () => {
+      releaseLock.resolve();
+      await lockPromise;
+    });
+    await lockHeld.promise;
+
+    client.input.end();
+    for (let i = 0; i < 6; i++) await turn();
+    // Destroy input with an error right as lock releases so input.errored is set during .finally().
+    client.input.destroy(Object.assign(new Error('late stdin reset'), { code: 'ECONNRESET' }));
+    releaseLock.resolve();
+    await lockPromise;
+    await client.done;
+    await turn();
+
+    assert.equal(fs.existsSync(hostFile), false, 'antigravityHost.close() must still complete cleanly');
+  }
+});

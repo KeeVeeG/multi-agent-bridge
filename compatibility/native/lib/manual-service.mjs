@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { codexIdentity, executeBridgeTool } from './bridge-service.mjs';
-import { beforeWrite, ensureCall, setCallPhase, throwIfStopped, waitForSettlement } from './call-time.mjs';
+import { beforeWrite, ensureCall, isCancelledError, setCallPhase, throwIfStopped, waitForSettlement } from './call-time.mjs';
 import { collaboratorNotice, quoted } from './peer-framing.mjs';
 import { sendToCodex } from './providers/codex/desktop.mjs';
 import { DEFAULT_PANEL_APP, getPeerProvider, PEER_PROVIDER_IDS } from './providers/index.mjs';
@@ -365,8 +365,19 @@ async function settle(paths, key, record, patch, signal) {
       if (receipts.get(record.attempt_id) === receipt) scheduleReceiptDrain();
     },
   );
+  const supersededSubmitted = saved => Boolean(
+    saved &&
+    saved.attempt_id !== record.attempt_id &&
+    saved.fingerprint === receipt.fingerprint &&
+    receipt.patch.send_status === 'submitted' &&
+    saved.send_status === 'submitted',
+  );
   try {
     const saved = await waitForSettlement(work, signal);
+    if (supersededSubmitted(saved)) {
+      deleteReceipt(record.attempt_id, receipt);
+      return { record: project(paths, saved), durable: true };
+    }
     if (saved && (saved.attempt_id !== record.attempt_id || receiptMatches(receipt, saved))) {
       deleteReceipt(record.attempt_id, receipt);
     } else {
@@ -377,7 +388,12 @@ async function settle(paths, key, record, patch, signal) {
     // A commit may have succeeded before lock cleanup failed. Trust a readable
     // receipt for this exact attempt; otherwise retain it for recovery.
     try {
-      if (receiptMatches(receipt, checked(readManualEntry(paths, key).record, key, paths))) {
+      const saved = checked(readManualEntry(paths, key).record, key, paths);
+      if (supersededSubmitted(saved)) {
+        deleteReceipt(record.attempt_id, receipt);
+        return { record: project(paths, saved), durable: true };
+      }
+      if (receiptMatches(receipt, saved)) {
         deleteReceipt(record.attempt_id, receipt);
         return { record: observed, durable: true };
       }
@@ -524,8 +540,13 @@ async function doManualSend(args, context, attempts) {
   const route = routeFor(identity.threadId, provider.id, recipientId);
   const fingerprint = fingerprintFor(provider.direction, route, args.message);
   const key = manualRecordKey(provider.id, recipientId, args.message_id);
-  let message, record, recovered, retainedPrimary;
-  const readPrimary = () => originalMessage(stateDir, route, args.message_id, signal, original => { message = validatePrimary(original, fingerprint, args.message); });
+  let message, record, recovered, retainedPrimary, primaryReadOk = false;
+  const readPrimary = async () => {
+    primaryReadOk = false;
+    const resolved = await originalMessage(stateDir, route, args.message_id, signal, original => { message = validatePrimary(original, fingerprint, args.message); });
+    primaryReadOk = true;
+    return resolved;
+  };
   setCallPhase(signal, 'reserve');
   try {
     record = await updateManualEntry(paths, key, async entry => {
@@ -545,6 +566,8 @@ async function doManualSend(args, context, attempts) {
     }, { signal, onOverflow: noOverflowNotice });
     if (recovered) receipts.delete(recovered);
   } catch (error) {
+    throwIfStopped(signal);
+    if (error?.code === 'BRIDGE_DEADLINE' || isCancelledError(error)) throw error;
     if (error.reason === 'id_conflict' || error.manualCapacity) throw error;
     if (error.outcome) {
       if (!message || error.outcome.reason !== 'settlement_failed' || error.outcome.delivered !== true) throw error;
@@ -553,9 +576,15 @@ async function doManualSend(args, context, attempts) {
     // A read-only replay can still answer a known result even if acquiring a
     // write lock or repairing the shadow was impossible. This branch never sends.
     // A validated primary row whose positive receipt is still unsaved stays unsettled (R3S02).
-    try { message ??= await readPrimary(); } catch (readError) {
-      if (readError.reason === 'id_conflict') throw readError;
-      if (message && readError.outcome?.reason === 'settlement_failed' && readError.outcome.delivered === true) retainedPrimary ??= readError.outcome;
+    if (!primaryReadOk && !retainedPrimary) {
+      try {
+        message = await readPrimary();
+      } catch (readError) {
+        throwIfStopped(signal);
+        if (readError?.code === 'BRIDGE_DEADLINE' || isCancelledError(readError)) throw readError;
+        if (readError.reason === 'id_conflict') throw readError;
+        if (message && readError.outcome?.reason === 'settlement_failed' && readError.outcome.delivered === true) retainedPrimary ??= readError.outcome;
+      }
     }
     let snapshot, visible, unsettled;
     try {
@@ -575,7 +604,7 @@ async function doManualSend(args, context, attempts) {
     const recoveredSnapshot = snapshot ? recoverReceipt(paths, snapshot) : undefined;
     const liveShadow = Boolean(recoveredSnapshot?.send_status === 'sending' && !interrupted(recoveredSnapshot));
     if (visible && !liveShadow && !visible.notice_attempted && visible.send_status !== 'submitted' &&
-        message?.status === 'failed' && REASONS[message.reason]?.delivered === false) {
+        primaryReadOk && message?.status === 'failed' && REASONS[message.reason]?.delivered === false) {
       Object.assign(visible, {
         send_status: 'failed',
         send_reason: message.reason,
@@ -583,6 +612,7 @@ async function doManualSend(args, context, attempts) {
       });
     }
     const prePrimaryInterrupted = Boolean(
+      primaryReadOk &&
       !message &&
       !recoveredSnapshot?.notice_attempted &&
       recoveredSnapshot?.send_status === 'sending' &&
@@ -594,7 +624,8 @@ async function doManualSend(args, context, attempts) {
       !visible.notice_attempted &&
       isRetryableFailedOutcome(visible.send_reason, visible.send_retry)
     ) || prePrimaryInterrupted;
-    if (visible && (visible.send_status !== 'sending' || !attempts.has(visible.attempt_id)) &&
+    const canReplay = primaryReadOk || Boolean(retainedPrimary) || visible?.send_status === 'submitted';
+    if (visible && canReplay && (visible.send_status !== 'sending' || !attempts.has(visible.attempt_id)) &&
         !(args.retry_failed === true && retryableVisible)) {
       const primary = retainedPrimary ?? (unsettled?.send_status === 'submitted' && message?.status !== 'submitted'
         ? outcome('settlement_failed') : undefined);

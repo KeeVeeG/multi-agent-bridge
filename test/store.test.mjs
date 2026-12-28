@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import { Worker } from 'node:worker_threads';
 import test from 'node:test';
 import {
@@ -10,13 +11,13 @@ import {
   recordMessage, finishMessage, getMessages, withStateLock, withStateLockAsync, allocateOrder, retryableFailure,
 } from '../lib/store.mjs';
 import * as calls from '../lib/call-store.mjs';
-import { startCall } from '../lib/call-time.mjs';
+import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
 import { reasonOf } from '../lib/outcome.mjs';
 import { readBoundedJson, replaceTextSync, syncParentDirSync } from '../lib/state-files.mjs';
 import { isLocalAbsolutePath, pinnedPowerShellPath, scrubChildEnv } from '../lib/child-env.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.mjs';
 import { formatSenderLabel, truncateEscaped } from '../lib/peer-framing.mjs';
-import { defaultStatePath, ensureStateDirectory, stateDirectoryWarning } from '../lib/state-directory.mjs';
+import { defaultStatePath, ensureStateDirectory, stateDirectoryPrivacyWarning, stateDirectoryWarning } from '../lib/state-directory.mjs';
 import { nativeFixture as fixture } from './native-helpers.mjs';
 
 test('both Windows desktop packages use the same home-based state directory', async t => {
@@ -1498,5 +1499,212 @@ test('R11 C7-P2-2 & C8-P2-1: syncParentDirSync fsyncs parent dir on POSIX after 
     assert.equal(closed, 0);
     assert.equal(fs.readFileSync(targetFile, 'utf8'), '{"ok":5}\n');
     t.mock.restoreAll();
+  }
+});
+
+test('R13 C7-P2-2: call-store saveJson checks stop signal/deadline in catch before rethrowing Windows sharing errors', async t => {
+  const setup = await fixture(t);
+  const targetDir = path.join(setup.root, 'save-json-stop');
+  fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') fs.chmodSync(targetDir, 0o700);
+  const targetFile = path.join(targetDir, 'state.json');
+
+  const origPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+  t.after(() => Object.defineProperty(process, 'platform', origPlatformDesc));
+
+  for (const code of ['EBUSY', 'EPERM', 'EACCES']) {
+    // 1. Expired monotonic deadline (even before abort timer fires) must not be masked by raw sharing error at >= until.
+    let monoNow = 20_000;
+    t.mock.method(performance, 'now', () => monoNow);
+    const call = startCall({ deadlineMs: 500 });
+    const origRename = fs.renameSync;
+    const sharingErr = Object.assign(new Error(`sharing ${code}`), { code });
+    t.mock.method(fs, 'renameSync', (src, dst) => {
+      if (dst === targetFile) {
+        monoNow += 1500; // Crosses both saveJson's 1000ms until and the 500ms call deadline.
+        throw sharingErr;
+      }
+      return origRename(src, dst);
+    });
+    try {
+      await assert.rejects(
+        calls.saveJson(targetFile, { ok: 1 }, { signal: call.signal }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+      assert.deepEqual(fs.readdirSync(targetDir), [], 'temp file must be cleaned up on deadline');
+    } finally {
+      call.dispose();
+      fs.renameSync.mock.restore();
+      performance.now.mock.restore();
+    }
+
+    // 2. Abort during renameSync past until throws ABORT_ERR instead of raw sharing error.
+    monoNow = 30_000;
+    t.mock.method(performance, 'now', () => monoNow);
+    const controller = new AbortController();
+    t.mock.method(fs, 'renameSync', (src, dst) => {
+      if (dst === targetFile) {
+        monoNow += 1500;
+        controller.abort();
+        throw sharingErr;
+      }
+      return origRename(src, dst);
+    });
+    try {
+      await assert.rejects(
+        calls.saveJson(targetFile, { ok: 2 }, { signal: controller.signal }),
+        { code: 'ABORT_ERR' },
+      );
+      assert.deepEqual(fs.readdirSync(targetDir), [], 'temp file must be cleaned up on abort');
+    } finally {
+      fs.renameSync.mock.restore();
+      performance.now.mock.restore();
+    }
+  }
+
+  // 3. Contrast: with no stop/deadline, persistent sharing error past until still propagates untouched.
+  {
+    let monoNow = 40_000;
+    t.mock.method(performance, 'now', () => monoNow);
+    const origRename = fs.renameSync;
+    const sharingErr = Object.assign(new Error('still busy'), { code: 'EBUSY' });
+    t.mock.method(fs, 'renameSync', (src, dst) => {
+      if (dst === targetFile) {
+        monoNow += 1500;
+        throw sharingErr;
+      }
+      return origRename(src, dst);
+    });
+    try {
+      await assert.rejects(calls.saveJson(targetFile, { ok: 3 }), err => err === sharingErr);
+      assert.deepEqual(fs.readdirSync(targetDir), []);
+    } finally {
+      fs.renameSync.mock.restore();
+      performance.now.mock.restore();
+    }
+  }
+});
+
+test('R13 C7-P2-4: stateDirectoryPrivacyWarning uses throwIfStopped at entry, after PowerShell run, and in catch', async t => {
+  const setup = await fixture(t);
+  const stateDir = path.join(setup.root, 'privacy-state');
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') fs.chmodSync(stateDir, 0o700);
+  const origPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(() => Object.defineProperty(process, 'platform', origPlatformDesc));
+
+  // 1. POSIX entry check: pre-aborted (including custom reason) and expired deadline throw normalized stop errors.
+  {
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    const c1 = new AbortController();
+    c1.abort('raw-string-reason');
+    await assert.rejects(stateDirectoryPrivacyWarning(stateDir, { signal: c1.signal }), { code: 'ABORT_ERR' });
+
+    const c2 = new AbortController();
+    c2.abort();
+    await assert.rejects(stateDirectoryPrivacyWarning(stateDir, { signal: c2.signal }), { code: 'ABORT_ERR' });
+
+    const call = startCall({ deadlineMs: 0 });
+    try {
+      await assert.rejects(
+        stateDirectoryPrivacyWarning(stateDir, { signal: call.signal }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      call.dispose();
+    }
+    Object.defineProperty(process, 'platform', origPlatformDesc);
+  }
+
+  // 2. Windows entry, post-run, and catch checks via mocked execFile (cross-platform without spawning PowerShell).
+  {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    let execCalls = 0;
+    let nextExecBehavior;
+    const origExecFile = childProcess.execFile;
+    // Plain function replacement avoids inheriting Node's internal [util.promisify.custom] from execFile.
+    childProcess.execFile = (file, args, options, callback) => {
+      execCalls++;
+      const cb = typeof options === 'function' ? options : callback;
+      return nextExecBehavior(cb, { file, args, options });
+    };
+    syncBuiltinESMExports();
+    try {
+      const { stateDirectoryPrivacyWarning: winPrivacyWarning } = await import('../lib/state-directory.mjs?r13-privacy');
+
+      // 2a. Pre-aborted with raw custom reason -> normalized ABORT_ERR at entry without spawning PowerShell.
+      const cRaw = new AbortController();
+      cRaw.abort('raw-abort-reason');
+      await assert.rejects(winPrivacyWarning(stateDir, { signal: cRaw.signal }), { code: 'ABORT_ERR' });
+      assert.equal(execCalls, 0);
+
+      // 2b. Expired-but-unaborted monotonic deadline -> CallDeadlineError at entry without spawning PowerShell.
+      let monoNow = 60_000;
+      t.mock.method(performance, 'now', () => monoNow);
+      const entryCall = startCall({ deadlineMs: 5000 });
+      monoNow += 6000; // Monotonic clock past deadline while abort timer has not fired.
+      try {
+        await assert.rejects(
+          winPrivacyWarning(stateDir, { signal: entryCall.signal }),
+          err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+        );
+        assert.equal(execCalls, 0);
+      } finally {
+        entryCall.dispose();
+        performance.now.mock.restore();
+      }
+
+      // 2c. Post-await run(): deadline expires before PowerShell returns 'clear' -> CallDeadlineError (not undefined).
+      monoNow = 70_000;
+      t.mock.method(performance, 'now', () => monoNow);
+      const postRunCall = startCall({ deadlineMs: 5000 });
+      nextExecBehavior = cb => {
+        monoNow += 6000;
+        cb(null, { stdout: 'clear\n', stderr: '' });
+      };
+      try {
+        await assert.rejects(
+          winPrivacyWarning(stateDir, { signal: postRunCall.signal }),
+          err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+        );
+        assert.equal(execCalls, 1);
+      } finally {
+        postRunCall.dispose();
+        performance.now.mock.restore();
+      }
+
+      // 2d. Catch block: abort with custom reason -> normalized ABORT_ERR (not raw reason or warning string).
+      const cCatch = new AbortController();
+      nextExecBehavior = cb => {
+        cCatch.abort('custom-catch-reason');
+        cb(Object.assign(new Error('probe aborted'), { code: 'ABORT_ERR' }));
+      };
+      await assert.rejects(winPrivacyWarning(stateDir, { signal: cCatch.signal }), { code: 'ABORT_ERR' });
+      assert.equal(execCalls, 2);
+
+      // 2e. Catch block: monotonic deadline expires before timer fires when probe fails -> CallDeadlineError (not fallback warning).
+      monoNow = 80_000;
+      t.mock.method(performance, 'now', () => monoNow);
+      const catchCall = startCall({ deadlineMs: 5000 });
+      nextExecBehavior = cb => {
+        monoNow += 6000;
+        cb(Object.assign(new Error('descriptor read failed'), { code: 11 }));
+      };
+      try {
+        await assert.rejects(
+          winPrivacyWarning(stateDir, { signal: catchCall.signal }),
+          err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+        );
+        assert.equal(execCalls, 3);
+      } finally {
+        catchCall.dispose();
+        performance.now.mock.restore();
+      }
+    } finally {
+      childProcess.execFile = origExecFile;
+      syncBuiltinESMExports();
+      Object.defineProperty(process, 'platform', origPlatformDesc);
+    }
   }
 });

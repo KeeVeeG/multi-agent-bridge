@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { startCall } from '../lib/call-time.mjs';
+import { CallDeadlineError, remainingMs, startCall } from '../lib/call-time.mjs';
 import { findOpenCodeBinary, resolveOpenCodeConfigDir } from '../lib/providers/opencode/binary.mjs';
 import { sendOpenCodePrompt } from '../lib/providers/opencode/client.mjs';
 import {
@@ -15,6 +15,7 @@ import {
   discoverOpenCodeRegistrations,
   discoverOpenCodeRegistrationsAsync,
   hasLiveOrDamagedRegistration,
+  isStopError,
   MAX_SERVICE_FILE_BYTES,
   parseLoopbackRequestUrl,
   probeOpenCodeService,
@@ -2135,4 +2136,207 @@ test('R12 [C6 P2-1]: resolveLiveOpenCodeService fails fast with serviceChanged o
     );
     assert.equal(fetchCalls, 1, 'env URL without reg.pid must still verify PID via /api/info');
   }
+});
+
+test('R13 [C6 P1-1]: isStopError and sub-millisecond remaining call deadline propagate BRIDGE_DEADLINE in probeOneRegistration and resolveLiveOpenCodeService', async t => {
+  // 1. Direct isStopError classification check.
+  assert.equal(isStopError(new CallDeadlineError()), true);
+  assert.equal(isStopError(Object.assign(new Error('busy'), { code: 'BRIDGE_OUTPUT_BUSY' })), true);
+  assert.equal(isStopError(Object.assign(new Error('attempt'), { code: 'ATTEMPT_TIMEOUT' })), true);
+  assert.equal(isStopError(Object.assign(new Error('aborted'), { name: 'AbortError' })), true);
+  assert.equal(isStopError(Object.assign(new Error('aborted'), { code: 'ABORT_ERR' })), true);
+  assert.equal(isStopError(Object.assign(new Error('timeout'), { code: 'OPENCODE_TIMEOUT' })), false);
+  assert.equal(isStopError(Object.assign(new Error('offline'), { reason: 'route_unavailable' })), false);
+  assert.equal(isStopError(null), false);
+
+  const stateDir = makeTempDir(t);
+  fs.writeFileSync(
+    path.join(stateDir, 'service.json'),
+    JSON.stringify({ url: 'http://127.0.0.1:4393', pid: process.pid, version: '2.6.0' }),
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(
+    path.join(stateDir, 'service-beta.json'),
+    JSON.stringify({ url: 'http://127.0.0.1:4394', pid: process.pid, version: '2.6.0' }),
+    { mode: 0o600 },
+  );
+
+  // 2. When 0 < remainingMs(signal) < 1 (signal not yet aborted), probeOpenCodeService and resolveLiveOpenCodeService
+  //    rethrow BRIDGE_DEADLINE from probeOneRegistration instead of swallowing it as route_unavailable.
+  {
+    const baseNow = performance.now();
+    let fakeNow = baseNow;
+    const nowMock = t.mock.method(performance, 'now', () => fakeNow);
+    const call = startCall({ deadlineMs: 500, startedAt: fakeNow });
+    try {
+      fakeNow = baseNow + 499.6;
+      assert.ok(remainingMs(call.signal) > 0 && remainingMs(call.signal) < 1);
+      assert.equal(call.signal.aborted, false);
+
+      let fetchCalls = 0;
+      const opencode = {
+        stateDir,
+        fetch: async () => {
+          fetchCalls++;
+          return Response.json({ pid: process.pid, version: '2.6.0' });
+        },
+      };
+
+      await assert.rejects(
+        probeOpenCodeService({ env: {}, signal: call.signal, opencode }),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+        'probeOpenCodeService must propagate sub-ms BRIDGE_DEADLINE rather than returning route_unavailable',
+      );
+      await assert.rejects(
+        resolveLiveOpenCodeService({ env: {}, signal: call.signal, opencode }),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+        'resolveLiveOpenCodeService must propagate sub-ms BRIDGE_DEADLINE rather than throwing route_unavailable',
+      );
+      assert.equal(fetchCalls, 0, 'sub-ms remaining deadline must fail before dispatching /api/info');
+    } finally {
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 3. When readSession hits a sub-ms BRIDGE_DEADLINE (0 < remainingMs < 1, !signal.aborted),
+  //    resolveLiveOpenCodeService rethrows immediately without probing channel 2.
+  {
+    const baseNow = performance.now();
+    let fakeNow = baseNow;
+    const nowMock = t.mock.method(performance, 'now', () => fakeNow);
+    const call = startCall({ deadlineMs: 500, startedAt: fakeNow });
+    const probedPorts = [];
+    try {
+      await assert.rejects(
+        resolveLiveOpenCodeService({
+          env: {},
+          signal: call.signal,
+          opencode: {
+            stateDir,
+            fetch: async url => {
+              probedPorts.push(new URL(url).port);
+              return Response.json({ pid: process.pid, version: '2.6.0' });
+            },
+          },
+          readSession: async service => {
+            fakeNow = baseNow + 499.6;
+            assert.ok(remainingMs(call.signal) > 0 && remainingMs(call.signal) < 1);
+            assert.equal(call.signal.aborted, false);
+            return requestBounded(`${service.origin}/api/session/ses_subms`, {
+              method: 'GET',
+              signal: call.signal,
+              fetchImpl: async () => Response.json({ data: { id: 'ses_subms' } }),
+            });
+          },
+        }),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+      assert.deepEqual(probedPorts, ['4393'], 'must rethrow sub-ms BRIDGE_DEADLINE without falling through to sibling channel');
+    } finally {
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+});
+
+test('R13 [C6 P2-1]: unrelated corrupt sibling service-*.json never hijacks pinned expectedService restarts or errors into state_unavailable', async t => {
+  const stateDir = makeTempDir(t);
+  fs.writeFileSync(
+    path.join(stateDir, 'service.json'),
+    JSON.stringify({ url: 'http://127.0.0.1:4395', pid: 22222, version: '2.6.0' }),
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(path.join(stateDir, 'service-beta.json'), '{corrupt-beta', { mode: 0o600 });
+  fs.writeFileSync(path.join(stateDir, 'service-default.json'), '{corrupt-default-sibling', { mode: 0o600 });
+
+  // Verify issue tagging uses a non-enumerable Symbol (zero leakage in keys/JSON).
+  const discovered = discoverOpenCodeRegistrations({ env: {}, opencode: { stateDir } });
+  assert.equal(discovered.issues.length, 2);
+  for (const issue of discovered.issues) {
+    assert.deepEqual(Object.keys(issue), ['reason']);
+    assert.doesNotMatch(JSON.stringify(issue), /service-beta|service-default|sortKey/);
+  }
+
+  // 1. Pinned restart on service.json (PID 11111 -> 22222) still fails fast with serviceChanged: true
+  //    despite corrupt service-beta.json AND corrupt service-default.json (same channel name, distinct sortKey).
+  await assert.rejects(
+    resolveLiveOpenCodeService({
+      env: {},
+      opencode: {
+        stateDir,
+        fetch: async () => Response.json({ pid: 22222, version: '2.6.0' }),
+        isAlive: () => true,
+      },
+      expectedService: {
+        origin: 'http://127.0.0.1:4395',
+        source: 'disk',
+        channel: 'default',
+        sortKey: '',
+        pid: 11111,
+        version: '2.6.0',
+      },
+    }),
+    err => err.reason === 'route_unverified' && err.serviceChanged === true && err.deliveryUnknown === false,
+  );
+
+  // 2. Pinned live-channel error (503) on service.json preserves route_unavailable (not hijacked to state_unavailable).
+  await assert.rejects(
+    resolveLiveOpenCodeService({
+      env: {},
+      opencode: {
+        stateDir,
+        fetch: async () => new Response('starting', { status: 503 }),
+        isAlive: () => true,
+      },
+      expectedService: {
+        origin: 'http://127.0.0.1:4395',
+        source: 'disk',
+        channel: 'default',
+        sortKey: '',
+        pid: 22222,
+        version: '2.6.0',
+      },
+    }),
+    err => err.reason === 'route_unavailable' && err.liveServiceError === true,
+  );
+
+  // 3. When the pinned channel's OWN file is corrupt (beta or service-default.json), state_unavailable IS reported.
+  for (const expectedService of [
+    { origin: 'http://127.0.0.1:4396', source: 'disk', channel: 'beta', sortKey: 'service-beta.json', pid: 33333, version: '2.6.0' },
+    { origin: 'http://127.0.0.1:4397', source: 'disk', channel: 'default', sortKey: 'service-default.json', pid: 44444, version: '2.6.0' },
+  ]) {
+    await assert.rejects(
+      resolveLiveOpenCodeService({
+        env: {},
+        opencode: { stateDir, isAlive: () => true },
+        expectedService,
+      }),
+      err => err.reason === 'state_unavailable',
+      `corrupt pinned file ${expectedService.sortKey} must still report state_unavailable`,
+    );
+  }
+
+  // 4. Directory-level (untagged) issues still report state_unavailable even when expectedService is pinned.
+  await assert.rejects(
+    resolveLiveOpenCodeService({
+      env: {},
+      opencode: { stateDir },
+      fsImpl: {
+        ...fs,
+        readdirSync: () => {
+          throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+        },
+      },
+      expectedService: {
+        origin: 'http://127.0.0.1:4395',
+        source: 'disk',
+        channel: 'default',
+        sortKey: '',
+        pid: 22222,
+        version: '2.6.0',
+      },
+    }),
+    err => err.reason === 'state_unavailable',
+  );
 });

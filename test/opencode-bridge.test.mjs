@@ -11,7 +11,7 @@ import { CallDeadlineError, remainingMs, startCall } from '../lib/call-time.mjs'
 import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
 import { publishCodexHost } from '../lib/providers/codex/host.mjs';
 import { findOpenCodeBinary, resolveOpenCodeConfigDir } from '../lib/providers/opencode/binary.mjs';
-import { OPENCODE_META_KEY, STANDALONE_REPLY_HINT } from '../lib/providers/opencode/caller.mjs';
+import { OPENCODE_META_KEY, resolveOpenCodeCaller, STANDALONE_REPLY_HINT } from '../lib/providers/opencode/caller.mjs';
 import { deterministicPromptId, listOpenCodeSessions } from '../lib/providers/opencode/client.mjs';
 import { opencodeProvider } from '../lib/providers/opencode/index.mjs';
 import { basicAuthHeader } from '../lib/providers/opencode/service.mjs';
@@ -1358,5 +1358,200 @@ test('R10 [C6 P2-4]: whitespace-only MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE is
     assert.deepEqual(panelBlocked.publicWarnings, [expectedWarning]);
     assert.equal(panelBlocked.next_cursor, null);
     assert.deepEqual(panelBlocked.sessions.map(s => [s.session_id, s.live]), [['ses_hist_2', false]]);
+  }
+});
+
+test('R13 [C6 P1-1]: resolveOpenCodeCaller, listPanelCatalog, and doctor propagate sub-ms BRIDGE_DEADLINE and avoid sub-budget wrapping when outer deadline binds', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r13-p11-'));
+  if (process.platform !== 'win32') fs.chmodSync(root, 0o700);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ocDir = path.join(root, 'opencode');
+  fs.mkdirSync(ocDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') fs.chmodSync(ocDir, 0o700);
+  fs.writeFileSync(
+    path.join(ocDir, 'service.json'),
+    JSON.stringify({ url: 'http://127.0.0.1:4398', pid: process.pid, version: '2.6.0' }),
+    { mode: 0o600 },
+  );
+
+  // 1. resolveOpenCodeCaller propagates sub-ms BRIDGE_DEADLINE (0 < remainingMs < 1, !signal.aborted)
+  //    instead of remapping it to caller_unverified.
+  {
+    const baseNow = performance.now();
+    let fakeNow = baseNow;
+    const nowMock = t.mock.method(performance, 'now', () => fakeNow);
+    const call = startCall({ deadlineMs: 500, startedAt: fakeNow });
+    try {
+      fakeNow = baseNow + 499.6;
+      assert.ok(remainingMs(call.signal) > 0 && remainingMs(call.signal) < 1);
+      assert.equal(call.signal.aborted, false);
+      await assert.rejects(
+        resolveOpenCodeCaller({
+          metadata: { [OPENCODE_META_KEY]: 'ses_caller_subms' },
+          env: { XDG_STATE_HOME: root },
+          signal: call.signal,
+          opencodeClient: true,
+          opencode: {
+            stateDir: ocDir,
+            fetch: async () => Response.json({ pid: process.pid, version: '2.6.0' }),
+          },
+        }),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 2. listPanelCatalog: when remainingMs <= 8000ms, passes outer signal directly (no sub-budget),
+  //    propagates sub-ms BRIDGE_DEADLINE, and still degrades non-stop operational failures to warnings.
+  {
+    const baseNow = performance.now();
+    let fakeNow = baseNow;
+    const nowMock = t.mock.method(performance, 'now', () => fakeNow);
+    const tight = startCall({ deadlineMs: 5_000, startedAt: fakeNow });
+    try {
+      let receivedSignal;
+      const offline = await opencodeProvider.listPanelCatalog({
+        config: {
+          env: {},
+          platform: process.platform,
+          opencode: {
+            list: async ({ signal }) => {
+              receivedSignal = signal;
+              throw Object.assign(new Error('offline'), { reason: 'route_unavailable' });
+            },
+          },
+        },
+        exchange: { contacts: new Map([['ses_keep_1', 1765274400000]]), orders: new Map(), warnings: [] },
+        signal: tight.signal,
+      });
+      assert.equal(receivedSignal, tight.signal, 'listPanelCatalog must pass outer signal directly when remainingMs <= 8000ms');
+      assert.deepEqual(offline.warnings, ['The OpenCode local service is unavailable; live OpenCode sessions are not listed.']);
+      assert.deepEqual(offline.sessions.map(s => [s.session_id, s.live]), [['ses_keep_1', false]]);
+
+      // With 0.4ms left on tight outer signal (!aborted), listPanelCatalog must rethrow BRIDGE_DEADLINE.
+      fakeNow = baseNow + 4_999.6;
+      assert.ok(remainingMs(tight.signal) > 0 && remainingMs(tight.signal) < 1);
+      assert.equal(tight.signal.aborted, false);
+      await assert.rejects(
+        opencodeProvider.listPanelCatalog({
+          config: { env: {}, platform: process.platform, opencode: { stateDir: ocDir, fetch: async () => Response.json({}) } },
+          exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+          signal: tight.signal,
+        }),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      tight.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 3. listPanelCatalog: when sub WAS created (outer > 8000ms) and BRIDGE_DEADLINE occurs once outer remainingMs < 1, rethrow.
+  {
+    const baseNow = performance.now();
+    let fakeNow = baseNow;
+    const nowMock = t.mock.method(performance, 'now', () => fakeNow);
+    const borderline = startCall({ deadlineMs: 8_000.4, startedAt: fakeNow });
+    try {
+      await assert.rejects(
+        opencodeProvider.listPanelCatalog({
+          config: {
+            env: {},
+            platform: process.platform,
+            opencode: {
+              list: async ({ signal }) => {
+                assert.notEqual(signal, borderline.signal, 'sub-budget should be created when remainingMs > 8000ms');
+                fakeNow = baseNow + 8_000.0; // outer now has 0.4ms (< 1ms) left
+                throw new CallDeadlineError(signal);
+              },
+            },
+          },
+          exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+          signal: borderline.signal,
+        }),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      borderline.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 4. doctor: when remainingMs <= 6000ms, passes outer signal directly (no sub-budget) and rethrows sub-ms BRIDGE_DEADLINE;
+  //    when sub WAS created (outer > 6000ms) and outer remainingMs < 1 on BRIDGE_DEADLINE, rethrows BRIDGE_DEADLINE.
+  {
+    const baseNow = performance.now();
+    let fakeNow = baseNow;
+    const nowMock = t.mock.method(performance, 'now', () => fakeNow);
+    const tight = startCall({ deadlineMs: 4_000, startedAt: fakeNow });
+    try {
+      let receivedSignal;
+      const res = await opencodeProvider.doctor(
+        { signal: tight.signal },
+        {
+          env: {},
+          platform: process.platform,
+          opencode: {
+            binaryAvailable: true,
+            probe: async ({ signal }) => {
+              receivedSignal = signal;
+              return { configured: false, reachable: false, reason: 'route_unavailable', detail: 'No OpenCode service.' };
+            },
+          },
+        },
+        {},
+      );
+      assert.equal(receivedSignal, tight.signal, 'doctor must pass outer signal directly when remainingMs <= 6000ms');
+      assert.equal(res.reachable, false);
+
+      fakeNow = baseNow + 3_999.6;
+      assert.ok(remainingMs(tight.signal) > 0 && remainingMs(tight.signal) < 1);
+      assert.equal(tight.signal.aborted, false);
+      await assert.rejects(
+        opencodeProvider.doctor(
+          { signal: tight.signal },
+          { env: {}, platform: process.platform, opencode: { stateDir: ocDir, binaryAvailable: true, fetch: async () => Response.json({}) } },
+          {},
+        ),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      tight.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  {
+    const baseNow = performance.now();
+    let fakeNow = baseNow;
+    const nowMock = t.mock.method(performance, 'now', () => fakeNow);
+    const borderline = startCall({ deadlineMs: 6_000.4, startedAt: fakeNow });
+    try {
+      await assert.rejects(
+        opencodeProvider.doctor(
+          { signal: borderline.signal },
+          {
+            env: {},
+            platform: process.platform,
+            opencode: {
+              binaryAvailable: true,
+              probe: async ({ signal }) => {
+                assert.notEqual(signal, borderline.signal, 'sub-budget should be created when remainingMs > 6000ms');
+                fakeNow = baseNow + 6_000.0; // outer now has 0.4ms (< 1ms) left
+                throw new CallDeadlineError(signal);
+              },
+            },
+          },
+          {},
+        ),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      borderline.dispose();
+      nowMock.mock.restore();
+    }
   }
 });

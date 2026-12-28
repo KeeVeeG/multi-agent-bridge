@@ -337,7 +337,11 @@ function collectDirChildren(relPaths) {
 }
 
 function renameDirectoryWithRetry(source, destination, options) {
-  retryOnSharingError(() => fs.renameSync(source, destination), options);
+  retryOnSharingError(() => {
+    refuseLink(source);
+    refuseLink(destination);
+    fs.renameSync(source, destination);
+  }, options);
 }
 
 // Verify the full tree once before starting deletion, then delete files individually
@@ -665,12 +669,13 @@ function isVacantDirectory(dirPath) {
 }
 
 function removeVacantDirectory(destination, retryOptions) {
+  retryOptions?.checkParent?.();
   refuseLink(destination);
   const tree = collectRegularTree(destination);
   if (tree.files.size > 0 || !directoryHasOnlyEmptySubdirs(destination)) {
     return { removed: false, changed: true, error: null };
   }
-  const dirRetry = { ...retryOptions, timeoutMs: Math.min(retryOptions.timeoutMs ?? 1200, 300) };
+  const dirRetry = { ...retryOptions, timeoutMs: Math.min(retryOptions?.timeoutMs ?? 1200, 300) };
   const allowedChildrenByDir = collectDirChildren(tree.dirs);
   try {
     if (tree.dirs.size > 0) {
@@ -679,8 +684,11 @@ function removeVacantDirectory(destination, retryOptions) {
     rmdirWithDeletePendingRetry(destination, allowedChildrenByDir.get(''), dirRetry);
     return { removed: !fs.existsSync(destination), changed: false, error: null };
   } catch (error) {
-    if (['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(error?.code) && isVacantDirectory(destination)) {
-      return { removed: false, changed: false, error };
+    if (['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(error?.code)) {
+      retryOptions?.checkParent?.();
+      if (isVacantDirectory(destination)) {
+        return { removed: false, changed: false, error };
+      }
     }
     throw error;
   }
@@ -1493,24 +1501,44 @@ if ($original) {
   [IO.File]::SetAccessControl($temporary,$saved)
 }
 `;
-function privateBackupFolder(dir, temporary, original) {
+function privateBackupFolder(dir, temporary, original, retryOptions) {
+  const cleanupRetryOptions = {
+    enabled: process.platform === 'win32',
+    ...(retryOptions ?? {}),
+    timeoutMs: Math.min(retryOptions?.timeoutMs ?? 500, 500),
+  };
   const marker = path.join(dir, stageMarker);
   let created = false;
+  cleanupRetryOptions.checkParent?.();
   try { fs.mkdirSync(dir, { mode: 0o700 }); created = true; } catch (e) { if (e.code !== 'EEXIST') throw e; }
+  cleanupRetryOptions.checkParent?.();
   refuseLink(dir); refuseLink(marker);
   if (created) {
     try {
       fs.writeFileSync(marker, markerText, { flag: 'wx', mode: 0o600 });
     } catch (error) {
+      let markerRemoved = false;
       if (error?.code !== 'EEXIST') {
-        try { refuseLink(marker); fs.unlinkSync(marker); } catch { /* best-effort cleanup of partial marker */ }
+        try {
+          retryOnSharingError(() => {
+            refuseLink(dir);
+            refuseLink(marker);
+            try { fs.unlinkSync(marker); }
+            catch (e) { if (e.code !== 'ENOENT') throw e; }
+          }, cleanupRetryOptions);
+          markerRemoved = true;
+        } catch { /* best-effort cleanup of partial marker */ }
       }
-      try { refuseLink(dir); fs.rmdirSync(dir); } catch { /* best-effort cleanup of unmarked backup dir */ }
+      try {
+        rmdirWithDeletePendingRetry(dir, markerRemoved ? [stageMarker] : [], cleanupRetryOptions);
+      } catch { /* best-effort cleanup of unmarked backup dir */ }
       throw error;
     }
   } else if (readRawIfPresent(marker) !== markerText) {
     throw new InstallerError('The backup directory is not installer-owned. Preserve it elsewhere before installing.');
   }
+  cleanupRetryOptions.checkParent?.();
+  refuseLink(dir);
   restrictDirectory(dir, temporary, original);
 }
 function restrictDirectory(dir, temporary, original) {
@@ -1570,9 +1598,14 @@ function writeTextAtomic(filename, next, { expectedPrevious, label = 'marketplac
       throw new InstallerError(`The ${label} changed before replacement. The newer file was preserved; retry installation.`);
     }
   };
+  const backupCleanupRetryOptions = {
+    ...publishRetryOptions,
+    timeoutMs: Math.min(publishRetryOptions.timeoutMs ?? 3000, 500),
+    checkParent,
+  };
   let preserveTemporaryBackup = false;
   try {
-    privateBackupFolder(dir, temporary, previous === null ? null : filename);
+    privateBackupFolder(dir, temporary, previous === null ? null : filename, backupCleanupRetryOptions);
     checkParent?.();
     let mode = 0o600;
     if (previous !== null) {
@@ -2639,12 +2672,15 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
     if (fs.existsSync(ocDestination)) {
       if (isVacantDirectory(ocDestination)) {
         const vacantRemoval = removeVacantDirectory(ocDestination, {
+          checkParent: checkConfigParent,
           timeoutMs: liveUpgradeOptions.enabled ? liveUpgradeOptions.dirTimeoutMs : 5000,
           enabled: liveUpgradeOptions.enabled,
         });
         if (vacantRemoval.changed) throw new InstallerError('The OpenCode staging destination changed before replacement.');
         if (!vacantRemoval.removed) {
           if (liveUpgradeOptions.enabled && (isSharingLockError(vacantRemoval.error, true) || (vacantRemoval.error?.code === 'ENOTEMPTY' && isVacantDirectory(ocDestination)))) {
+            checkConfigParent();
+            refuseLink(ocDestination);
             restrictDirectory(ocDestination);
             try {
               inPlace.publish();
@@ -2674,6 +2710,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
         let needInPlace = false;
         try {
           renameDirectoryWithRetry(ocDestination, ocBackupDirectory, {
+            checkParent: checkConfigParent,
             timeoutMs: liveUpgradeOptions.enabled ? liveUpgradeOptions.dirTimeoutMs : 5000,
             enabled: liveUpgradeOptions.enabled,
           });
@@ -2736,13 +2773,13 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
     }
     if (!inPlaceReplaced) {
       try {
-        renameDirectoryWithRetry(ocTemporary, ocDestination, { timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
+        renameDirectoryWithRetry(ocTemporary, ocDestination, { checkParent: checkConfigParent, timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
       } catch (error) {
         const wrapped = wrapOpenCodeLockError(error);
         if (ocBackupDirectory) {
           try {
             if (fs.existsSync(ocDestination)) throw new InstallerError('the OpenCode installed path is occupied');
-            renameDirectoryWithRetry(ocBackupDirectory, ocDestination, { timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
+            renameDirectoryWithRetry(ocBackupDirectory, ocDestination, { checkParent: checkConfigParent, timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
           } catch (restoreError) {
             preserveTemporary = true;
             throw new InstallerError(`${installerMessage(wrapped)} Rollback could not finish (${installerMessage(restoreError)}). Inspect ${openCodeStageLabel} and its preserved predecessor ${path.basename(ocBackupDirectory)} before retrying.`);
@@ -2832,9 +2869,9 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       throw wrapOpenCodeLockError(error);
     }
     try {
-      if (ocBackupDirectory) renameDirectoryWithRetry(ocBackupDirectory, ocDestination, { timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
+      if (ocBackupDirectory) renameDirectoryWithRetry(ocBackupDirectory, ocDestination, { checkParent: checkConfigParent, timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
     } catch (e) {
-      renameDirectoryWithRetry(ocTemporary, ocDestination, { timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
+      renameDirectoryWithRetry(ocTemporary, ocDestination, { checkParent: checkConfigParent, timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
       throw e;
     }
     removeMoved();
@@ -3065,12 +3102,15 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
     if (fs.existsSync(agDestination)) {
       if (isVacantDirectory(agDestination)) {
         const vacantRemoval = removeVacantDirectory(agDestination, {
+          checkParent: checkStageParent,
           timeoutMs: liveUpgradeOptions.enabled ? liveUpgradeOptions.dirTimeoutMs : 5000,
           enabled: liveUpgradeOptions.enabled,
         });
         if (vacantRemoval.changed) throw new InstallerError('The Antigravity staging destination changed before replacement.');
         if (!vacantRemoval.removed) {
           if (liveUpgradeOptions.enabled && (isSharingLockError(vacantRemoval.error, true) || (vacantRemoval.error?.code === 'ENOTEMPTY' && isVacantDirectory(agDestination)))) {
+            checkStageParent();
+            refuseLink(agDestination);
             restrictDirectory(agDestination);
             try {
               inPlace.publish();
@@ -3102,6 +3142,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
         let needInPlace = false;
         try {
           renameDirectoryWithRetry(agDestination, agBackupDirectory, {
+            checkParent: checkStageParent,
             timeoutMs: liveUpgradeOptions.enabled ? liveUpgradeOptions.dirTimeoutMs : 5000,
             enabled: liveUpgradeOptions.enabled,
           });
@@ -3166,12 +3207,12 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
     }
     if (!inPlaceReplaced) {
       try {
-        renameDirectoryWithRetry(agTemporary, agDestination, { timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
+        renameDirectoryWithRetry(agTemporary, agDestination, { checkParent: checkStageParent, timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
       } catch (error) {
         if (agBackupDirectory) {
           try {
             if (fs.existsSync(agDestination)) throw new InstallerError('the Antigravity installed path is occupied');
-            renameDirectoryWithRetry(agBackupDirectory, agDestination, { timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
+            renameDirectoryWithRetry(agBackupDirectory, agDestination, { checkParent: checkStageParent, timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
           } catch (restoreError) {
             preserveTemporary = true;
             throw new InstallerError(`${installerMessage(error)} Rollback could not finish (${installerMessage(restoreError)}). Inspect ${antigravityStageLabel} and its preserved predecessor ${path.basename(agBackupDirectory)} before retrying.`);
@@ -3251,9 +3292,9 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       throw error;
     }
     try {
-      if (agBackupDirectory) renameDirectoryWithRetry(agBackupDirectory, agDestination, { timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
+      if (agBackupDirectory) renameDirectoryWithRetry(agBackupDirectory, agDestination, { checkParent: checkStageParent, timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
     } catch (e) {
-      renameDirectoryWithRetry(agTemporary, agDestination, { timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
+      renameDirectoryWithRetry(agTemporary, agDestination, { checkParent: checkStageParent, timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
       throw e;
     }
     removeMoved();
@@ -3327,7 +3368,25 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
     checkSidecarParent();
     refuseLink(sidecarMarkerPath);
     if (priorSidecarMarker === null) {
-      fs.writeFileSync(sidecarMarkerPath, markerText, { flag: 'wx', mode: 0o600 });
+      try {
+        fs.writeFileSync(sidecarMarkerPath, markerText, { flag: 'wx', mode: 0o600 });
+      } catch (markerError) {
+        if (markerError?.code !== 'EEXIST') {
+          try {
+            const cleanupRetryOptions = {
+              ...fileRetryOptions,
+              timeoutMs: Math.min(fileRetryOptions.timeoutMs ?? 3000, 500),
+              checkParent: checkSidecarParent,
+            };
+            retryOnSharingError(() => {
+              refuseLink(sidecarMarkerPath);
+              try { fs.unlinkSync(sidecarMarkerPath); }
+              catch (e) { if (e.code !== 'ENOENT') throw e; }
+            }, cleanupRetryOptions);
+          } catch { /* best-effort cleanup of partial marker */ }
+        }
+        throw markerError;
+      }
       sidecarMarkerCreated = true;
     }
     sidecarBackup = writeJsonAtomic(sidecarPath, sidecarConfig, {
@@ -3528,18 +3587,19 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
         plugins: [{ name: PLUGIN_NAME, source: './', description: bundle.manifest.description }],
       }));
       unchangedStage = stageComparator(temporary, manifest.version);
+      const checkPluginsParent = () => refuseLink(pluginsDir);
       if (fs.existsSync(destination)) {
         if (!stageKind(destination)) throw new InstallerError('The staging destination changed before replacement.');
         backupDirectory = path.join(pluginsDir, `.${PLUGIN_NAME}.backup-${build}-${randomUUID()}`);
         // Both move targets are resolved, fixed children of this installer-owned plugins directory.
         if (!contained(pluginsDir, backupDirectory)) throw new InstallerError('Invalid staging backup path.');
-        renameDirectoryWithRetry(destination, backupDirectory, { enabled: liveUpgradeOptions.enabled });
+        renameDirectoryWithRetry(destination, backupDirectory, { checkParent: checkPluginsParent, enabled: liveUpgradeOptions.enabled });
       }
-      try { renameDirectoryWithRetry(temporary, destination, { enabled: liveUpgradeOptions.enabled }); } catch (error) {
+      try { renameDirectoryWithRetry(temporary, destination, { checkParent: checkPluginsParent, enabled: liveUpgradeOptions.enabled }); } catch (error) {
         if (backupDirectory) {
           try {
             if (fs.existsSync(destination)) throw new InstallerError('the installed path is occupied');
-            renameDirectoryWithRetry(backupDirectory, destination, { enabled: liveUpgradeOptions.enabled });
+            renameDirectoryWithRetry(backupDirectory, destination, { checkParent: checkPluginsParent, enabled: liveUpgradeOptions.enabled });
           } catch (restoreError) {
             preserveTemporary = true;
             throw new InstallerError(`Publishing the staged bridge failed. ${installerMessage(error)} Rollback could not finish (${installerMessage(restoreError)}). Inspect ${primaryStageLabel} and its preserved predecessor ${path.basename(backupDirectory)} before retrying.`);
@@ -3574,7 +3634,7 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
       let vacancyError = null;
       try { whileVacant?.(); } catch (error) { vacancyError = error; }
       if (fs.existsSync(destination)) throw new InstallerError(`${vacancyError ? installerMessage(vacancyError) : 'The installed path was occupied during rollback.'} This run's stage remains in ${path.basename(temporary)}${backupDirectory ? ` and the previous stage in ${path.basename(backupDirectory)}` : ''}.`);
-      try { if (backupDirectory) renameDirectoryWithRetry(backupDirectory, destination, { enabled: liveUpgradeOptions.enabled }); } catch (e) { renameDirectoryWithRetry(temporary, destination, { enabled: liveUpgradeOptions.enabled }); throw e; }
+      try { if (backupDirectory) renameDirectoryWithRetry(backupDirectory, destination, { checkParent: () => refuseLink(pluginsDir), enabled: liveUpgradeOptions.enabled }); } catch (e) { renameDirectoryWithRetry(temporary, destination, { checkParent: () => refuseLink(pluginsDir), enabled: liveUpgradeOptions.enabled }); throw e; }
       removeMoved();
       if (vacancyError) throw vacancyError;
     };
@@ -4247,13 +4307,15 @@ function installSelected(args, { homeDir, env, execute, log, selection, liveUpgr
           try { refresh(); } catch (e) { failures.push(e); }
         };
         const retryEnabled = resolveLiveUpgradeOptions(liveUpgrade).enabled;
+        const pluginsDir = path.dirname(prepared.destination);
+        const checkPluginsParent = () => refuseLink(pluginsDir);
         const serveRetained = () => {
           for (const holder of new Set(restorePrior.map(({ app }) => prior[app]?.holder))) {
             const group = restorePrior.filter(({ app }) => prior[app]?.holder === holder);
             if (!holder || holder === prepared.destination || !sameFiles(treeFiles(holder), prior[group[0].app].files)) continue;
-            renameDirectoryWithRetry(holder, prepared.destination, { enabled: retryEnabled });
+            renameDirectoryWithRetry(holder, prepared.destination, { checkParent: checkPluginsParent, enabled: retryEnabled });
             for (const restore of group) { pending.delete(restore); refreshFromStage(restore); }
-            try { renameDirectoryWithRetry(prepared.destination, holder, { enabled: retryEnabled }); }
+            try { renameDirectoryWithRetry(prepared.destination, holder, { checkParent: checkPluginsParent, enabled: retryEnabled }); }
             catch (e) { throw new InstallerError(`The retained stage ${path.basename(holder)} could not return from ${primaryStageLabel} because the rename failed. ${installerMessage(e)}`); }
           }
         };

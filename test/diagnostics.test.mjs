@@ -3183,42 +3183,48 @@ test('R9 C8-P1-1: bridgeDoctor isolates per-provider sub-budget timeouts and une
   //    without discarding already-completed checks, and aborts hung provider signals.
   {
     const fixture = await nativeFixture(t);
-    let agSignal = null;
-    let ocSignal = null;
-    const report = await executeBridgeTool('bridge_doctor', {}, {
-      stateDir: fixture.stateDir,
-      registryDir: path.join(fixture.root, 'absent-registry'),
-      parentPid: 2_147_483_647,
-      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
-      doctorBudgets: { antigravityMs: 40, opencodeMs: 40 },
-      antigravity: {
-        probe({ signal }) {
-          agSignal = signal;
-          return new Promise(() => {});
+    // Keep the event loop ref'd across pure mock promises while startCall()'s unref'd sub-budget timers run (Node 22 macOS).
+    const keepAlive = setTimeout(() => {}, 5_000);
+    try {
+      let agSignal = null;
+      let ocSignal = null;
+      const report = await executeBridgeTool('bridge_doctor', {}, {
+        stateDir: fixture.stateDir,
+        registryDir: path.join(fixture.root, 'absent-registry'),
+        parentPid: 2_147_483_647,
+        env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+        doctorBudgets: { antigravityMs: 40, opencodeMs: 40 },
+        antigravity: {
+          probe({ signal }) {
+            agSignal = signal;
+            return new Promise(() => {});
+          },
         },
-      },
-      opencode: {
-        probe({ signal }) {
-          ocSignal = signal;
-          return new Promise(() => {});
+        opencode: {
+          probe({ signal }) {
+            ocSignal = signal;
+            return new Promise(() => {});
+          },
         },
-      },
-    });
-    assert.equal(agSignal?.aborted, true, 'Antigravity sub-budget signal must be aborted on expiry');
-    assert.equal(ocSignal?.aborted, true, 'OpenCode sub-budget signal must be aborted on expiry');
-    assert.ok(report.checks.some(c => c.name === 'platform'), 'completed platform check preserved');
-    assert.ok(report.checks.some(c => c.name === 'state_directory'), 'completed state_directory check preserved');
-    assert.ok(report.checks.some(c => c.name === 'caller'), 'completed caller check preserved');
-    const agCheck = report.checks.find(c => c.name === 'antigravity_host');
-    const ocCheck = report.checks.find(c => c.name === 'opencode_service');
-    assert.equal(agCheck?.status, 'warning');
-    assert.equal(ocCheck?.status, 'warning');
-    assert.deepEqual(report.issues.find(i => i.check === 'antigravity_host'), {
-      check: 'antigravity_host', status: 'warning', reason: 'route_unverified',
-    });
-    assert.deepEqual(report.issues.find(i => i.check === 'opencode_service'), {
-      check: 'opencode_service', status: 'warning', reason: 'route_unverified',
-    });
+      });
+      assert.equal(agSignal?.aborted, true, 'Antigravity sub-budget signal must be aborted on expiry');
+      assert.equal(ocSignal?.aborted, true, 'OpenCode sub-budget signal must be aborted on expiry');
+      assert.ok(report.checks.some(c => c.name === 'platform'), 'completed platform check preserved');
+      assert.ok(report.checks.some(c => c.name === 'state_directory'), 'completed state_directory check preserved');
+      assert.ok(report.checks.some(c => c.name === 'caller'), 'completed caller check preserved');
+      const agCheck = report.checks.find(c => c.name === 'antigravity_host');
+      const ocCheck = report.checks.find(c => c.name === 'opencode_service');
+      assert.equal(agCheck?.status, 'warning');
+      assert.equal(ocCheck?.status, 'warning');
+      assert.deepEqual(report.issues.find(i => i.check === 'antigravity_host'), {
+        check: 'antigravity_host', status: 'warning', reason: 'route_unverified',
+      });
+      assert.deepEqual(report.issues.find(i => i.check === 'opencode_service'), {
+        check: 'opencode_service', status: 'warning', reason: 'route_unverified',
+      });
+    } finally {
+      clearTimeout(keepAlive);
+    }
   }
 
   // 2. Unexpected provider error is isolated into fail (internal_error) without leaking private details or discarding sibling checks.
@@ -3252,32 +3258,37 @@ test('R9 C8-P1-1: bridgeDoctor isolates per-provider sub-budget timeouts and une
   // 3. Outer cancellation rethrows AbortError and aborts all linked provider signals via doctorAbort.
   {
     const fixture = await nativeFixture(t);
-    const ac = new AbortController();
-    let agSignal = null;
-    let ocSignal = null;
-    const doctorPromise = executeBridgeTool('bridge_doctor', {}, {
-      stateDir: fixture.stateDir,
-      registryDir: path.join(fixture.root, 'absent-registry'),
-      parentPid: 2_147_483_647,
-      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
-      signal: ac.signal,
-      antigravity: {
-        probe({ signal }) {
-          agSignal = signal;
-          ac.abort();
-          return new Promise(() => {});
+    const keepAlive = setTimeout(() => {}, 5_000);
+    try {
+      const ac = new AbortController();
+      let agSignal = null;
+      let ocSignal = null;
+      const doctorPromise = executeBridgeTool('bridge_doctor', {}, {
+        stateDir: fixture.stateDir,
+        registryDir: path.join(fixture.root, 'absent-registry'),
+        parentPid: 2_147_483_647,
+        env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+        signal: ac.signal,
+        antigravity: {
+          probe({ signal }) {
+            agSignal = signal;
+            ac.abort();
+            return new Promise(() => {});
+          },
         },
-      },
-      opencode: {
-        probe({ signal }) {
-          ocSignal = signal;
-          return new Promise(() => {});
+        opencode: {
+          probe({ signal }) {
+            ocSignal = signal;
+            return new Promise(() => {});
+          },
         },
-      },
-    });
-    await assert.rejects(doctorPromise, { name: 'AbortError' });
-    assert.equal(agSignal?.aborted, true);
-    if (ocSignal) assert.equal(ocSignal.aborted, true);
+      });
+      await assert.rejects(doctorPromise, { name: 'AbortError' });
+      assert.equal(agSignal?.aborted, true);
+      if (ocSignal) assert.equal(ocSignal.aborted, true);
+    } finally {
+      clearTimeout(keepAlive);
+    }
   }
 });
 
@@ -3363,56 +3374,61 @@ test('R9 C8-P2-6: inspectStateDirectory retries transient probe cleanup errors a
 });
 
 test('R9 C8-P2-7: runCoalescedPanelScan disposes upstream deadline timer immediately when last waiter aborts even if scan hangs', async t => {
-  const fixture = await nativeFixture(t);
-  const owner = `codex-dispose-${randomUUID()}`;
-  const claudeConfigDir = path.join(fixture.root, 'claude-config');
-  const registryDir = path.join(fixture.root, 'registry');
-  fs.mkdirSync(path.join(claudeConfigDir, 'projects'), { recursive: true });
-  fs.mkdirSync(registryDir, { recursive: true });
+  const keepAlive = setTimeout(() => {}, 5_000);
+  try {
+    const fixture = await nativeFixture(t);
+    const owner = `codex-dispose-${randomUUID()}`;
+    const claudeConfigDir = path.join(fixture.root, 'claude-config');
+    const registryDir = path.join(fixture.root, 'registry');
+    fs.mkdirSync(path.join(claudeConfigDir, 'projects'), { recursive: true });
+    fs.mkdirSync(registryDir, { recursive: true });
 
-  let scanStarted;
-  const started = new Promise(resolve => { scanStarted = resolve; });
-  let upstreamSignal = null;
+    let scanStarted;
+    const started = new Promise(resolve => { scanStarted = resolve; });
+    let upstreamSignal = null;
 
-  // Capture 55s deadline timer IDs created by startCall and track when clearTimeout releases them.
-  const origSetTimeout = globalThis.setTimeout;
-  const origClearTimeout = globalThis.clearTimeout;
-  const pending55sTimers = new Set();
-  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
-    const id = origSetTimeout(fn, ms, ...args);
-    if (ms >= 50_000 && ms <= 60_000) pending55sTimers.add(id);
-    return id;
-  });
-  t.mock.method(globalThis, 'clearTimeout', id => {
-    pending55sTimers.delete(id);
-    return origClearTimeout(id);
-  });
+    // Capture 55s deadline timer IDs created by startCall and track when clearTimeout releases them.
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const pending55sTimers = new Set();
+    t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+      const id = origSetTimeout(fn, ms, ...args);
+      if (ms >= 50_000 && ms <= 60_000) pending55sTimers.add(id);
+      return id;
+    });
+    t.mock.method(globalThis, 'clearTimeout', id => {
+      pending55sTimers.delete(id);
+      return origClearTimeout(id);
+    });
 
-  const ac = new AbortController();
-  const panelPromise = executeBridgeTool('bridge_panel', {}, {
-    stateDir: fixture.stateDir,
-    registryDir,
-    signal: ac.signal,
-    metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
-    env: {
-      CODEX_APP_TOOLS_PIPE_PATH: process.platform === 'win32' ? `\\\\.\\pipe\\unused-${randomUUID()}` : `/tmp/unused-${randomUUID().slice(0, 12)}.sock`,
-      CLAUDE_CONFIG_DIR: claudeConfigDir,
-      MULTI_AGENT_BRIDGE_DAEMON: 'off',
-    },
-    antigravity: {
-      list({ signal }) {
-        upstreamSignal = signal;
-        scanStarted();
-        // Deliberately ignore signal and never settle to prove upstream.dispose() runs on abort, not .finally().
-        return new Promise(() => {});
+    const ac = new AbortController();
+    const panelPromise = executeBridgeTool('bridge_panel', {}, {
+      stateDir: fixture.stateDir,
+      registryDir,
+      signal: ac.signal,
+      metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
+      env: {
+        CODEX_APP_TOOLS_PIPE_PATH: process.platform === 'win32' ? `\\\\.\\pipe\\unused-${randomUUID()}` : `/tmp/unused-${randomUUID().slice(0, 12)}.sock`,
+        CLAUDE_CONFIG_DIR: claudeConfigDir,
+        MULTI_AGENT_BRIDGE_DAEMON: 'off',
       },
-    },
-  });
+      antigravity: {
+        list({ signal }) {
+          upstreamSignal = signal;
+          scanStarted();
+          // Deliberately ignore signal and never settle to prove upstream.dispose() runs on abort, not .finally().
+          return new Promise(() => {});
+        },
+      },
+    });
 
-  await started;
-  assert.ok(pending55sTimers.size >= 1, 'upstream 55s deadline timer should be active while scan runs');
-  ac.abort();
-  await assert.rejects(panelPromise, { name: 'AbortError' });
-  assert.equal(upstreamSignal?.aborted, true);
-  assert.equal(pending55sTimers.size, 0, 'all 55s deadline timers must be disposed immediately on abort even when scan hangs');
+    await started;
+    assert.ok(pending55sTimers.size >= 1, 'upstream 55s deadline timer should be active while scan runs');
+    ac.abort();
+    await assert.rejects(panelPromise, { name: 'AbortError' });
+    assert.equal(upstreamSignal?.aborted, true);
+    assert.equal(pending55sTimers.size, 0, 'all 55s deadline timers must be disposed immediately on abort even when scan hangs');
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });

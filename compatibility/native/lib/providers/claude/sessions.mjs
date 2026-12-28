@@ -430,7 +430,7 @@ async function selectEndpoint(directory, records, { signal, probe, connect, skip
         await proveProcess(record, 'target', { signal, probe });
         endpoint = readEndpoint(directory, record, 'target', 'Claude session changed while resolving its inbox. Select its current conversation and retry.');
       }
-      if (connect) await probeClaudeInbox({ socketPath: endpoint.socketPath, signal, timeoutMs: Math.min(1000, remainingMs(signal)) });
+      if (connect) await probeClaudeInbox({ socketPath: endpoint.socketPath, signal, timeoutMs: 1000 });
       return endpoint;
     } catch (error) {
       if (signal?.aborted && signal.reason?.code !== 'BRIDGE_DEADLINE') throwIfStopped(signal);
@@ -593,15 +593,25 @@ function checkToken(token) {
 export async function probeClaudeInbox({ socketPath, signal, timeoutMs = 1500 }) {
   throwIfStopped(signal);
   checkEndpoint(socketPath);
+  const rem = remainingMs(signal);
+  const deadlineBinding = deadlineOf(signal) !== undefined && rem <= timeoutMs;
   return new Promise((resolveProbe, rejectProbe) => {
     const socket = connect({ path: socketPath });
     let finished = false;
-    const timeout = setTimeout(() => finish(failure('A Claude inbox did not accept a local connection in time. Its availability is inconclusive.',
-      'target_unverified')), timeoutMs);
+    let timeout = null;
+    if (!deadlineBinding) {
+      timeout = setTimeout(() => {
+        if (signal?.aborted || remainingMs(signal) <= 0) {
+          return finish(signal?.aborted ? stopError(signal) : new CallDeadlineError(signal));
+        }
+        finish(failure('A Claude inbox did not accept a local connection in time. Its availability is inconclusive.',
+          'target_unverified'));
+      }, Math.max(1, Math.ceil(timeoutMs)));
+    }
     function finish(error) {
       if (finished) return;
       finished = true;
-      clearTimeout(timeout);
+      if (timeout) { clearTimeout(timeout); timeout = null; }
       signal?.removeEventListener('abort', onAbort);
       socket.destroy();
       if (error) rejectProbe(error);

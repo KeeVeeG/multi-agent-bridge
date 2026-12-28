@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
 import { ABNORMAL_CLOSE, DaemonUnavailableError, NOT_RUNNING_MESSAGE, TerminalNotLoadedError, openDaemon, queueTargetRefusal, queueToTerminalThread, readDaemonVersions } from '../lib/providers/codex/daemon.mjs';
-import { CallDeadlineError, inquire, startCall } from '../lib/call-time.mjs';
+import { CallDeadlineError, inquire, remainingMs, setCallPhase, startCall } from '../lib/call-time.mjs';
 import { codexProvider, codexThreadId } from '../lib/providers/codex/index.mjs';
 import { codexHome } from '../lib/providers/codex/settings.mjs';
 import { resolveCodexExecutable } from '../lib/providers/codex/binary.mjs';
@@ -1876,4 +1876,298 @@ test('R12 C4-P2-1: postOpenCloseError classifies clean exit(0) and permission-de
     c.emit('close', closeCode, null);
     await assert.rejects(() => pending, check, label);
   }
+});
+
+test('R13 C4-P1-2: openDaemon and request() resolve stopped signals consistently, skip binding timers, ceil delays, and isolate kept connections', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+
+  function wsTextFrame(obj) {
+    const b = Buffer.from(JSON.stringify(obj));
+    const h = b.length < 126 ? Buffer.from([0x81, b.length]) : Buffer.from([0x81, 126, b.length >> 8, b.length & 255]);
+    return Buffer.concat([h, b]);
+  }
+
+  let nextChild;
+  const origSpawn = childProcess.spawn;
+  const mockSpawn = t.mock.method(childProcess, 'spawn', (cmd, args, opts) =>
+    cmd === 'mock-r13-daemon' ? nextChild(args, opts) : origSpawn(cmd, args, opts));
+  syncBuiltinESMExports();
+  t.after(() => { mockSpawn.mock.restore(); syncBuiltinESMExports(); });
+
+  function makeChild({ onUpgrade, onRpc, silentUpgrade = false, silentInit = false, silentRead = false, silentTurn = false } = {}) {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.unref = () => {};
+    child.killed = false;
+    child.kill = () => { child.killed = true; child.exitCode = 0; return true; };
+    const written = [];
+    const methods = [];
+    const decoder = new FrameDecoder({ upgraded: true, clientFrames: true });
+    let buf = Buffer.alloc(0);
+    let upgraded = false;
+    child.stdin.on('data', chunk => {
+      written.push(chunk);
+      if (silentUpgrade) return;
+      let data = chunk;
+      if (!upgraded) {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        upgraded = true;
+        onUpgrade?.();
+        const key = /Sec-WebSocket-Key: (.+)\r\n/i.exec(buf.subarray(0, end).toString('latin1'))[1].trim();
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+        data = buf.subarray(end + 4);
+        if (!data.length) return;
+      }
+      for (const ev of decoder.push(data)) {
+        if (ev.type !== 'text') continue;
+        const req = JSON.parse(ev.text);
+        methods.push(req.method);
+        onRpc?.(req, child);
+        if (req.method === 'initialize' && !silentInit) {
+          child.stdout.write(wsTextFrame({ id: req.id, result: { userAgent: 'r13-daemon' } }));
+        } else if (req.method === 'thread/read' && !silentRead) {
+          child.stdout.write(wsTextFrame({ id: req.id, result: { thread: { id: req.params.threadId, status: { type: 'idle' } } } }));
+        } else if (req.method === 'turn/start' && !silentTurn) {
+          child.stdout.write(wsTextFrame({ id: req.id, result: { turn: { id: 'turn-r13' } } }));
+        }
+      }
+    });
+    return { child, written, methods };
+  }
+
+  // 1. Post-spawn monotonically expired BRIDGE_DEADLINE and ATTEMPT_TIMEOUT abort before arming connectTimer or writing WS upgrade.
+  await t.test('post-spawn expired signal skips connectTimer and WS upgrade write', async sub => {
+    let fakeNow = 10_000;
+    sub.mock.method(performance, 'now', () => fakeNow);
+
+    const captured = [];
+    let capture = false;
+    sub.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (capture) captured.push(delay);
+      return realSetTimeout(fn, delay, ...rest);
+    });
+
+    // 1a. BRIDGE_DEADLINE expires synchronously inside spawn().
+    const call = startCall({ deadlineMs: 500, startedAt: fakeNow });
+    sub.after(() => call.dispose());
+    setCallPhase(call.signal, 'route');
+    let spawned;
+    nextChild = () => {
+      fakeNow += 600;
+      spawned = makeChild();
+      return spawned.child;
+    };
+    let trace;
+    capture = true;
+    await assert.rejects(
+      runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'send', app: 'codex' }, () => {
+        trace = currentTraceId();
+        return openDaemon({ command: 'mock-r13-daemon', args: [], signal: call.signal, timeoutMs: 5_000 });
+      }),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
+    );
+    capture = false;
+    assert.equal(spawned.written.length, 0, 'expired post-spawn BRIDGE_DEADLINE must not write WS upgrade');
+    assert.equal(spawned.child.killed, true);
+    assert.equal(captured.includes(5_000), false, 'expired post-spawn signal must not arm connectTimer');
+    const openEv = readDiagnosticEvents({ stateDir: fixture.stateDir, trace, limit: 50 })
+      .find(e => e.comp === 'codex' && e.phase === 'daemon_open');
+    assert.equal(openEv?.err_code, 'BRIDGE_DEADLINE');
+    assert.equal(openEv?.reason, 'deadline');
+
+    // 1b. Non-binding ATTEMPT_TIMEOUT expires synchronously inside spawn() -> DaemonUnavailableError with code DAEMON_TIMEOUT.
+    fakeNow = 20_000;
+    const wideCall = startCall({ deadlineMs: 30_000, startedAt: fakeNow });
+    sub.after(() => wideCall.dispose());
+    let attemptErr = null;
+    await inquire(async attempt => {
+      nextChild = () => {
+        fakeNow += 1_500; // past 1 s attempt, inside 30 s wideCall
+        spawned = makeChild();
+        return spawned.child;
+      };
+      try {
+        return await openDaemon({ command: 'mock-r13-daemon', args: [], signal: attempt.signal, timeoutMs: 5_000 });
+      } catch (err) {
+        attemptErr = err;
+        throw err;
+      }
+    }, { signal: wideCall.signal, attempts: 1, attemptMs: 1_000 }).catch(() => {});
+    assert.ok(attemptErr instanceof DaemonUnavailableError && attemptErr.code === 'DAEMON_TIMEOUT');
+    assert.equal(spawned.written.length, 0, 'expired post-spawn ATTEMPT_TIMEOUT must not write WS upgrade');
+  });
+
+  // 2. Monotonically expired signal right after initialize response prevents notify('initialized', {}) in afterUpgrade().
+  await t.test('afterUpgrade checks stopped signal before sending initialized notification', async sub => {
+    let fakeNow = 30_000;
+    sub.mock.method(performance, 'now', () => fakeNow);
+    const call = startCall({ deadlineMs: 500, startedAt: fakeNow });
+    sub.after(() => call.dispose());
+    setCallPhase(call.signal, 'route');
+
+    let spawned;
+    nextChild = () => {
+      spawned = makeChild({
+        onRpc(req) {
+          if (req.method === 'initialize') fakeNow += 600;
+        },
+      });
+      return spawned.child;
+    };
+    await assert.rejects(
+      openDaemon({ command: 'mock-r13-daemon', args: [], signal: call.signal, timeoutMs: 5_000 }),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+    );
+    assert.equal(spawned.methods.includes('initialized'), false, 'must not send initialized after signal expires');
+    assert.equal(spawned.child.killed, true);
+  });
+
+  // 3. Binding signal skips both connectTimer and pre-open initialize timer, letting BRIDGE_DEADLINE win without competition.
+  await t.test('binding signal skips competing connectTimer and pre-open initialize timer', async sub => {
+    let fakeNow = 40_000.0;
+    sub.mock.method(performance, 'now', () => fakeNow);
+    const call = startCall({ deadlineMs: 80, startedAt: fakeNow });
+    sub.after(() => call.dispose());
+    setCallPhase(call.signal, 'route');
+
+    const daemonTimers = [];
+    let capture = false;
+    sub.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (capture) daemonTimers.push(delay);
+      return realSetTimeout(fn, delay, ...rest);
+    });
+
+    nextChild = () => makeChild({
+      silentInit: true,
+      onUpgrade() { fakeNow += 0.5; },
+    }).child;
+
+    fakeNow = 40_000.7; // inquire sees rem = 79.3 ms
+    await assert.rejects(
+      inquire(async attempt => {
+        capture = true;
+        const p = openDaemon({ command: 'mock-r13-daemon', args: [], signal: attempt.signal, timeoutMs: attempt.timeoutMs });
+        p.finally(() => { capture = false; }).catch(() => {});
+        return p;
+      }, { signal: call.signal, attempts: 1, attemptMs: 5_000 }),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
+    );
+    assert.deepEqual(daemonTimers, [], `binding signal must not arm connectTimer or initialize timer; saw ${JSON.stringify(daemonTimers)}`);
+  });
+
+  // 4. Non-binding timers ceil fractional limits and check expired signals first when firing late (including post-open mutating delivery_unconfirmed).
+  await t.test('non-binding request timer ceils fractional limit and checks stopped signal first', async sub => {
+    let fakeNow = 50_000.0;
+    sub.mock.method(performance, 'now', () => fakeNow);
+
+    const captured = [];
+    let capture = false;
+    sub.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (capture) {
+        const handle = { cancelled: false, fn, delay };
+        captured.push(handle);
+        return handle;
+      }
+      return realSetTimeout(fn, delay, ...rest);
+    });
+    sub.mock.method(globalThis, 'clearTimeout', handle => {
+      if (handle && typeof handle === 'object' && 'cancelled' in handle) {
+        handle.cancelled = true;
+        return;
+      }
+      return realClearTimeout(handle);
+    });
+
+    // 4a. Ceiled fractional request limit (80.3 -> 81) and late-firing timer yields to expired BRIDGE_DEADLINE with delivery_unconfirmed.
+    nextChild = () => makeChild({ silentTurn: true }).child;
+    const conn = await openDaemon({ command: 'mock-r13-daemon', args: [] });
+    sub.after(() => conn.close());
+
+    const call = startCall({ deadlineMs: 10_000, startedAt: fakeNow });
+    sub.after(() => call.dispose());
+    setCallPhase(call.signal, 'dispatch');
+
+    captured.length = 0;
+    capture = true;
+    let trace;
+    const pending = runWithDiagContext(
+      { stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'send', app: 'codex' },
+      () => {
+        trace = currentTraceId();
+        return conn.request('turn/start', { threadId: 't-mut' }, { mutating: true, signal: call.signal, timeoutMs: 80.3 });
+      },
+    );
+    capture = false;
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].delay, 81, 'request timer must ceil fractional limit 80.3 to 81');
+
+    fakeNow += 12_000; // pass 10 s call deadline before timer fires
+    captured[0].fn();
+    await assert.rejects(
+      pending,
+      err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.deliveryUnknown === true,
+    );
+    const rpcEv = readDiagnosticEvents({ stateDir: fixture.stateDir, trace, limit: 50 })
+      .find(e => e.comp === 'codex' && e.phase === 'daemon_rpc');
+    assert.equal(rpcEv?.err_code, 'BRIDGE_DEADLINE');
+    assert.equal(rpcEv?.reason, 'delivery_unconfirmed');
+    assert.equal(rpcEv?.wrote, true);
+
+    // 4b. Late-firing connectTimer yields to monotonically expired BRIDGE_DEADLINE.
+    fakeNow = 70_000.0;
+    const openCall = startCall({ deadlineMs: 500, startedAt: fakeNow });
+    sub.after(() => openCall.dispose());
+    setCallPhase(openCall.signal, 'route');
+    nextChild = () => makeChild({ silentUpgrade: true }).child;
+    captured.length = 0;
+    capture = true;
+    const openPending = openDaemon({ command: 'mock-r13-daemon', args: [], signal: openCall.signal, timeoutMs: 200.2 });
+    capture = false;
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].delay, 201);
+    fakeNow += 600; // pass openCall 500 ms deadline before connectTimer runs
+    captured[0].fn();
+    await assert.rejects(
+      openPending,
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+    );
+  });
+
+  // 5. Post-open requests on a kept connection are NOT poisoned by a disposed routing attempt.signal.
+  await t.test('post-open requests on kept connection ignore disposed routing attempt.signal', async sub => {
+    let fakeNow = 90_000.0;
+    sub.mock.method(performance, 'now', () => fakeNow);
+
+    const outerCall = startCall({ deadlineMs: 30_000, startedAt: fakeNow });
+    sub.after(() => outerCall.dispose());
+
+    nextChild = () => makeChild().child;
+    let routingAttemptSignal;
+    const keptConn = await inquire(async attempt => {
+      routingAttemptSignal = attempt.signal;
+      return openDaemon({ command: 'mock-r13-daemon', args: [], signal: attempt.signal, timeoutMs: attempt.timeoutMs });
+    }, { signal: outerCall.signal, attempts: 1, attemptMs: 500 });
+    sub.after(() => keptConn.close());
+
+    // Advance clock past the disposed routing attempt's 500 ms deadline (attempt.signal is not aborted, but remainingMs <= 0).
+    fakeNow += 1_000;
+    assert.ok(remainingMs(routingAttemptSignal) <= 0);
+    assert.equal(routingAttemptSignal.aborted, false);
+
+    // Both a call with no requestSignal and a call with outerCall.signal must succeed cleanly.
+    const r1 = await keptConn.request('thread/read', { threadId: 't-kept-1' });
+    assert.equal(r1.thread.id, 't-kept-1');
+    const r2 = await keptConn.request('thread/read', { threadId: 't-kept-2' }, { signal: outerCall.signal, timeoutMs: 5_000 });
+    assert.equal(r2.thread.id, 't-kept-2');
+  });
 });

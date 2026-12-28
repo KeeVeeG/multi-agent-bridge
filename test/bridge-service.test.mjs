@@ -7,6 +7,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
+import { deadlineOf, remainingMs, startCall } from '../lib/call-time.mjs';
 import { readDiagnosticEvents, resetDiagnosticsCache } from '../lib/diagnostics.mjs';
 import { manualLedgerPaths, manualRecordKey } from '../lib/manual-ledger.mjs';
 import { testing as manualTesting } from '../lib/manual-service.mjs';
@@ -200,6 +201,7 @@ test('R12 C8-P2-2: executeBridgeTool logs settlement_failed for panel_send and p
       'panel_send',
       { app: 'opencode', target_id: oc.sessionId, message: 'Healthy manual send', message_id: 'r12-diag-ok' },
       {
+        platform: 'win32',
         stateDir: fixture.stateDir,
         metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
         env: {
@@ -235,6 +237,7 @@ test('R12 C8-P2-2: executeBridgeTool logs settlement_failed for panel_send and p
       'panel_send',
       { app: 'opencode', target_id: oc.sessionId, message: 'Notice settlement fails', message_id: 'r12-diag-notice-settle' },
       {
+        platform: 'win32',
         stateDir: fixture.stateDir,
         metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
         env: {
@@ -285,6 +288,7 @@ test('R12 C8-P2-2: executeBridgeTool logs settlement_failed for panel_send and p
       'panel_send',
       { app: 'opencode', target_id: oc.sessionId, message: 'Primary shadow settlement fails', message_id: 'r12-diag-primary-settle' },
       {
+        platform: 'win32',
         stateDir: fixture.stateDir,
         metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
         env: {
@@ -316,6 +320,7 @@ test('R12 C8-P2-2: executeBridgeTool logs settlement_failed for panel_send and p
       onNotice: () => { retryNoticePosted = true; },
     });
     const ctx = {
+      platform: 'win32',
       stateDir: fixture.stateDir,
       metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
       env: {
@@ -514,4 +519,322 @@ test('R12 C8-P2-3: healthy OpenCode caller surfaces Codex, Claude, and Antigravi
     /Start a live Claude Code, Codex, or Antigravity conversation so OpenCode has a reachable peer\./i,
   );
   assert.doesNotMatch(JSON.stringify(allUnused), /OC_CALLER_SECRET_PW/);
+});
+
+// ---------------------------------------------------------------------------
+// [R13 C8 P2-1] bridgeDoctor binding outer signal vs strictly shorter sub-budgets
+// ---------------------------------------------------------------------------
+
+test('R13 C8-P2-1: bridgeDoctor links directly to binding outer signal without competing timers and propagates outer BRIDGE_DEADLINE', async t => {
+  // 1. Binding outer deadline during caller phase propagates BRIDGE_DEADLINE (never swallowed as caller_unverified).
+  {
+    const fixture = await nativeFixture(t);
+    const keepAlive = setTimeout(() => {}, 5_000);
+    const outer = startCall({ deadlineMs: 80 });
+    let observedSignal = null;
+    try {
+      await assert.rejects(
+        executeBridgeTool('bridge_doctor', {}, {
+          stateDir: fixture.stateDir,
+          registryDir: path.join(fixture.root, 'absent-registry'),
+          opencodeClient: true,
+          metadata: { [OPENCODE_META_KEY]: 'ses_outer_bind_1' },
+          signal: outer.signal,
+          env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+          doctorBudgets: { callerMs: 20_000, antigravityMs: 10_000, opencodeMs: 10_000 },
+          opencode: {
+            get({ signal }) {
+              observedSignal = signal;
+              return new Promise(() => {});
+            },
+          },
+        }),
+        err => err?.code === 'BRIDGE_DEADLINE' && err?.reason === 'deadline' && err?.phase === 'caller',
+      );
+      assert.equal(observedSignal, outer.signal, 'binding outer signal must be passed directly to caller verification without a competing startCall timer');
+      assert.equal(deadlineOf(observedSignal), deadlineOf(outer.signal));
+    } finally {
+      outer.dispose();
+      clearTimeout(keepAlive);
+    }
+  }
+
+  // 1b. Strictly shorter caller sub-budget produces caller_unverified warning while outer signal stays alive.
+  {
+    const fixture = await nativeFixture(t);
+    const keepAlive = setTimeout(() => {}, 5_000);
+    const outer = startCall({ deadlineMs: 5_000 });
+    let observedSignal = null;
+    try {
+      const report = await executeBridgeTool('bridge_doctor', {}, {
+        stateDir: fixture.stateDir,
+        registryDir: path.join(fixture.root, 'absent-registry'),
+        opencodeClient: true,
+        metadata: { [OPENCODE_META_KEY]: 'ses_sub_budget_1' },
+        signal: outer.signal,
+        env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+        doctorBudgets: { callerMs: 35 },
+        opencode: {
+          get({ signal }) {
+            observedSignal = signal;
+            return new Promise(() => {});
+          },
+          probe: async () => ({ reachable: false, reason: 'route_unavailable', detail: 'OpenCode local service is unavailable.' }),
+        },
+      });
+      assert.notEqual(observedSignal, outer.signal, 'strictly shorter caller sub-budget creates a dedicated sub-signal');
+      assert.equal(observedSignal?.aborted, true);
+      assert.equal(outer.signal.aborted, false);
+      assert.deepEqual(report.issues.find(i => i.check === 'caller'), {
+        check: 'caller', status: 'warning', reason: 'caller_unverified',
+      });
+    } finally {
+      outer.dispose();
+      clearTimeout(keepAlive);
+    }
+  }
+
+  // 2. Binding outer deadline during provider doctor phase propagates BRIDGE_DEADLINE (never swallowed as route_unverified).
+  {
+    const fixture = await nativeFixture(t);
+    const keepAlive = setTimeout(() => {}, 5_000);
+    const outer = startCall({ deadlineMs: 80 });
+    let agSignal = null;
+    let ocSignal = null;
+    try {
+      await assert.rejects(
+        executeBridgeTool('bridge_doctor', {}, {
+          stateDir: fixture.stateDir,
+          registryDir: path.join(fixture.root, 'absent-registry'),
+          parentPid: 2_147_483_647,
+          signal: outer.signal,
+          env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+          doctorBudgets: { callerMs: 20_000, antigravityMs: 10_000, opencodeMs: 10_000 },
+          antigravity: {
+            probe({ signal }) {
+              agSignal = signal;
+              return new Promise(() => {});
+            },
+          },
+          opencode: {
+            probe({ signal }) {
+              ocSignal = signal;
+              return new Promise(() => {});
+            },
+          },
+        }),
+        err => err?.code === 'BRIDGE_DEADLINE' && err?.reason === 'deadline',
+      );
+      assert.equal(agSignal, outer.signal, 'binding outer signal must link directly to Antigravity doctor without competing timer');
+      assert.equal(ocSignal, outer.signal, 'binding outer signal must link directly to OpenCode doctor without competing timer');
+      assert.equal(agSignal?.aborted, true);
+      assert.equal(ocSignal?.aborted, true);
+    } finally {
+      outer.dispose();
+      clearTimeout(keepAlive);
+    }
+  }
+
+  // 3. Strictly shorter sub-budget stays isolated as warning while outer signal is still alive,
+  //    and outer monotonic expiry still wins if outer deadline has elapsed.
+  {
+    const fixture = await nativeFixture(t);
+    const keepAlive = setTimeout(() => {}, 5_000);
+    const outer = startCall({ deadlineMs: 5_000 });
+    let agSignal = null;
+    try {
+      const report = await executeBridgeTool('bridge_doctor', {}, {
+        stateDir: fixture.stateDir,
+        registryDir: path.join(fixture.root, 'absent-registry'),
+        parentPid: 2_147_483_647,
+        signal: outer.signal,
+        env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+        doctorBudgets: { antigravityMs: 35 },
+        antigravity: {
+          probe({ signal }) {
+            agSignal = signal;
+            return new Promise(() => {});
+          },
+        },
+      });
+      assert.notEqual(agSignal, outer.signal, 'strictly shorter sub-budget creates a dedicated sub-signal');
+      assert.equal(agSignal?.aborted, true);
+      assert.equal(outer.signal.aborted, false);
+      assert.deepEqual(report.issues.find(i => i.check === 'antigravity_host'), {
+        check: 'antigravity_host', status: 'warning', reason: 'route_unverified',
+      });
+    } finally {
+      outer.dispose();
+      clearTimeout(keepAlive);
+    }
+  }
+
+  // 4. Strictly shorter sub-budget when outer signal expires monotonically before timer callbacks -> outer BRIDGE_DEADLINE wins.
+  {
+    const fixture = await nativeFixture(t);
+    const keepAlive = setTimeout(() => {}, 5_000);
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    const outer = startCall({ deadlineMs: 200 });
+    let observedSubSignal = null;
+    try {
+      await assert.rejects(
+        executeBridgeTool('bridge_doctor', {}, {
+          stateDir: fixture.stateDir,
+          registryDir: path.join(fixture.root, 'absent-registry'),
+          parentPid: 2_147_483_647,
+          signal: outer.signal,
+          env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+          doctorBudgets: { antigravityMs: 80 },
+          antigravity: {
+            probe({ signal }) {
+              observedSubSignal = signal;
+              // Advance monotonically past outer.signal's deadline before either timer callback runs.
+              const waitMs = Math.max(1, Math.ceil(remainingMs(outer.signal)) + 10);
+              Atomics.wait(sleepBuf, 0, 0, waitMs);
+              throw Object.assign(new Error('sub-budget expired'), { code: 'BRIDGE_DEADLINE' });
+            },
+          },
+        }),
+        err => err?.code === 'BRIDGE_DEADLINE' && err?.reason === 'deadline',
+      );
+      assert.notEqual(observedSubSignal, outer.signal, 'subcase must exercise the strictly shorter sub-budget path');
+    } finally {
+      outer.dispose();
+      clearTimeout(keepAlive);
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// [R13 C8 P2-2] codexUnused preserves Codex isolatedDoctorFailure diagnoses
+// ---------------------------------------------------------------------------
+
+test('R13 C8-P2-2: bridgeDoctor preserves Codex route_unverified and internal_error isolatedDoctorFailure diagnoses instead of dropping Codex as unused', async t => {
+  const fixture = await nativeFixture(t);
+  const emptyRegistry = path.join(fixture.root, 'empty-claude-reg');
+  fs.mkdirSync(emptyRegistry, { recursive: true, mode: 0o700 });
+
+  const oc = await startOpenCodeStub(t, { password: 'OC_R13_CODEX_UNUSED_PW' });
+  const baseOcCtx = {
+    stateDir: fixture.stateDir,
+    registryDir: emptyRegistry,
+    opencodeClient: true,
+    metadata: { [OPENCODE_META_KEY]: oc.sessionId },
+  };
+  const ocEnv = {
+    MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    MULTI_AGENT_BRIDGE_OPENCODE_URL: oc.url,
+    MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: oc.password,
+  };
+
+  // 1. Codex isolatedDoctorFailure(timedOut=true -> route_unverified) is surfaced, not dropped to generic route_unavailable.
+  {
+    const keepAlive = setTimeout(() => {}, 5_000);
+    const hangingSshSpawn = () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      return child;
+    };
+    try {
+      const report = await executeBridgeTool('bridge_doctor', {}, {
+        ...baseOcCtx,
+        platform: 'darwin',
+        sshSpawn: hangingSshSpawn,
+        doctorBudgets: { codexMs: 35 },
+        env: {
+          ...ocEnv,
+          MULTI_AGENT_BRIDGE_SSH_HOST: 'codex-win-host',
+        },
+      });
+      assert.equal(report.application, 'opencode');
+      assert.equal(report.ready, false);
+      assert.deepEqual(report.issues.find(i => i.check === 'codex_context'), {
+        check: 'codex_context', status: 'warning', reason: 'route_unverified',
+      });
+      assert.equal(report.diagnosis?.reason, 'route_unverified', 'Codex isolated timeout diagnosis must not be dropped as unused');
+      assert.match(report.diagnosis?.next_action ?? '', /Codex/i);
+    } finally {
+      clearTimeout(keepAlive);
+    }
+  }
+
+  // 2. Codex isolatedDoctorFailure(timedOut=false -> internal_error) is surfaced, not dropped to generic route_unavailable.
+  {
+    const crashingDesktop = {};
+    Object.defineProperty(crashingDesktop, 'connectMs', {
+      enumerable: true,
+      get() {
+        throw new Error('private codex doctor internal crash');
+      },
+    });
+    const report = await executeBridgeTool('bridge_doctor', {}, {
+      ...baseOcCtx,
+      platform: 'win32',
+      desktop: crashingDesktop,
+      env: ocEnv,
+    });
+    assert.equal(report.application, 'opencode');
+    assert.equal(report.ready, false);
+    assert.deepEqual(report.issues.find(i => i.check === 'codex_context'), {
+      check: 'codex_context', status: 'fail', reason: 'internal_error',
+    });
+    assert.equal(report.diagnosis?.reason, 'internal_error', 'Codex isolated internal_error diagnosis must not be dropped as unused');
+    assert.match(report.diagnosis?.next_action ?? '', /Codex/i);
+    assert.doesNotMatch(JSON.stringify(report), /private codex doctor internal crash|OC_R13_CODEX_UNUSED_PW/);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// [R13 C8 P2-3] doctorFact strips trailing '; retry...' from non-outbound lock warnings
+// ---------------------------------------------------------------------------
+
+test('R13 C8-P2-3: bridgeDoctor strips trailing "; retry..." clause from non-outbound transient lock warnings so check.detail stays facts-only', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  const lockPath = path.join(fixture.stateDir, 'state.lock');
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: 'tok-r13' }), { mode: 0o600 });
+
+  const lockFds = new Set();
+  const origOpen = fs.openSync;
+  const origClose = fs.closeSync;
+  const origFstat = fs.fstatSync;
+  t.mock.method(fs, 'openSync', (target, ...rest) => {
+    const fd = origOpen(target, ...rest);
+    if (path.resolve(String(target)) === path.resolve(lockPath)) lockFds.add(fd);
+    return fd;
+  });
+  t.mock.method(fs, 'closeSync', fd => {
+    lockFds.delete(fd);
+    return origClose(fd);
+  });
+  t.mock.method(fs, 'fstatSync', (fd, opts) => {
+    const st = origFstat(fd, opts);
+    if (lockFds.has(fd)) {
+      return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+        mtimeNs: typeof st.mtimeNs === 'bigint' ? st.mtimeNs + 1n : st.mtimeNs,
+      });
+    }
+    return st;
+  });
+
+  let report;
+  try {
+    report = await executeBridgeTool('bridge_doctor', {}, {
+      stateDir: fixture.stateDir,
+      registryDir: path.join(fixture.root, 'absent-registry'),
+      parentPid: 2_147_483_647,
+      env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+    });
+  } finally {
+    t.mock.restoreAll();
+  }
+
+  const hostLock = report.checks.find(c => c.name === 'host_lock');
+  assert.ok(hostLock, `expected host_lock warning check, got: ${JSON.stringify(report.checks)}`);
+  assert.equal(hostLock.status, 'warning');
+  assert.equal(hostLock.detail, 'The lock changed while it was inspected.');
+  assert.doesNotMatch(hostLock.detail, /\bretry\b/i, 'non-outbound doctor check detail must contain zero repair verbs');
 });

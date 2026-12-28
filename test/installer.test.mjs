@@ -1982,3 +1982,320 @@ test('R10 C10 P2-4: undoCatalog and marketplacePath write guard non-object/missi
     assert.equal(fs.readFileSync(outsideCatalog, 'utf8'), 'keep-me');
   }
 });
+
+test('R13 C10 P2-1: renameDirectoryWithRetry rechecks parent and source/destination links on sharing retries across primary stage and serveRetained', async t => {
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+  // 1. Primary temporary -> destination rename retry detects parent pluginsDir swapped to a symlink/junction.
+  {
+    const { homeDir } = fixture(t);
+    const pluginsDir = path.join(homeDir, 'plugins');
+    const destination = path.join(pluginsDir, PLUGIN_NAME);
+    const outsidePlugins = path.join(homeDir, 'outside-plugins-parent');
+    fs.mkdirSync(outsidePlugins, { recursive: true });
+    prepareInstallation({ sourceRoot: root, homeDir, env: {}, codex: false, claude: true, log() {} });
+
+    const origRename = fs.renameSync;
+    let publishAttempts = 0;
+    fs.renameSync = (from, to) => {
+      if (path.basename(String(from)).startsWith(`.${PLUGIN_NAME}.stage-`) && path.resolve(String(to)) === path.resolve(destination)) {
+        publishAttempts++;
+        if (publishAttempts === 1) {
+          origRename(pluginsDir, path.join(homeDir, 'relocated-plugins-parent'));
+          fs.symlinkSync(outsidePlugins, pluginsDir, linkType);
+          throw Object.assign(new Error('transient publish EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return origRename(from, to);
+    };
+    try {
+      assert.throws(
+        () => prepareInstallation({
+          sourceRoot: root,
+          homeDir,
+          env: {},
+          codex: false,
+          claude: true,
+          log() {},
+          liveUpgrade: { enabled: true, dirTimeoutMs: 500, fileTimeoutMs: 500 },
+        }),
+        /Refusing to replace a symbolic link\./,
+      );
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(publishAttempts, 1, 'checkParent must abort before second renameSync when pluginsDir becomes a link');
+    assert.deepEqual(fs.readdirSync(outsidePlugins), [], 'must not move staged files into symlinked pluginsDir');
+  }
+
+  // 2. Primary destination -> backup rename retry detects source destination replaced by a symlink/junction.
+  {
+    const { homeDir } = fixture(t);
+    const pluginsDir = path.join(homeDir, 'plugins');
+    const destination = path.join(pluginsDir, PLUGIN_NAME);
+    const outsideTarget = path.join(homeDir, 'outside-dest-link');
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    prepareInstallation({ sourceRoot: root, homeDir, env: {}, codex: false, claude: true, log() {} });
+
+    const origRename = fs.renameSync;
+    let backupAttempts = 0;
+    fs.renameSync = (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(destination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        backupAttempts++;
+        if (backupAttempts === 1) {
+          origRename(destination, path.join(homeDir, 'relocated-dest-stage'));
+          fs.symlinkSync(outsideTarget, destination, linkType);
+          throw Object.assign(new Error('transient backup EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return origRename(from, to);
+    };
+    try {
+      assert.throws(
+        () => prepareInstallation({
+          sourceRoot: root,
+          homeDir,
+          env: {},
+          codex: false,
+          claude: true,
+          log() {},
+          liveUpgrade: { enabled: true, dirTimeoutMs: 500, fileTimeoutMs: 500 },
+        }),
+        /Refusing to replace a symbolic link\./,
+      );
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(backupAttempts, 1, 'refuseLink(source) must abort before second renameSync on symlinked destination');
+    assert.deepEqual(fs.readdirSync(outsideTarget), [], 'must not rename symlink target');
+  }
+
+  // 3. serveRetained rename retry checks pluginsDir parent link and refuses to rename through a swapped pluginsDir.
+  {
+    const { homeDir } = fixture(t);
+    const codexHome = path.join(homeDir, '.codex');
+    const env = { CODEX_HOME: codexHome };
+    const first = prepareInstallation({ sourceRoot: root, homeDir, env, codex: true, claude: false, log() {} });
+    const pluginsDir = path.dirname(first.destination);
+    const firstVersion = JSON.parse(fs.readFileSync(path.join(first.destination, 'package.json'), 'utf8')).version;
+    const retainedHolder = path.join(pluginsDir, `.${PLUGIN_NAME}.backup-00000000000000001-${randomUUID()}`);
+    const codexCacheCopy = path.join(codexHome, 'plugins', 'cache', 'personal', PLUGIN_NAME, firstVersion);
+    fs.mkdirSync(path.dirname(codexCacheCopy), { recursive: true });
+    fs.cpSync(first.destination, codexCacheCopy, { recursive: true });
+    fs.renameSync(first.destination, retainedHolder);
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), `[plugins."${PLUGIN_NAME}@personal"]\nenabled = true\n`);
+
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const second = prepareInstallation({ sourceRoot: root, homeDir, env, codex: true, claude: false, log() {} });
+    assert.notEqual(
+      JSON.parse(fs.readFileSync(path.join(second.destination, 'package.json'), 'utf8')).version,
+      firstVersion,
+    );
+
+    const outsidePlugins = path.join(homeDir, 'outside-serve-retained');
+    fs.mkdirSync(outsidePlugins, { recursive: true });
+    const origRename = fs.renameSync;
+    let serveRenameAttempts = 0;
+    fs.renameSync = (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(retainedHolder) && path.resolve(String(to)) === path.resolve(second.destination)) {
+        serveRenameAttempts++;
+        if (serveRenameAttempts === 1) {
+          origRename(pluginsDir, path.join(homeDir, 'relocated-serve-plugins'));
+          fs.symlinkSync(outsidePlugins, pluginsDir, linkType);
+          throw Object.assign(new Error('transient serveRetained EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return origRename(from, to);
+    };
+    try {
+      await assert.rejects(
+        main(['--claude', '--codex'], {
+          homeDir,
+          env,
+          log() {},
+          liveUpgrade: { enabled: true, dirTimeoutMs: 500, fileTimeoutMs: 500 },
+          execute(cmd, args) {
+            if (args[0] === '--version') return '1.0.0';
+            if (cmd === 'codex' && args[0] === 'features') return '[]';
+            if (cmd === 'claude' && args[0] === 'plugin' && args[1] === 'list') return '[]';
+            if (cmd === 'codex' && args[0] === 'plugin' && args[1] === 'add') return '{}';
+            if (cmd === 'claude' && args[0] === 'plugin' && args[1] === 'marketplace') {
+              throw new Error('simulated claude failure after codex update');
+            }
+            return '[]';
+          },
+        }),
+        error => /Rollback could not finish/.test(error.message) && /Refusing to replace a symbolic link\./.test(error.message),
+      );
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(serveRenameAttempts, 1, 'serveRetained checkParent must abort before second renameSync when pluginsDir becomes a link');
+    assert.deepEqual(fs.readdirSync(outsidePlugins), [], 'serveRetained must not touch symlinked pluginsDir');
+  }
+});
+
+test('R13 C10 P2-2: privateBackupFolder retries partial marker unlink and delete-pending rmdir with checkParent and fails closed on links or unexpected entries', t => {
+  const caseFold = process.platform === 'win32' || process.platform === 'darwin';
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+  // 1. Transient EBUSY on partial marker unlink and delete-pending ENOTEMPTY on backupDir rmdir both retry and succeed cleanly.
+  {
+    const { homeDir } = fixture(t);
+    const parentDir = path.join(homeDir, 'p2-2-retry-cleanup');
+    const target = path.join(parentDir, 'settings.json');
+    const backupDir = path.join(parentDir, '.multi-agent-bridge-backups');
+    const markerPath = path.join(backupDir, '.bridge-installed');
+    const origWrite = fs.writeFileSync;
+    const origUnlink = fs.unlinkSync;
+    const origRmdir = fs.rmdirSync;
+    const origReaddir = fs.readdirSync;
+    let failedWrite = false;
+    let unlinkAttempts = 0;
+    let rmdirAttempts = 0;
+    let parentChecks = 0;
+
+    fs.writeFileSync = (file, ...args) => {
+      if (!failedWrite && path.resolve(String(file)) === path.resolve(markerPath)) {
+        failedWrite = true;
+        origWrite(file, '', { flag: 'wx', mode: 0o600 });
+        throw Object.assign(new Error('simulated marker write ENOSPC'), { code: 'ENOSPC' });
+      }
+      return origWrite(file, ...args);
+    };
+    fs.unlinkSync = file => {
+      if (path.resolve(String(file)) === path.resolve(markerPath)) {
+        unlinkAttempts++;
+        if (unlinkAttempts === 1) throw Object.assign(new Error('transient AV EBUSY on partial marker'), { code: 'EBUSY' });
+      }
+      return origUnlink(file);
+    };
+    fs.rmdirSync = dir => {
+      if (path.resolve(String(dir)) === path.resolve(backupDir)) {
+        rmdirAttempts++;
+        if (rmdirAttempts === 1) throw Object.assign(new Error('delete-pending backupDir ENOTEMPTY'), { code: 'ENOTEMPTY' });
+      }
+      return origRmdir(dir);
+    };
+    fs.readdirSync = (dir, opts) => {
+      if (opts === undefined && path.resolve(String(dir)) === path.resolve(backupDir) && rmdirAttempts === 1) {
+        return [caseFold ? '.BRIDGE-INSTALLED' : '.bridge-installed'];
+      }
+      return origReaddir(dir, opts);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { ok: true }, {
+          expectedPrevious: null,
+          checkParent: () => { parentChecks++; },
+          retryOptions: { enabled: true, timeoutMs: 2000 },
+        }),
+        err => err?.code === 'ENOSPC',
+      );
+    } finally {
+      fs.writeFileSync = origWrite;
+      fs.unlinkSync = origUnlink;
+      fs.rmdirSync = origRmdir;
+      fs.readdirSync = origReaddir;
+    }
+    assert.equal(unlinkAttempts, 2, 'partial marker unlink must retry transient EBUSY');
+    assert.equal(rmdirAttempts, 2, 'backupDir rmdir must retry delete-pending ENOTEMPTY for .bridge-installed');
+    assert.ok(parentChecks >= 4, 'checkParent must be invoked across privateBackupFolder cleanup retries');
+    assert.equal(fs.existsSync(backupDir), false, 'backupDir must be removed after retries');
+    writeJsonAtomic(target, { ok: true }, { expectedPrevious: null });
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { ok: true });
+  }
+
+  // 2. Parent swapped to a symlink/junction during partial marker unlink retry aborts via checkParent without unlinking outside decoy.
+  {
+    const { homeDir } = fixture(t);
+    const parentDir = path.join(homeDir, 'p2-2-parent-swap');
+    const outsideParent = path.join(homeDir, 'outside-backup-parent');
+    const outsideBackupDir = path.join(outsideParent, '.multi-agent-bridge-backups');
+    const outsideMarker = path.join(outsideBackupDir, '.bridge-installed');
+    fs.mkdirSync(outsideBackupDir, { recursive: true });
+    fs.writeFileSync(outsideMarker, 'keep-outside-marker\n');
+
+    const target = path.join(parentDir, 'settings.json');
+    const backupDir = path.join(parentDir, '.multi-agent-bridge-backups');
+    const markerPath = path.join(backupDir, '.bridge-installed');
+    const origWrite = fs.writeFileSync;
+    const origUnlink = fs.unlinkSync;
+    let unlinkAttempts = 0;
+
+    fs.writeFileSync = (file, ...args) => {
+      if (path.resolve(String(file)) === path.resolve(markerPath)) {
+        origWrite(file, '', { flag: 'wx', mode: 0o600 });
+        throw Object.assign(new Error('simulated marker write EIO'), { code: 'EIO' });
+      }
+      return origWrite(file, ...args);
+    };
+    fs.unlinkSync = file => {
+      if (path.resolve(String(file)) === path.resolve(markerPath)) {
+        unlinkAttempts++;
+        if (unlinkAttempts === 1) {
+          fs.renameSync(parentDir, path.join(homeDir, 'relocated-backup-parent'));
+          fs.symlinkSync(outsideParent, parentDir, linkType);
+          throw Object.assign(new Error('transient EBUSY before parent swap'), { code: 'EBUSY' });
+        }
+      }
+      return origUnlink(file);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { ok: true }, {
+          expectedPrevious: null,
+          checkParent: () => {
+            if (fs.lstatSync(parentDir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+              throw new Error('Refusing to replace a symbolic link.');
+            }
+          },
+          retryOptions: { enabled: true, timeoutMs: 500 },
+        }),
+        err => err?.code === 'EIO',
+      );
+    } finally {
+      fs.writeFileSync = origWrite;
+      fs.unlinkSync = origUnlink;
+    }
+    assert.equal(unlinkAttempts, 1, 'checkParent must abort partial marker unlink before retry 2');
+    assert.equal(fs.readFileSync(outsideMarker, 'utf8'), 'keep-outside-marker\n', 'must never unlink outside marker through symlinked parent');
+  }
+
+  // 3. Unexpected entry inside backupDir and competing EEXIST marker both fail closed on attempt 1 without spinning.
+  {
+    const { homeDir } = fixture(t);
+    const target = path.join(homeDir, 'p2-2-unexpected-entry', 'settings.json');
+    const backupDir = path.join(path.dirname(target), '.multi-agent-bridge-backups');
+    const markerPath = path.join(backupDir, '.bridge-installed');
+    const strayFile = path.join(backupDir, 'user-note.txt');
+    const origWrite = fs.writeFileSync;
+    const origRmdir = fs.rmdirSync;
+    let rmdirAttempts = 0;
+
+    fs.writeFileSync = (file, ...args) => {
+      if (path.resolve(String(file)) === path.resolve(markerPath)) {
+        origWrite(file, '', { flag: 'wx', mode: 0o600 });
+        origWrite(strayFile, 'keep-stray');
+        throw Object.assign(new Error('simulated marker write ENOSPC'), { code: 'ENOSPC' });
+      }
+      return origWrite(file, ...args);
+    };
+    fs.rmdirSync = dir => {
+      if (path.resolve(String(dir)) === path.resolve(backupDir)) rmdirAttempts++;
+      return origRmdir(dir);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { ok: true }, { expectedPrevious: null, retryOptions: { enabled: true, timeoutMs: 500 } }),
+        err => err?.code === 'ENOSPC',
+      );
+    } finally {
+      fs.writeFileSync = origWrite;
+      fs.rmdirSync = origRmdir;
+    }
+    assert.equal(rmdirAttempts, 1, 'unexpected entry in backupDir must fail closed on attempt 1 without retrying');
+    assert.equal(fs.readFileSync(strayFile, 'utf8'), 'keep-stray');
+  }
+});

@@ -14,7 +14,7 @@ import { performance } from 'node:perf_hooks';
 import { claudeProvider } from '../lib/providers/index.mjs';
 import { readProcessStart, stopProcessProbe, testing, verifyClaudeProcess } from '../lib/providers/claude/process.mjs';
 import { listClaudeConversations } from '../lib/providers/claude/history.mjs';
-import { callerSessionId, canonicalClaudeSocket, resolveClaudeCaller, resolveClaudeSession, sendToClaude, verifiedClaudeSessions } from '../lib/providers/claude/sessions.mjs';
+import { callerSessionId, canonicalClaudeSocket, probeClaudeInbox, resolveClaudeCaller, resolveClaudeSession, sendToClaude, verifiedClaudeSessions } from '../lib/providers/claude/sessions.mjs';
 import { pinnedPowerShellPath } from '../lib/child-env.mjs';
 import { CallDeadlineError, deadlineOf, inquire, startCall } from '../lib/call-time.mjs';
 import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
@@ -2207,5 +2207,239 @@ test('R10 [CI macOS]: WindowsProcessHelper refs abandonedMs timer while live fol
     assert.equal(spawned.length, 2);
   } finally {
     helper.stop();
+  }
+});
+
+test('R13 [C5 P2-1]: probeClaudeInbox omits local timeout when deadlineBinding and guards non-binding timeout against monotonic deadline expiry', async t => {
+  const pipePath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\LOCAL\\r13-probe-${randomUUID().replaceAll('-', '')}`
+    : `/tmp/r13-probe-${randomUUID().slice(0, 10)}.sock`;
+
+  // 1. deadlineBinding (rem <= timeoutMs): omits local setTimeout and lets signal's BRIDGE_DEADLINE abort reject with CallDeadlineError.
+  {
+    let now = 10_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 50.4, startedAt: now });
+    const origSetTimeout = globalThis.setTimeout;
+    const probeDelays = [];
+    const connectMock = t.mock.method(net, 'connect', () => Object.assign(new EventEmitter(), { destroy() {} }));
+    const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      probeDelays.push(delay);
+      return origSetTimeout(fn, delay, ...rest);
+    });
+    syncBuiltinESMExports();
+    try {
+      const probing = probeClaudeInbox({ socketPath: pipePath, signal: call.signal, timeoutMs: 1000 });
+      assert.deepEqual(probeDelays, [], 'deadlineBinding probeClaudeInbox must not arm a competing local timeout');
+      now += 60;
+      await assert.rejects(
+        probing,
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      timeoutMock.mock.restore();
+      connectMock.mock.restore();
+      syncBuiltinESMExports();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 2. Non-binding timeoutMs: rounds fractional delay up with Math.max(1, Math.ceil(timeoutMs)) and reports target_unverified while deadline remains.
+  {
+    let now = 20_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 10_000, startedAt: now });
+    const origSetTimeout = globalThis.setTimeout;
+    const probeDelays = [];
+    const connectMock = t.mock.method(net, 'connect', () => Object.assign(new EventEmitter(), { destroy() {} }));
+    const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      probeDelays.push(delay);
+      return origSetTimeout(fn, delay, ...rest);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        probeClaudeInbox({ socketPath: pipePath, signal: call.signal, timeoutMs: 0.4 }),
+        err => err.reason === 'target_unverified',
+      );
+      assert.deepEqual(probeDelays, [1], 'fractional timeoutMs must round up to at least 1ms');
+    } finally {
+      timeoutMock.mock.restore();
+      connectMock.mock.restore();
+      syncBuiltinESMExports();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 3. Non-binding timeoutMs whose callback runs after monotonic deadline elapsed (signal.aborted still false) reports CallDeadlineError.
+  {
+    let now = 30_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 10_000, startedAt: now });
+    const origSetTimeout = globalThis.setTimeout;
+    const connectMock = t.mock.method(net, 'connect', () => Object.assign(new EventEmitter(), { destroy() {} }));
+    const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (delay === 25) {
+        return origSetTimeout(() => {
+          now += 15_000; // Monotonic deadline passed while startCall's 10 s timer has not fired.
+          fn();
+        }, 15);
+      }
+      return origSetTimeout(fn, delay, ...rest);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        probeClaudeInbox({ socketPath: pipePath, signal: call.signal, timeoutMs: 25 }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      timeoutMock.mock.restore();
+      connectMock.mock.restore();
+      syncBuiltinESMExports();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+});
+
+test('R13 [C5 P2-4]: claudeProvider.listPanelCatalog resolves CLAUDE_CONFIG_DIR case-insensitively with last-key precedence on Windows and case-sensitively on POSIX', async t => {
+  const fixture = await nativeFixture(t);
+  const fakeHome = path.join(fixture.root, 'fake-home');
+  const dirA = path.join(fixture.root, 'claude-cfg-a');
+  const dirB = path.join(fixture.root, 'claude-cfg-b');
+  const absentRegistry = path.join(fixture.root, 'absent-registry');
+
+  const seedProject = (configDir, sessionId, title) => {
+    const projectDir = path.join(configDir, 'projects', 'proj-env');
+    fs.mkdirSync(projectDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projectDir, `${sessionId}.jsonl`),
+      `${JSON.stringify({ type: 'custom-title', sessionId, customTitle: title, cwd: fixture.cwd })}\n`,
+    );
+  };
+
+  const homeId = randomUUID();
+  const idA = randomUUID();
+  const idB = randomUUID();
+  seedProject(path.join(fakeHome, '.claude'), homeId, 'Home Default Title');
+  seedProject(dirA, idA, 'Config A Title');
+  seedProject(dirB, idB, 'Config B Title');
+
+  const homedirMock = t.mock.method(os, 'homedir', () => fakeHome);
+  syncBuiltinESMExports();
+  try {
+    const runCatalog = (env, platform) => claudeProvider.listPanelCatalog({
+      config: { env, platform, registryDir: absentRegistry, stateDir: fixture.stateDir },
+      context: {},
+      ownerThreadId: 'owner-env-test',
+      exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+    });
+
+    // 1. Windows: lowercase claude_config_dir resolves dirA.
+    const winLower = await runCatalog({ claude_config_dir: dirA }, 'win32');
+    assert.deepEqual(winLower.sessions.map(s => [s.session_id, s.title]), [[idA, 'Config A Title']]);
+
+    // 2. Windows: duplicate case variants honor the last matching key (dirB overrides dirA).
+    const winLast = await runCatalog({ CLAUDE_CONFIG_DIR: dirA, Claude_Config_Dir: dirB }, 'win32');
+    assert.deepEqual(winLast.sessions.map(s => [s.session_id, s.title]), [[idB, 'Config B Title']]);
+
+    // 3. Windows: trailing empty lowercase override clears earlier CLAUDE_CONFIG_DIR and falls back to homedir/.claude.
+    const winCleared = await runCatalog({ CLAUDE_CONFIG_DIR: dirA, claude_config_dir: '' }, 'win32');
+    assert.deepEqual(winCleared.sessions.map(s => [s.session_id, s.title]), [[homeId, 'Home Default Title']]);
+
+    // 4. POSIX (darwin): lowercase claude_config_dir is ignored and falls back to homedir/.claude; exact CLAUDE_CONFIG_DIR works.
+    const posixLower = await runCatalog({ claude_config_dir: dirA }, 'darwin');
+    assert.deepEqual(posixLower.sessions.map(s => [s.session_id, s.title]), [[homeId, 'Home Default Title']]);
+    const posixExact = await runCatalog({ CLAUDE_CONFIG_DIR: dirB, claude_config_dir: dirA }, 'darwin');
+    assert.deepEqual(posixExact.sessions.map(s => [s.session_id, s.title]), [[idB, 'Config B Title']]);
+  } finally {
+    homedirMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('R13 [C7 P2-3]: verifyClaudeProcess, readProcessStart, and WindowsProcessHelper enforce MAX_PID (0x7fffffff) and reject malformed/newline PIDs before spawning or writing stdin', async t => {
+  const MAX_PID = 0x7fffffff;
+  const badPids = [0, -1, 1.5, MAX_PID + 1, Number.MAX_SAFE_INTEGER, NaN, Infinity, '123', '123\n456', '123\r\n456', null, undefined, {}];
+
+  // 1. verifyClaudeProcess rejects > MAX_PID with kind='invalid' before probing on both win32 and darwin, while accepting MAX_PID.
+  for (const [platform, baseRecord] of [['win32', windowsRecord], ['darwin', darwinRecord]]) {
+    for (const pid of [MAX_PID + 1, Number.MAX_SAFE_INTEGER, '123\n456']) {
+      const probe = counted(() => assert.fail(`out-of-range/malformed pid ${JSON.stringify(pid)} must not probe`));
+      await assert.rejects(
+        verifyClaudeProcess({ ...baseRecord, pid }, { platform, hostName: 'fixture', probe }),
+        err => err.kind === 'invalid',
+      );
+      assert.equal(probe.calls, 0);
+    }
+    const maxProbe = counted(() => ({ start: baseRecord.procStart }));
+    await verifyClaudeProcess({ ...baseRecord, pid: MAX_PID }, { platform, hostName: 'fixture', probe: maxProbe });
+    assert.equal(maxProbe.calls, 1, `${platform}: MAX_PID (${MAX_PID}) must be accepted`);
+  }
+
+  // 2. WindowsProcessHelper.query rejects malformed/newline/out-of-range PIDs before spawning or writing stdin, and preserves framing on a live helper.
+  {
+    const writes = [];
+    const spawned = [];
+    const helper = new testing.WindowsProcessHelper({
+      idleMs: 60_000,
+      spawnImpl() {
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stdout.setEncoding = () => {};
+        child.stdin = new EventEmitter();
+        child.stdin.end = () => {};
+        child.kill = () => {};
+        child.stdin.write = line => {
+          writes.push(line);
+          queueMicrotask(() => child.stdout.emit('data', `S:${line.trim()}000\r\n`));
+        };
+        spawned.push(child);
+        queueMicrotask(() => child.stdout.emit('data', 'R\r\n'));
+        return child;
+      },
+    });
+    try {
+      for (const bad of badPids) {
+        await assert.rejects(helper.query(bad), err => err.permanent === true);
+      }
+      assert.equal(spawned.length, 0, 'invalid PIDs must never spawn PowerShell helper');
+      assert.deepEqual(writes, []);
+
+      // Start the helper with a valid MAX_PID query, then send bad PIDs and verify stdin never receives them and framing stays intact.
+      assert.deepEqual(await helper.query(MAX_PID), { start: `${MAX_PID}000` });
+      for (const bad of badPids) {
+        await assert.rejects(helper.query(bad), err => err.permanent === true);
+      }
+      assert.deepEqual(await helper.query(42), { start: '42000' });
+      assert.equal(spawned.length, 1);
+      assert.deepEqual(writes, [`${MAX_PID}\n`, '42\n']);
+    } finally {
+      helper.stop();
+    }
+  }
+
+  // 3. readProcessStart rejects malformed/newline/out-of-range PIDs on both win32 and darwin without invoking spawn or execFile (/bin/ps).
+  {
+    const spawnMock = t.mock.method(childProcess, 'spawn', () => assert.fail('readProcessStart must not spawn PowerShell for invalid PIDs'));
+    const execFileMock = t.mock.method(childProcess, 'execFile', () => assert.fail('readProcessStart must not invoke /bin/ps for invalid PIDs'));
+    syncBuiltinESMExports();
+    try {
+      for (const platform of ['win32', 'darwin']) {
+        for (const bad of badPids) {
+          await assert.rejects(readProcessStart(bad, { platform }), err => err.permanent === true);
+        }
+      }
+      assert.equal(spawnMock.mock.callCount(), 0);
+      assert.equal(execFileMock.mock.callCount(), 0);
+    } finally {
+      execFileMock.mock.restore();
+      spawnMock.mock.restore();
+      syncBuiltinESMExports();
+      stopProcessProbe();
+    }
   }
 });

@@ -961,3 +961,220 @@ test('R12 [C6 P2-2]: continuation page ENOENT and post-identity root ENOENT warn
     }
   }
 });
+
+test('R13 [C6 P2-2]: scanNative classifies project ENOENT/ENOTDIR and post-identity/continuation root ENOTDIR as DIRECTORY_CHANGED while keeping first-page non-dir root unavailable', async t => {
+  const PROJECT_CHANGED_WARNING = 'Some Claude project metadata directories changed during the read and were skipped. Refresh to retry.';
+  const ROOT_CHANGED_WARNING = 'The Claude project metadata directory changed during the read; native metadata was skipped. Refresh to retry.';
+  const ROOT_UNAVAILABLE_WARNING = 'The Claude project metadata directory could not be verified; native metadata was skipped. Check read access, then retry.';
+
+  // 1. Project directory removed (ENOENT) after root enumeration -> project DIRECTORY_CHANGED, sibling kept.
+  {
+    const fixture = await nativeFixture(t);
+    const projectsDir = path.join(fixture.root, 'projects-r13-proj-enoent');
+    const keepId = randomUUID();
+    const doomedDir = path.join(projectsDir, 'proj-doomed');
+    const keepDir = path.join(projectsDir, 'proj-keep');
+    writeHistory(doomedDir, randomUUID(), [{ type: 'custom-title', customTitle: 'Doomed', cwd: fixture.cwd }]);
+    writeHistory(keepDir, keepId, [{ type: 'custom-title', sessionId: keepId, customTitle: 'Keeper', cwd: fixture.cwd }]);
+
+    const origLstat = fsPromises.lstat;
+    let removed = false;
+    const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...args) => {
+      if (!removed && String(target) === doomedDir) {
+        removed = true;
+        fs.rmSync(doomedDir, { recursive: true, force: true });
+      }
+      return origLstat.call(fsPromises, target, ...args);
+    });
+    try {
+      const res = await listClaudeConversations({
+        projectsDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-r13-proj-enoent',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.equal(removed, true);
+      assert.deepEqual(res.conversations.map(c => c.session_id), [keepId]);
+      assert.deepEqual(res.warnings, [PROJECT_CHANGED_WARNING]);
+    } finally {
+      lstatMock.mock.restore();
+    }
+  }
+
+  // 2. Project directory replaced by a regular file before opendir (ENOTDIR) -> project DIRECTORY_CHANGED, sibling kept.
+  {
+    const fixture = await nativeFixture(t);
+    const projectsDir = path.join(fixture.root, 'projects-r13-proj-enotdir');
+    const keepId = randomUUID();
+    const swappedDir = path.join(projectsDir, 'proj-swapped');
+    const keepDir = path.join(projectsDir, 'proj-keep');
+    writeHistory(swappedDir, randomUUID(), [{ type: 'custom-title', customTitle: 'Swapped', cwd: fixture.cwd }]);
+    writeHistory(keepDir, keepId, [{ type: 'custom-title', sessionId: keepId, customTitle: 'Keeper', cwd: fixture.cwd }]);
+
+    const origOpendir = fsPromises.opendir;
+    let swapped = false;
+    const opendirMock = t.mock.method(fsPromises, 'opendir', async (target, ...args) => {
+      if (!swapped && String(target) === swappedDir) {
+        swapped = true;
+        fs.rmSync(swappedDir, { recursive: true, force: true });
+        fs.writeFileSync(swappedDir, 'replaced-with-file');
+      }
+      return origOpendir.call(fsPromises, target, ...args);
+    });
+    try {
+      const res = await listClaudeConversations({
+        projectsDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-r13-proj-enotdir',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.equal(swapped, true);
+      assert.deepEqual(res.conversations.map(c => c.session_id), [keepId]);
+      assert.deepEqual(res.warnings, [PROJECT_CHANGED_WARNING]);
+    } finally {
+      opendirMock.mock.restore();
+    }
+  }
+
+  // 3. Root directory replaced by a regular file after rootIdentity established (opendir -> ENOTDIR) -> root DIRECTORY_CHANGED.
+  {
+    const fixture = await nativeFixture(t);
+    const projectsDir = path.join(fixture.root, 'projects-r13-root-post-enotdir');
+    writeHistory(path.join(projectsDir, 'proj-only'), randomUUID(), [{ type: 'custom-title', customTitle: 'Only', cwd: fixture.cwd }]);
+
+    const origOpendir = fsPromises.opendir;
+    let swapped = false;
+    const opendirMock = t.mock.method(fsPromises, 'opendir', async (target, ...args) => {
+      if (!swapped && String(target) === projectsDir) {
+        swapped = true;
+        fs.rmSync(projectsDir, { recursive: true, force: true });
+        fs.writeFileSync(projectsDir, 'root-now-file');
+      }
+      return origOpendir.call(fsPromises, target, ...args);
+    });
+    try {
+      const res = await listClaudeConversations({
+        projectsDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-r13-root-post-enotdir',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.equal(swapped, true);
+      assert.deepEqual(res.conversations, []);
+      assert.equal(res.next_cursor, null);
+      assert.deepEqual(res.warnings, [ROOT_CHANGED_WARNING]);
+    } finally {
+      opendirMock.mock.restore();
+    }
+  }
+
+  // 4. Continuation page (before cursor present) hitting ENOTDIR on root lstat -> root DIRECTORY_CHANGED.
+  {
+    const fixture = await nativeFixture(t);
+    const projectsDir = path.join(fixture.root, 'projects-r13-cont-enotdir');
+    const ordered = ['proj-first', 'proj-second']
+      .map(name => ({ name, key: hash(name) }))
+      .sort((a, b) => (a.key < b.key ? -1 : 1));
+    const id0 = randomUUID();
+    const id1 = randomUUID();
+    const file0 = path.join(projectsDir, ordered[0].name, `${id0}.jsonl`);
+    writeHistory(path.join(projectsDir, ordered[0].name), id0, [{ type: 'custom-title', sessionId: id0, customTitle: 'Page 1', cwd: fixture.cwd }]);
+    writeHistory(path.join(projectsDir, ordered[1].name), id1, [{ type: 'custom-title', sessionId: id1, customTitle: 'Page 2', cwd: fixture.cwd }]);
+
+    let now = performance.now();
+    const origOpen = fsPromises.open;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const openMock = t.mock.method(fsPromises, 'open', async (target, ...args) => {
+      const handle = await origOpen.call(fsPromises, target, ...args);
+      if (String(target) === file0) {
+        const origClose = handle.close.bind(handle);
+        handle.close = async () => {
+          const result = await origClose();
+          now += 60_000;
+          return result;
+        };
+      }
+      return handle;
+    });
+    let page1;
+    try {
+      page1 = await listClaudeConversations({
+        projectsDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-r13-cont-enotdir',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+    } finally {
+      openMock.mock.restore();
+      nowMock.mock.restore();
+    }
+    assert.equal(typeof page1.next_cursor, 'string');
+
+    const origLstat = fsPromises.lstat;
+    const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...args) => {
+      if (String(target) === projectsDir) {
+        throw Object.assign(new Error('not a directory'), { code: 'ENOTDIR' });
+      }
+      return origLstat.call(fsPromises, target, ...args);
+    });
+    try {
+      const page2 = await listClaudeConversations({
+        projectsDir,
+        registryDir: path.join(fixture.root, 'absent'),
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-r13-cont-enotdir',
+        cursor: page1.next_cursor,
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.deepEqual(page2.conversations, []);
+      assert.equal(page2.next_cursor, null);
+      assert.deepEqual(page2.warnings, [ROOT_CHANGED_WARNING]);
+    } finally {
+      lstatMock.mock.restore();
+    }
+  }
+
+  // 5. First page (no cursor) with non-directory projectsDir (regular file OR ENOTDIR on lstat before rootIdentity) -> root unavailable.
+  {
+    const fixture = await nativeFixture(t);
+    const fileAsRoot = path.join(fixture.root, 'not-a-projects-dir');
+    fs.writeFileSync(fileAsRoot, 'regular-file');
+    const resFile = await listClaudeConversations({
+      projectsDir: fileAsRoot,
+      registryDir: path.join(fixture.root, 'absent'),
+      stateDir: fixture.stateDir,
+      ownerThreadId: 'owner-r13-first-file',
+      exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+    });
+    assert.deepEqual(resFile.conversations, []);
+    assert.equal(resFile.next_cursor, null);
+    assert.deepEqual(resFile.warnings, [ROOT_UNAVAILABLE_WARNING]);
+
+    const childUnderFile = path.join(fileAsRoot, 'projects');
+    const origLstat = fsPromises.lstat;
+    const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...args) => {
+      if (String(target) === childUnderFile) {
+        throw Object.assign(new Error('not a directory'), { code: 'ENOTDIR' });
+      }
+      return origLstat.call(fsPromises, target, ...args);
+    });
+    try {
+      const resEnotdir = await listClaudeConversations({
+        projectsDir: childUnderFile,
+        registryDir: path.join(fixture.root, 'absent'),
+        stateDir: fixture.stateDir,
+        ownerThreadId: 'owner-r13-first-enotdir',
+        exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+      });
+      assert.deepEqual(resEnotdir.conversations, []);
+      assert.equal(resEnotdir.next_cursor, null);
+      assert.deepEqual(resEnotdir.warnings, [ROOT_UNAVAILABLE_WARNING]);
+    } finally {
+      lstatMock.mock.restore();
+    }
+  }
+});

@@ -13,12 +13,20 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
 import { antigravityConversationId, BRIDGE_SERVER_NAMES, CALLER_TTL_MS, hasAntigravityCallerMetadata, hasAntigravitySubagentMetadata, hasFreshAntigravityCaller, hashAntigravityArgs, lookupAntigravityCaller, normalizeBridgeToolName, recordAntigravityCaller, recordDeniedAntigravityCall, resolveAntigravityCaller, TOOL_ARGS_TTL_MS } from '../lib/providers/antigravity/caller.mjs';
-import { ANTIGRAVITY_PARTIAL_LIST_WARNING, ANTIGRAVITY_STALE_LIST_WARNING, sendAntigravityMessageDirect } from '../lib/providers/antigravity/client.mjs';
+import {
+  ANTIGRAVITY_PARTIAL_LIST_WARNING,
+  ANTIGRAVITY_STALE_LIST_WARNING,
+  createAntigravityListState,
+  discoverDiskCandidateIds,
+  getAntigravityConversationDirect,
+  listAntigravityConversationsDirect,
+  sendAntigravityMessageDirect,
+} from '../lib/providers/antigravity/client.mjs';
 import { computeLsKey, listAntigravityConversations, probeAntigravityHost, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
-import { CallDeadlineError } from '../lib/call-time.mjs';
+import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
 import { readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { failure } from '../lib/outcome.mjs';
 import { defaultStateDir } from '../lib/state-directory.mjs';
@@ -764,7 +772,6 @@ test('bridge_doctor covers all 4 Antigravity readiness matrices', async t => {
       registryDir: claude.registryDir,
       parentPid: process.pid,
       processProbe: claude.processProbe,
-      platform: 'win32',
       env: { CLAUDE_CODE_MESSAGING_SOCKET: claude.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
     });
     assert.equal(claudeDoctor.application, 'claude');
@@ -775,7 +782,6 @@ test('bridge_doctor covers all 4 Antigravity readiness matrices', async t => {
       stateDir: fixture.stateDir,
       registryDir: claude.registryDir,
       processProbe: claude.processProbe,
-      platform: 'win32',
       metadata: { 'openai/threadId': codex.threadId },
       env: { CODEX_APP_TOOLS_PIPE_PATH: codex.pipe.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
     });
@@ -795,7 +801,6 @@ test('bridge_doctor covers all 4 Antigravity readiness matrices', async t => {
       stateDir: fixture.stateDir,
       registryDir: claude.registryDir,
       processProbe: claude.processProbe,
-      platform: 'win32',
       metadata: { 'com.google.antigravity/conversationId': 'ag-doc-2' },
       env: {
         ANTIGRAVITY_LS_ADDRESS: ls.lsAddress,
@@ -824,7 +829,6 @@ test('bridge_doctor covers all 4 Antigravity readiness matrices', async t => {
     const doc = await executeBridgeTool('bridge_doctor', {}, {
       stateDir: fixture.stateDir,
       registryDir: emptyRegistry,
-      platform: 'win32',
       metadata: { 'com.google.antigravity/conversationId': 'ag-doc-3' },
       env: {
         ANTIGRAVITY_LS_ADDRESS: ls.lsAddress,
@@ -851,7 +855,6 @@ test('bridge_doctor covers all 4 Antigravity readiness matrices', async t => {
       stateDir: fixture.stateDir,
       registryDir: claude.registryDir,
       processProbe: claude.processProbe,
-      platform: 'win32',
       metadata: { 'com.google.antigravity/conversationId': 'ag-doc-4' },
       env: {
         ANTIGRAVITY_LS_ADDRESS: deadAddress,
@@ -7003,5 +7006,423 @@ test('R12 C2 P1-1 / P2-1 / P2-2: metadata-rejected subagent denial cleanup and p
       },
     );
     assert.equal(lowerLinuxSpawns, 0, 'platform:linux must ignore lowercase antigravity_ls_address/antigravity_csrf_token');
+  }
+});
+
+test('R13 C2 P1-1 / P2-1 / P2-2: client signalBinds & expired-deadline classification, CPU-stall soft-stop guards, and platform-ordered profile home fallback', async t => {
+  const fixture = await nativeFixture(t);
+
+  function busySpinMs(ms) {
+    const until = performance.now() + ms;
+    while (performance.now() < until) { /* intentional synchronous CPU stall */ }
+  }
+
+  // 1. C2 P1-1: connectRpc, sendViaConnectRpc, and executeCli respect signalBinds and expired-deadline checks.
+  {
+    const sockets = new Set();
+    const hungServer = http.createServer((req, _res) => {
+      req.resume();
+    });
+    hungServer.on('connection', socket => {
+      sockets.add(socket);
+      socket.on('error', () => {});
+      socket.once('close', () => sockets.delete(socket));
+    });
+    await new Promise(resolve => hungServer.listen(0, '127.0.0.1', resolve));
+    t.after(async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise(resolve => hungServer.close(resolve));
+    });
+    const hungAddr = `127.0.0.1:${hungServer.address().port}`;
+
+    const fallbackServer = http.createServer((req, res) => {
+      req.resume();
+      req.once('end', () => {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'unimplemented' }));
+      });
+    });
+    await new Promise(resolve => fallbackServer.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => fallbackServer.close(resolve)));
+    const fallbackAddr = `127.0.0.1:${fallbackServer.address().port}`;
+
+    // 1a. connectRpc with signalBinds (rem <= timeoutMs) rejects with CallDeadlineError, NOT route_unverified.
+    for (const timeoutMs of [10_000, 180]) {
+      const callRpcBind = startCall({ deadlineMs: 180 });
+      try {
+        await assert.rejects(
+          getAntigravityConversationDirect({
+            lsAddress: hungAddr,
+            csrfToken: 'csrf-r13-rpc',
+            conversationId: 'conv-r13-bind',
+            signal: callRpcBind.signal,
+            timeoutMs,
+          }),
+          err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+          `connectRpc signalBinds (timeoutMs=${timeoutMs}) must emit BRIDGE_DEADLINE`,
+        );
+      } finally {
+        callRpcBind.dispose();
+      }
+    }
+
+    // 1b. connectRpc with !signalBinds under CPU stall (local timer expires before outer abort fires,
+    //     while remainingMs(signal) <= 0) STILL emits CallDeadlineError!
+    {
+      const callRpcStall = startCall({ deadlineMs: 160 });
+      const spinTimer = setTimeout(() => busySpinMs(140), 50);
+      spinTimer.unref?.();
+      try {
+        await assert.rejects(
+          getAntigravityConversationDirect({
+            lsAddress: hungAddr,
+            csrfToken: 'csrf-r13-rpc-stall',
+            conversationId: 'conv-r13-stall',
+            signal: callRpcStall.signal,
+            timeoutMs: 90,
+          }),
+          err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+          'connectRpc local timer firing after outer deadline passed must emit BRIDGE_DEADLINE',
+        );
+      } finally {
+        clearTimeout(spinTimer);
+        callRpcStall.dispose();
+      }
+    }
+
+    // 1c-1f. Run sendViaConnectRpc & executeCli deadline cases concurrently (~5.3s wall time total).
+    const cliBinary = { command: process.execPath, prefixArgs: [] };
+    await Promise.all([
+      // 1c. sendViaConnectRpc with signalBinds (rem ~5_200 <= 45_000) emits delivery_unconfirmed + BRIDGE_DEADLINE.
+      (async () => {
+        const callSendBind = startCall({ deadlineMs: 5_200 });
+        try {
+          await assert.rejects(
+            sendAntigravityMessageDirect({
+              lsAddress: hungAddr,
+              csrfToken: 'csrf-r13-send',
+              conversationId: 'conv-r13-send-bind',
+              text: 'hello bind',
+              binary: cliBinary,
+              signal: callSendBind.signal,
+            }),
+            err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true && err?.code === 'BRIDGE_DEADLINE',
+            'sendViaConnectRpc signalBinds must emit delivery_unconfirmed with code BRIDGE_DEADLINE',
+          );
+        } finally {
+          callSendBind.dispose();
+        }
+      })(),
+
+      // 1d. executeCli with signalBinds (rem ~5_200 <= cliTimeoutMs 10_000) emits delivery_unconfirmed + BRIDGE_DEADLINE.
+      (async () => {
+        const callCliBind = startCall({ deadlineMs: 5_200 });
+        let killed = false;
+        try {
+          await assert.rejects(
+            sendAntigravityMessageDirect({
+              lsAddress: fallbackAddr,
+              csrfToken: 'csrf-r13-cli',
+              conversationId: 'conv-r13-cli-bind',
+              text: 'hello cli bind',
+              binary: cliBinary,
+              cliTimeoutMs: 10_000,
+              signal: callCliBind.signal,
+              execFileImpl: () => ({
+                kill() { killed = true; },
+                stdin: { on() {}, end() {} },
+              }),
+            }),
+            err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true && err?.code === 'BRIDGE_DEADLINE',
+            'executeCli signalBinds must emit delivery_unconfirmed with code BRIDGE_DEADLINE',
+          );
+          assert.equal(killed, true);
+        } finally {
+          callCliBind.dispose();
+        }
+      })(),
+
+      // 1e. executeCli with !signalBinds under CPU stall (cliTimer expires when remainingMs(signal) <= 0
+      //     before signal abort fires) emits delivery_unconfirmed + BRIDGE_DEADLINE!
+      (async () => {
+        const callCliStall = startCall({ deadlineMs: 5_220 });
+        const spinTimer = setTimeout(() => busySpinMs(180), 5_080);
+        spinTimer.unref?.();
+        try {
+          await assert.rejects(
+            sendAntigravityMessageDirect({
+              lsAddress: fallbackAddr,
+              csrfToken: 'csrf-r13-cli-stall',
+              conversationId: 'conv-r13-cli-stall',
+              text: 'hello cli stall',
+              binary: cliBinary,
+              cliTimeoutMs: 5_140,
+              signal: callCliStall.signal,
+              execFileImpl: () => ({
+                kill() {},
+                stdin: { on() {}, end() {} },
+              }),
+            }),
+            err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true && err?.code === 'BRIDGE_DEADLINE',
+            'executeCli cliTimer firing after outer deadline passed must emit code BRIDGE_DEADLINE',
+          );
+        } finally {
+          clearTimeout(spinTimer);
+          callCliStall.dispose();
+        }
+      })(),
+
+      // 1f. executeCli execFile callback fires with killed:true while remainingMs(signal) <= 0
+      //     and before signal.aborted flips -> deadline classification emits BRIDGE_DEADLINE (not ABORT_ERR)!
+      (async () => {
+        const callCliCb = startCall({ deadlineMs: 5_200 });
+        let cbTimer;
+        try {
+          await assert.rejects(
+            sendAntigravityMessageDirect({
+              lsAddress: fallbackAddr,
+              csrfToken: 'csrf-r13-cli-cb',
+              conversationId: 'conv-r13-cli-cb',
+              text: 'hello cli cb',
+              binary: cliBinary,
+              cliTimeoutMs: 10_000,
+              signal: callCliCb.signal,
+              execFileImpl: (_cmd, _args, _opts, cb) => {
+                cbTimer = setTimeout(() => {
+                  busySpinMs(160);
+                  assert.equal(callCliCb.signal.aborted, false, 'precondition: abort timer has not fired yet');
+                  cb(Object.assign(new Error('killed'), { killed: true }), '', '');
+                }, 5_080);
+                cbTimer.unref?.();
+                return { kill() {}, stdin: { on() {}, end() {} } };
+              },
+            }),
+            err => err?.reason === 'delivery_unconfirmed' && err?.deliveryUnknown === true && err?.code === 'BRIDGE_DEADLINE',
+            'executeCli callback with remainingMs(signal) <= 0 must classify as BRIDGE_DEADLINE, not ABORT_ERR',
+          );
+        } finally {
+          clearTimeout(cbTimer);
+          callCliCb.dispose();
+        }
+      })(),
+    ]);
+  }
+
+  // 2. C2 P2-1: runDiscoveryWithDeadline and awaitIdleUntilSoftStop throw CallDeadlineError
+  //    (never return stale snapshot / soft-stop) when outer deadline expires under 100% CPU stall!
+  {
+    const stallAppData = path.join(fixture.root, 'r13-stall-appdata');
+    const stallConvDir = path.join(stallAppData, 'conversations');
+    fs.mkdirSync(stallConvDir, { recursive: true });
+    const convUuid = '11111111-1111-4111-8111-111111111111';
+    fs.writeFileSync(path.join(stallConvDir, `${convUuid}.db`), '');
+
+    const lsStall = await mockLsServer(t, { csrfToken: 'csrf-r13-stall', conversations: new Map() });
+    const staleSnap = [{ conversation_id: convUuid, title: 'Stale', status: 'idle', updated_at: '2026-12-28T00:00:00Z' }];
+
+    // 2a. runDiscoveryWithDeadline CPU stall: soft-stop timer (~225ms) fires before outer timer (300ms)
+    //     while remainingMs(signal) <= 0 -> must throw CallDeadlineError instead of returning staleSnap!
+    {
+      const listState = createAntigravityListState();
+      listState.preferDiskIndexUntil = performance.now() + 60_000;
+      listState.lastSnapshot = { conversations: staleSnap, capturedAt: performance.now(), partial: false };
+      const callDisc = startCall({ deadlineMs: 300 });
+      let spinTimer;
+      try {
+        await assert.rejects(
+          listAntigravityConversationsDirect({
+            lsAddress: lsStall.lsAddress,
+            csrfToken: 'csrf-r13-stall',
+            limit: 10,
+            signal: callDisc.signal,
+            env: { ANTIGRAVITY_LS_ADDRESS: lsStall.lsAddress, ANTIGRAVITY_APP_DATA_DIR: stallAppData },
+            listState,
+            waitForIdle: idleSignal => new Promise((_resolve, reject) => {
+              spinTimer = setTimeout(() => busySpinMs(220), 120);
+              spinTimer.unref?.();
+              const onAbort = () => reject(Object.assign(new Error('idle aborted'), { name: 'AbortError', code: 'ABORT_ERR' }));
+              if (idleSignal.aborted) return onAbort();
+              idleSignal.addEventListener('abort', onAbort, { once: true });
+            }),
+          }),
+          err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE',
+          'runDiscoveryWithDeadline must throw CallDeadlineError when outer deadline expired under CPU stall',
+        );
+      } finally {
+        clearTimeout(spinTimer);
+        callDisc.dispose();
+      }
+    }
+
+    // 2b. awaitIdleUntilSoftStop CPU stall: discovery passes first waitForIdle, then ownership probe stalls
+    //     past both softStopAt (~225ms) and outer deadline (300ms) -> must throw CallDeadlineError, NOT staleSnap!
+    {
+      const listState = createAntigravityListState();
+      listState.preferDiskIndexUntil = performance.now() + 60_000;
+      listState.lastSnapshot = { conversations: staleSnap, capturedAt: performance.now(), partial: false };
+      const callIdle = startCall({ deadlineMs: 300 });
+      let idleCalls = 0;
+      let spinTimer;
+      try {
+        await assert.rejects(
+          listAntigravityConversationsDirect({
+            lsAddress: lsStall.lsAddress,
+            csrfToken: 'csrf-r13-stall',
+            limit: 10,
+            signal: callIdle.signal,
+            env: { ANTIGRAVITY_LS_ADDRESS: lsStall.lsAddress, ANTIGRAVITY_APP_DATA_DIR: stallAppData },
+            listState,
+            waitForIdle: idleSignal => {
+              idleCalls++;
+              if (idleCalls === 1) return Promise.resolve();
+              return new Promise((_resolve, reject) => {
+                spinTimer = setTimeout(() => busySpinMs(220), 120);
+                spinTimer.unref?.();
+                const onAbort = () => reject(Object.assign(new Error('idle aborted'), { name: 'AbortError', code: 'ABORT_ERR' }));
+                if (idleSignal.aborted) return onAbort();
+                idleSignal.addEventListener('abort', onAbort, { once: true });
+              });
+            },
+          }),
+          err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE',
+          'awaitIdleUntilSoftStop must throw CallDeadlineError when outer deadline expired under CPU stall',
+        );
+        assert.ok(idleCalls >= 2, 'must reach awaitIdleUntilSoftStop inside scanDiskBackedConversations');
+      } finally {
+        clearTimeout(spinTimer);
+        callIdle.dispose();
+      }
+    }
+  }
+
+  // 3. C2 P2-2: Platform-ordered [USERPROFILE, HOME] on win32 and [HOME, USERPROFILE] on non-win32
+  //    with isLocalAbsolutePath fallback in both candidateConversationDirs (client.mjs) and isRelevant (index.mjs)!
+  {
+    const emptyStateDir = path.join(fixture.root, 'r13-home-empty-state');
+    fs.mkdirSync(emptyStateDir, { recursive: true, mode: 0o700 });
+
+    // 3a. Real filesystem checks on host platform.
+    const homeA = path.join(fixture.root, 'r13-home-a');
+    const homeB = path.join(fixture.root, 'r13-home-b');
+    const idA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const idB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    fs.mkdirSync(path.join(homeA, '.gemini', 'antigravity', 'conversations'), { recursive: true });
+    fs.mkdirSync(path.join(homeB, '.gemini', 'antigravity', 'conversations'), { recursive: true });
+    fs.writeFileSync(path.join(homeA, '.gemini', 'antigravity', 'conversations', `${idA}.db`), '');
+    fs.writeFileSync(path.join(homeB, '.gemini', 'antigravity', 'conversations', `${idB}.db`), '');
+    const pluginBDir = path.join(homeB, '.gemini', 'config', 'plugins', 'multi-agent-bridge');
+    fs.mkdirSync(pluginBDir, { recursive: true });
+    fs.writeFileSync(path.join(pluginBDir, 'plugin.json'), '{}');
+
+    const envBothValid = process.platform === 'win32'
+      ? { USERPROFILE: homeA, HOME: homeB }
+      : { HOME: homeA, USERPROFILE: homeB };
+    const envFirstInvalid = process.platform === 'win32'
+      ? { USERPROFILE: '/posix/not-local-on-win32', HOME: homeB }
+      : { HOME: 'C:\\win32\\not-local-on-posix', USERPROFILE: homeB };
+
+    assert.deepEqual(
+      discoverDiskCandidateIds({ env: envBothValid }).candidates.map(c => c.id),
+      [idA],
+      'candidateConversationDirs must prefer platform primary home when both USERPROFILE and HOME are valid',
+    );
+    assert.deepEqual(
+      discoverDiskCandidateIds({ env: envFirstInvalid }).candidates.map(c => c.id),
+      [idB],
+      'candidateConversationDirs must fall back to secondary home when primary fails isLocalAbsolutePath',
+    );
+    assert.equal(
+      await antigravityProvider.isRelevant({ stateDir: emptyStateDir, env: envBothValid }),
+      false,
+      'isRelevant must check platform primary home first (no plugin.json in homeA)',
+    );
+    assert.equal(
+      await antigravityProvider.isRelevant({ stateDir: emptyStateDir, env: envFirstInvalid }),
+      true,
+      'isRelevant must fall back to secondary home when primary fails isLocalAbsolutePath',
+    );
+
+    // 3b. Cross-platform explicit platform:'win32' and platform:'linux' preference & fallback assertions (runs on all OSes!).
+    const probedPaths = [];
+    const origLstat = fs.lstatSync;
+    t.mock.method(fs, 'lstatSync', (target, ...rest) => {
+      const str = String(target);
+      if (str.includes('r13-probe-')) {
+        probedPaths.push(str);
+        const err = new Error('ENOENT');
+        err.code = 'ENOENT';
+        throw err;
+      }
+      return origLstat.call(fs, target, ...rest);
+    });
+    try {
+      // Non-win32 prefers HOME over USERPROFILE.
+      probedPaths.length = 0;
+      discoverDiskCandidateIds({
+        env: { USERPROFILE: '/r13-probe-up', HOME: '/r13-probe-home' },
+        platform: 'linux',
+      });
+      assert.ok(probedPaths.some(p => p.startsWith('/r13-probe-home/')), `linux must prefer HOME, probed ${JSON.stringify(probedPaths)}`);
+      assert.equal(probedPaths.some(p => p.includes('r13-probe-up')), false);
+
+      probedPaths.length = 0;
+      await antigravityProvider.isRelevant({
+        stateDir: emptyStateDir,
+        env: { USERPROFILE: '/r13-probe-up', HOME: '/r13-probe-home' },
+        platform: 'linux',
+      });
+      assert.deepEqual(probedPaths, ['/r13-probe-home/.gemini/config/plugins/multi-agent-bridge/plugin.json']);
+
+      // Non-win32 falls back from Windows-style HOME to POSIX USERPROFILE.
+      probedPaths.length = 0;
+      discoverDiskCandidateIds({
+        env: { HOME: 'C:\\r13-probe-win', USERPROFILE: '/r13-probe-up-fb' },
+        platform: 'linux',
+      });
+      assert.ok(probedPaths.some(p => p.startsWith('/r13-probe-up-fb/')), `linux must fall back to USERPROFILE, probed ${JSON.stringify(probedPaths)}`);
+
+      probedPaths.length = 0;
+      await antigravityProvider.isRelevant({
+        stateDir: emptyStateDir,
+        env: { HOME: 'C:\\r13-probe-win', USERPROFILE: '/r13-probe-up-fb' },
+        platform: 'linux',
+      });
+      assert.deepEqual(probedPaths, ['/r13-probe-up-fb/.gemini/config/plugins/multi-agent-bridge/plugin.json']);
+
+      // win32 prefers USERPROFILE over HOME.
+      probedPaths.length = 0;
+      discoverDiskCandidateIds({
+        env: { USERPROFILE: 'C:\\r13-probe-up', HOME: 'C:\\r13-probe-home' },
+        platform: 'win32',
+      });
+      assert.ok(probedPaths.some(p => p.startsWith('C:\\r13-probe-up\\')), `win32 must prefer USERPROFILE, probed ${JSON.stringify(probedPaths)}`);
+      assert.equal(probedPaths.some(p => p.includes('r13-probe-home')), false);
+
+      probedPaths.length = 0;
+      await antigravityProvider.isRelevant({
+        stateDir: emptyStateDir,
+        env: { USERPROFILE: 'C:\\r13-probe-up', HOME: 'C:\\r13-probe-home' },
+        platform: 'win32',
+      });
+      assert.deepEqual(probedPaths, ['C:\\r13-probe-up\\.gemini\\config\\plugins\\multi-agent-bridge\\plugin.json']);
+
+      // win32 falls back from POSIX USERPROFILE to Windows HOME.
+      probedPaths.length = 0;
+      discoverDiskCandidateIds({
+        env: { USERPROFILE: '/r13-probe-posix', HOME: 'C:\\r13-probe-home-fb' },
+        platform: 'win32',
+      });
+      assert.ok(probedPaths.some(p => p.startsWith('C:\\r13-probe-home-fb\\')), `win32 must fall back to HOME, probed ${JSON.stringify(probedPaths)}`);
+
+      probedPaths.length = 0;
+      await antigravityProvider.isRelevant({
+        stateDir: emptyStateDir,
+        env: { USERPROFILE: '/r13-probe-posix', HOME: 'C:\\r13-probe-home-fb' },
+        platform: 'win32',
+      });
+      assert.deepEqual(probedPaths, ['C:\\r13-probe-home-fb\\.gemini\\config\\plugins\\multi-agent-bridge\\plugin.json']);
+    } finally {
+      t.mock.restoreAll();
+    }
   }
 });

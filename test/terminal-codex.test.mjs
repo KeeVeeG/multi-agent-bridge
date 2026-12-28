@@ -11,6 +11,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { CallDeadlineError, setCallPhase, startCall } from '../lib/call-time.mjs';
 import { createClaudeModInbox } from '../lib/providers/claude/mod-inbox.mjs';
 import { canonicalClaudeSocket, resolveClaudeCaller } from '../lib/providers/claude/sessions.mjs';
 import { executeBridgeTool, shouldReportTerminalUnavailable } from '../lib/bridge-service.mjs';
@@ -1734,4 +1735,139 @@ test('R11 C3-P2-1 & C3-P2-2: classifyError prioritizes timeouts over DaemonUnava
   );
   assert.equal(spawnCount, 3, 'pre-open DAEMON_TIMEOUT must still be retried across all 3 inquiry attempts');
   assert.equal(queue.queueCalls().length, 1, 'timed-out daemon routing must never fall back to queue');
+});
+
+test('R13 C3-P2-3: terminalPlan maps sub-millisecond inquire BRIDGE_DEADLINE gap to route_unverified while preserving pre-proof beforeWrite and explicit cancellation', async t => {
+  const fixture = await nativeFixture(t);
+  const threadId = randomUUID();
+
+  function wsTextFrame(obj) {
+    const b = Buffer.from(JSON.stringify(obj));
+    const h = b.length < 126 ? Buffer.from([0x81, b.length]) : Buffer.from([0x81, 126, b.length >> 8, b.length & 255]);
+    return Buffer.concat([h, b]);
+  }
+
+  let fakeNow = 10_000.0;
+  t.mock.method(performance, 'now', () => fakeNow);
+
+  let mode = 'subms-deadline';
+  let readCount = 0;
+  let cancelController = null;
+  const origSpawn = childProcess.spawn;
+  const mockSpawn = t.mock.method(childProcess, 'spawn', (cmd, args, opts) => {
+    if (cmd !== 'mock-r13-term-plan') return origSpawn(cmd, args, opts);
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      queueMicrotask(() => child.emit('close', 0, 'SIGTERM'));
+      return true;
+    };
+    const decoder = new FrameDecoder({ upgraded: true, clientFrames: true });
+    let buf = Buffer.alloc(0);
+    let upgraded = false;
+    child.stdin.on('data', chunk => {
+      let data = chunk;
+      if (!upgraded) {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        upgraded = true;
+        const key = /Sec-WebSocket-Key: (.+)\r\n/i.exec(buf.subarray(0, end).toString('latin1'))[1].trim();
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+        data = buf.subarray(end + 4);
+        if (!data.length) return;
+      }
+      for (const ev of decoder.push(data)) {
+        if (ev.type !== 'text') continue;
+        const req = JSON.parse(ev.text);
+        if (req.method === 'initialize') {
+          child.stdout.write(wsTextFrame({ id: req.id, result: { userAgent: 'r13-term-plan' } }));
+        } else if (req.method === 'thread/read') {
+          readCount++;
+          if (readCount === 1) {
+            // resolveTerminalTarget: return loaded so connection is kept in held.connection.
+            child.stdout.write(wsTextFrame({ id: req.id, result: { thread: { id: threadId, status: { type: 'idle' } } } }));
+          } else if (mode === 'subms-deadline') {
+            // terminalPlan attempt 1 on kept proxy: jump clock to 0.4 ms before call deadline (0 < remainingMs < 1, not aborted!)
+            // and drop the kept proxy abnormally so inquire retries attempt 2 and throws CallDeadlineError for rem < 1.
+            fakeNow = 19_999.6;
+            child.emit('close', 1, null);
+          } else if (mode === 'cancel') {
+            cancelController.abort();
+          }
+        }
+      }
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mockSpawn.mock.restore(); syncBuiltinESMExports(); });
+
+  const config = {
+    stateDir: fixture.stateDir,
+    env: { MULTI_AGENT_BRIDGE_DAEMON: '' },
+    daemon: { command: 'mock-r13-term-plan', args: [], timeoutMs: 5_000 },
+  };
+
+  // 1. Sub-ms remainingMs (0.4 ms) inside terminalPlan's inquire() maps CallDeadlineError -> route_unverified (R4C04).
+  const call1 = startCall({ deadlineMs: 10_000, startedAt: fakeNow }); // deadline = 20_000.0
+  t.after(() => call1.dispose());
+  await assert.rejects(
+    codexProvider.deliver({
+      target: { transport: 'auto' },
+      route: { from: { kind: 'opencode', id: 'sender' }, to: { id: threadId } },
+      who: { kind: 'opencode' },
+      messageId: 'm-r13-subms',
+      message: 'hello',
+      signal: call1.signal,
+      config,
+    }),
+    err => err.reason === 'route_unverified' && /could not verify the final route/.test(err.message),
+  );
+  assert.equal(call1.signal.aborted, false, 'signal was still un-aborted during sub-ms gap');
+  assert.equal(readCount, 2);
+
+  // 2. Pre-proof beforeWrite(signal) outside try still throws CallDeadlineError (BRIDGE_DEADLINE) when < 5 s remains.
+  fakeNow = 30_000.0;
+  readCount = 0;
+  const call2 = startCall({ deadlineMs: 3_000, startedAt: fakeNow });
+  t.after(() => call2.dispose());
+  setCallPhase(call2.signal, 'precheck');
+  await assert.rejects(
+    codexProvider.deliver({
+      target: { transport: 'auto' },
+      route: { from: { kind: 'opencode', id: 'sender' }, to: { id: threadId } },
+      who: { kind: 'opencode' },
+      messageId: 'm-r13-beforewrite',
+      message: 'hello',
+      signal: call2.signal,
+      config,
+    }),
+    err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && /write reserve/.test(err.message),
+  );
+  assert.equal(readCount, 1, 'beforeWrite must fail before terminalPlan starts attempt 1');
+
+  // 3. Explicit cancellation inside terminalPlan still rejects with AbortError (never route_unverified).
+  fakeNow = 40_000.0;
+  readCount = 0;
+  mode = 'cancel';
+  cancelController = new AbortController();
+  await assert.rejects(
+    codexProvider.deliver({
+      target: { transport: 'auto' },
+      route: { from: { kind: 'opencode', id: 'sender' }, to: { id: threadId } },
+      who: { kind: 'opencode' },
+      messageId: 'm-r13-cancel',
+      message: 'hello',
+      signal: cancelController.signal,
+      config,
+    }),
+    err => err.code === 'ABORT_ERR' || err.name === 'AbortError',
+  );
 });

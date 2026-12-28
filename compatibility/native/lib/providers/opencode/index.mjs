@@ -15,7 +15,7 @@ import {
   probeOpenCodeService,
   sendOpenCodePrompt,
 } from './client.mjs';
-import { discoverOpenCodeRegistrationsAsync, hasLiveOrDamagedRegistration } from './service.mjs';
+import { discoverOpenCodeRegistrationsAsync, hasLiveOrDamagedRegistration, isStopError } from './service.mjs';
 
 // Provider metadata
 export const id = 'opencode';
@@ -138,10 +138,10 @@ export async function listPanelCatalog({ config, exchange, cursor, signal }) {
     Boolean(readEnv(config.env, 'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE', platform).trim());
 
   let nextCursor = null;
-  const sub = startCall({
-    cancelSignal: signal,
-    deadlineMs: Math.min(PANEL_LIST_BUDGET_MS, Math.max(0, remainingMs(signal))),
-  });
+  const sub = remainingMs(signal) > PANEL_LIST_BUDGET_MS
+    ? startCall({ cancelSignal: signal, deadlineMs: PANEL_LIST_BUDGET_MS })
+    : null;
+  const listSignal = sub ? sub.signal : signal;
   try {
     let discovery;
     if (!shouldQueryLive) {
@@ -149,7 +149,7 @@ export async function listPanelCatalog({ config, exchange, cursor, signal }) {
         env: config.env,
         platform,
         fallbackToOsHome,
-        signal: sub.signal,
+        signal: listSignal,
       });
       shouldQueryLive = hasLiveOrDamagedRegistration(discovery);
     }
@@ -160,7 +160,7 @@ export async function listPanelCatalog({ config, exchange, cursor, signal }) {
         discovery,
         limit: maxListLimit,
         cursor,
-        signal: sub.signal,
+        signal: listSignal,
         opencode: config.opencode,
         platform,
         fallbackToOsHome,
@@ -190,6 +190,10 @@ export async function listPanelCatalog({ config, exchange, cursor, signal }) {
     }
   } catch (error) {
     throwIfStopped(signal);
+    if (isStopError(error)) {
+      if (!sub || (remainingMs(signal) < 1 && error?.code === 'BRIDGE_DEADLINE')) throw error;
+      if (error?.code !== 'BRIDGE_DEADLINE' && !sub.signal.aborted) throw error;
+    }
     if (cursor !== undefined && error?.reason === 'invalid_argument') throw error;
     if (error?.reason === 'access_denied') {
       warnings.add('OpenCode requests are blocked while unsafe NODE_DEBUG or NODE_DEBUG_NATIVE tracing is active.');
@@ -197,13 +201,13 @@ export async function listPanelCatalog({ config, exchange, cursor, signal }) {
       warnings.add('An incompatible OpenCode server was found; upgrade to OpenCode v2 (@opencode/cli >= 2.0) to list live sessions.');
     } else if (error?.reason === 'state_unavailable') {
       warnings.add('OpenCode service registration files could not be verified; live OpenCode sessions are not listed.');
-    } else if (error?.reason === 'route_unverified' || error?.code === 'BRIDGE_DEADLINE' || sub.signal.aborted) {
+    } else if (error?.reason === 'route_unverified' || (sub && (error?.code === 'BRIDGE_DEADLINE' || sub.signal.aborted))) {
       warnings.add('OpenCode did not respond or verify credentials in time; live OpenCode sessions are temporarily unavailable.');
     } else {
       warnings.add('The OpenCode local service is unavailable; live OpenCode sessions are not listed.');
     }
   } finally {
-    sub.dispose();
+    sub?.dispose();
   }
 
   if (cursor === undefined && exchange?.contacts) {
@@ -306,21 +310,22 @@ export async function doctor(context, config, state = {}) {
   const checks = [];
   const add = (name, status, detail, reason) => checks.push({ name, status, detail, ...(status === 'pass' ? {} : { reason }) });
   const platform = config.platform ?? process.platform;
-  const sub = startCall({
-    cancelSignal: signal,
-    deadlineMs: Math.min(DOCTOR_PROBE_BUDGET_MS, Math.max(0, remainingMs(signal))),
-  });
+  const sub = remainingMs(signal) > DOCTOR_PROBE_BUDGET_MS
+    ? startCall({ cancelSignal: signal, deadlineMs: DOCTOR_PROBE_BUDGET_MS })
+    : null;
+  const probeSignal = sub ? sub.signal : signal;
   let probe;
   try {
     probe = await probeOpenCodeService({
       env: config.env,
-      signal: sub.signal,
+      signal: probeSignal,
       opencode: config.opencode,
       platform,
       fallbackToOsHome: config.env === process.env,
     });
   } catch (error) {
     throwIfStopped(signal);
+    if (!sub || (remainingMs(signal) < 1 && error?.code === 'BRIDGE_DEADLINE')) throw error;
     if (error?.code === 'BRIDGE_DEADLINE' || sub.signal.aborted) {
       probe = {
         configured: true,
@@ -332,7 +337,7 @@ export async function doctor(context, config, state = {}) {
       throw error;
     }
   } finally {
-    sub.dispose();
+    sub?.dispose();
   }
 
   const ocCaller = who?.kind === 'opencode';

@@ -9,6 +9,7 @@ import {
   compareChannelSortKeys,
   discoverOpenCodeRegistrationsAsync,
   hasLiveOrDamagedRegistration,
+  isStopError,
   preDispatchStopError,
   probeOpenCodeService,
   requestBounded,
@@ -117,6 +118,7 @@ function parseJsonBody(text) {
 
 function classifyReadFetchError(error, signal, { afterServiceResolved = false } = {}) {
   throwIfStopped(signal);
+  if (isStopError(error)) throw error;
   if (error?.reason === 'access_denied') {
     return error;
   }
@@ -445,6 +447,7 @@ async function collectAllChannelSessions({
       }
     } catch (error) {
       throwIfStopped(signal);
+      if (isStopError(error)) throw error;
       if (error?.reason === 'access_denied') throw error;
       failures.push(error);
       channelFailed = true;

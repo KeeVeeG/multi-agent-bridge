@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { encodeClientFrame, FrameBuffer, MAX_FRAGMENTS, MAX_MESSAGE_BYTES as MAX_MESSAGE, readFrameLength, upgradeRequest } from './ws-jsonrpc.mjs';
 import { appServerError, markDeliveryUnknown, normalizeCodexThreadId, rpcReplyKind,
   submitAppServerInput, unconfirmedReply } from './daemon.mjs';
-import { beforeWrite, monotonicNow, stopError, throwIfStopped } from '../../call-time.mjs';
+import { beforeWrite, monotonicNow, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
 import { sshChildEnv } from '../../child-env.mjs';
 import { classifyStderr, diagSpan, hashRef } from '../../diagnostics.mjs';
 import { failure } from '../../outcome.mjs';
@@ -68,7 +68,18 @@ class SshRpc {
     this.accept = accept;
     this.abort = () => this.fail(stopError(signal));
     signal?.addEventListener('abort', this.abort, { once: true });
-    this.timer = setTimeout(() => this.fail(this.timeoutError()), Math.max(0, this.deadline - monotonicNow()));
+    const sigRem = remainingMs(signal);
+    this.timer = (Number.isFinite(sigRem) && sigRem <= timeoutMs + 1e-3)
+      ? null
+      : setTimeout(() => {
+        try {
+          throwIfStopped(this.signal);
+        } catch (error) {
+          this.fail(error);
+          return;
+        }
+        this.fail(this.timeoutError());
+      }, Math.max(1, Math.ceil(this.deadline - monotonicNow())));
     try {
       this.child = spawnImpl('/usr/bin/ssh', ['-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes',
         '-oControlMaster=no', '-oControlPath=none', '-oConnectTimeout=5', '--', alias, 'exec "$SHELL" -lc \'exec codex app-server proxy\''],
@@ -376,7 +387,7 @@ class SshRpc {
   close() {
     if (this.closed) return;
     this.closed = true;
-    clearTimeout(this.timer);
+    if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; }
     if (this.endGraceTimer) { clearTimeout(this.endGraceTimer); this.endGraceTimer = null; }
     this.signal?.removeEventListener('abort', this.abort);
     this.pending = Buffer.alloc(0);
@@ -491,6 +502,8 @@ export async function sendSshCodex(options = {}) {
   // The service/store already bounds user text to 64 KiB. The transport also
   // carries its verified sender notice, so enforce the frame bound here.
   const message = text(options.message, 'Message', MAX_MESSAGE);
+  validateSshHostAlias(options.sshHostAlias);
+  beforeWrite(options.signal);
   const rpc = await connected(options);
   try {
     const read = await rpc.request('thread/read', { threadId, includeTurns: false });

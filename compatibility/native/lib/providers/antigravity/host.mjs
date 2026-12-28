@@ -456,6 +456,15 @@ export async function getAntigravityHosts({ stateDir, signal } = {}) {
   return live;
 }
 
+function pickPriorityError(current, incoming) {
+  if (!incoming) return current;
+  if (!current) return incoming;
+  const currentSpecific = Boolean(current.reason && current.reason !== 'route_unavailable');
+  const incomingSpecific = Boolean(incoming.reason && incoming.reason !== 'route_unavailable');
+  if (currentSpecific) return current;
+  return incomingSpecific ? incoming : current;
+}
+
 async function probeHostsConcurrently(hosts, { signal, timeoutMs, isMatch }) {
   throwIfStopped(signal);
   if (hosts.length === 0) return { matched: null, fallbackHealth: null, lastError: null };
@@ -500,8 +509,7 @@ async function probeHostsConcurrently(hosts, { signal, timeoutMs, isMatch }) {
   }
   throwIfStopped(signal);
   let fallbackHealth = null;
-  let specificError = null;
-  let genericError = null;
+  let lastError = null;
   if (!matched) {
     for (const entry of outcomes) {
       if (!entry) continue;
@@ -512,15 +520,10 @@ async function probeHostsConcurrently(hosts, { signal, timeoutMs, isMatch }) {
         }
         fallbackHealth ??= entry.health;
       } else if (entry.error) {
-        if (entry.error.reason && entry.error.reason !== 'route_unavailable') {
-          specificError ??= entry.error;
-        } else {
-          genericError ??= entry.error;
-        }
+        lastError = pickPriorityError(lastError, entry.error);
       }
     }
   }
-  const lastError = specificError ?? genericError;
   return { matched, fallbackHealth, lastError };
 }
 
@@ -1679,7 +1682,7 @@ async function listFromHostGroups(groups, { limit, signal, direct }) {
       if (!boundedByOuter) {
         const leftInGroup = Math.floor(groupDeadline - performance.now());
         if (leftInGroup <= 0) {
-          groupError ??= failure('Antigravity host did not answer /list in time.', 'route_unverified');
+          groupError = pickPriorityError(groupError, failure('Antigravity host did not answer /list in time.', 'route_unverified'));
           break;
         }
         const remainingHosts = group.length - i;
@@ -1687,12 +1690,15 @@ async function listFromHostGroups(groups, { limit, signal, direct }) {
           ? Math.min(leftInGroup, Math.max(LIST_GROUP_HEADROOM_MS, Math.floor(leftInGroup / remainingHosts)))
           : leftInGroup;
       }
+      const hostBody = !boundedByOuter && (budgetMs !== undefined || group.length > 1)
+        ? { limit, budgetMs: Math.max(1_000, Math.min(budgetMs ?? (LIST_HOST_TIMEOUT_MS - 1_000), Math.floor(hostTimeoutMs - 500))) }
+        : body;
       try {
-        const response = await requestAntigravityHost(host, '/list', body, { signal, timeoutMs: hostTimeoutMs });
+        const response = await requestAntigravityHost(host, '/list', hostBody, { signal, timeoutMs: hostTimeoutMs });
         return { ok: true, result: response.result ?? { conversations: [], warnings: [] } };
       } catch (error) {
         if (signal?.aborted) return { ok: false, aborted: true, error };
-        groupError = error;
+        groupError = pickPriorityError(groupError, error);
       }
     }
     return { ok: false, error: groupError };
@@ -1733,7 +1739,7 @@ async function listFromHostGroups(groups, { limit, signal, direct }) {
         if (issue?.reason) pushIssue(issues, issue.reason);
       }
     } else if (entry.error) {
-      lastError = entry.error;
+      lastError = pickPriorityError(lastError, entry.error);
       pushIssue(issues, entry.error.reason);
     }
   }
@@ -1805,18 +1811,40 @@ export async function listAntigravityConversations({ stateDir, env = process.env
   return listFromHostGroups(groups, { limit, signal });
 }
 
-async function getFromHostGroups(groups, conversationId, signal, forCaller = false) {
+async function getFromHostGroups(groups, conversationId, signal, forCaller = false, { hasDirect = false } = {}) {
   const body = forCaller ? { conversationId, forCaller } : { conversationId };
+  const baseTimeoutMs = forCaller ? CALLER_GET_TIMEOUT_MS : LIST_HOST_TIMEOUT_MS;
+  const rem = remainingMs(signal);
+  const boundedByOuter = Number.isFinite(rem) && rem <= LIST_GROUP_MIN_REM_MS;
+  const groupTimeoutMs = Number.isFinite(rem) && rem > LIST_GROUP_MIN_REM_MS
+    ? Math.min(baseTimeoutMs, Math.max(LIST_GROUP_HEADROOM_MS, Math.floor(rem - LIST_GROUP_HEADROOM_MS)))
+    : baseTimeoutMs;
+  const groupDeadline = performance.now() + groupTimeoutMs;
+
   const outcomes = await Promise.all(groups.map(async group => {
     let lastError;
     let unknownRole = false;
-    for (const host of group) {
+    const sliceBudget = !boundedByOuter && (hasDirect || groups.length > 1 || group.length > 1);
+    for (let i = 0; i < group.length; i++) {
+      const host = group[i];
+      let hostTimeoutMs = baseTimeoutMs;
+      if (sliceBudget) {
+        const leftInGroup = Math.floor(groupDeadline - performance.now());
+        if (leftInGroup <= 0) {
+          lastError = pickPriorityError(lastError, failure('Antigravity host did not answer /get in time.', 'route_unverified'));
+          break;
+        }
+        const remainingHosts = group.length - i;
+        hostTimeoutMs = remainingHosts > 1
+          ? Math.min(leftInGroup, Math.max(LIST_GROUP_HEADROOM_MS, Math.floor(leftInGroup / remainingHosts)))
+          : leftInGroup;
+      }
       try {
         const { result } = await requestAntigravityHost(
           host,
           '/get',
           body,
-          { signal, ...(forCaller ? { timeoutMs: CALLER_GET_TIMEOUT_MS } : {}) },
+          { signal, timeoutMs: hostTimeoutMs },
         );
         // Legacy sidecars omit isSubagent even for children. An explicit answer
         // from another sidecar on this same LS can resolve the uncertainty.
@@ -1835,11 +1863,12 @@ async function getFromHostGroups(groups, conversationId, signal, forCaller = fal
           if (error.archived) return { archivedError: error };
           return { targetMissingError: error, unknownRole };
         }
-        lastError = error;
+        lastError = pickPriorityError(lastError, error);
       }
     }
     return { lastError, unknownRole };
   }));
+  throwIfStopped(signal);
   let selected;
   let archivedError;
   let targetMissingError;
@@ -1850,7 +1879,7 @@ async function getFromHostGroups(groups, conversationId, signal, forCaller = fal
     if (entry.result && preferConversation(entry.result, selected?.result)) selected = entry;
     archivedError ??= entry.archivedError;
     targetMissingError ??= entry.targetMissingError;
-    if (entry.lastError) lastError = entry.lastError;
+    if (entry.lastError) lastError = pickPriorityError(lastError, entry.lastError);
   }
   if (outcomes.some(entry => entry.unknownRole)) {
     throw failure('An Antigravity host could not verify the caller role. Restart the Antigravity bridge host.',
@@ -1893,7 +1922,7 @@ async function resolveWithDirectLs({ stateDir, env, conversationId, signal, forC
     throw failedPreferredError ?? directError;
   }
   annotateDiag({ counts: { hosts: groups.reduce((sum, group) => sum + group.length, 0), groups: groups.length } });
-  const found = await getFromHostGroups(groups, conversationId, signal, forCaller);
+  const found = await getFromHostGroups(groups, conversationId, signal, forCaller, { hasDirect: Boolean(direct) });
   // Listing puts direct first on ties. Use the same winner for precheck and standalone sends.
   if (direct && (!found.result || !preferConversation(found.result, direct))) return { target: direct, host: null };
   annotateDiag({ transport: 'host' });
@@ -1901,7 +1930,7 @@ async function resolveWithDirectLs({ stateDir, env, conversationId, signal, forC
   if (found.archivedError) throw found.archivedError;
   if (forCaller && directError.reason !== 'route_unavailable') throw directError;
   if (directError.reason === 'route_unverified') {
-    throw found.lastError ?? failedPreferredError ?? directError;
+    throw failedPreferredError ?? pickPriorityError(directError, found.lastError);
   }
   if (directError.reason !== 'target_unavailable' && found.targetMissingError) found.targetMissingError.viaSharedHost = true;
   throw found.lastError ?? failedPreferredError ?? found.targetMissingError ?? directError;

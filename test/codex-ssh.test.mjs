@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { performance } from 'node:perf_hooks';
 import { PassThrough } from 'node:stream';
-import { CallDeadlineError } from '../lib/call-time.mjs';
+import { CallDeadlineError, setCallPhase, startCall } from '../lib/call-time.mjs';
 import { sendToCodex, listCodexChats } from '../lib/providers/codex/desktop.mjs';
 import { MAX_FRAGMENTS } from '../lib/providers/codex/ws-jsonrpc.mjs';
 import { runMcpServer } from '../scripts/mcp.mjs';
@@ -1025,5 +1025,117 @@ test('R10 C4-P1-2, C4-P2-2 & C4-P2-4: SSH exit-with-open-stdio grace timer, lati
       err => err.reason === 'route_unavailable',
     );
     assert.equal(scheduled.includes(1500), false, `spawn error must not arm 1500 ms SIGKILL timer; saw ${JSON.stringify(scheduled)}`);
+  });
+});
+
+test('R13 C4-P1-1 & C4-P2-1: SshRpc binding-deadline timer handling and sendSshCodex pre-connect alias/write-reserve validation', async t => {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+
+  // 1. C4-P1-1: Binding call signal (remainingMs(signal) <= timeoutMs) skips arming SshRpc.timer and lets BRIDGE_DEADLINE win.
+  await t.test('binding deadline skips SshRpc.timer and closes safely with timer === null', async sub => {
+    const call = startCall({ deadlineMs: 80 });
+    sub.after(() => call.dispose());
+    setCallPhase(call.signal, 'route');
+
+    const sshTimers = [];
+    let capture = true;
+    sub.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (capture) sshTimers.push(delay);
+      return realSetTimeout(fn, delay, ...rest);
+    });
+
+    const fixture = sshFixture({ silent: true });
+    await assert.rejects(
+      listCodexChats({
+        sshHostAlias: 'codex-test-host',
+        signal: call.signal,
+        spawnImpl: fixture.spawnImpl,
+        timeoutMs: 1_000,
+      }),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
+    );
+    capture = false;
+    assert.equal(sshTimers.includes(1_000), false, `binding signal must not arm 1000 ms SshRpc.timer; saw ${JSON.stringify(sshTimers)}`);
+    assert.equal(sshTimers.some(ms => ms >= 900 && ms <= 1_001), false, `unexpected SshRpc timer delay: ${JSON.stringify(sshTimers)}`);
+  });
+
+  // 2. C4-P1-1: Non-binding SshRpc.timer ceils fractional remaining delay and checks throwIfStopped(signal) before timeoutError().
+  await t.test('non-binding SshRpc.timer ceils delay and yields to monotonically expired BRIDGE_DEADLINE', async sub => {
+    let fakeNow = 10_000.0;
+    let nowCount = 0;
+    sub.mock.method(performance, 'now', () => {
+      nowCount++;
+      // Advance by 0.4 ms right after this.deadline = monotonicNow() + timeoutMs so deadline - now = 999.6 ms.
+      if (nowCount === 4) fakeNow += 0.4;
+      return fakeNow;
+    });
+
+    const call = startCall({ deadlineMs: 2_000, startedAt: fakeNow });
+    sub.after(() => call.dispose());
+    setCallPhase(call.signal, 'route');
+
+    const captured = [];
+    let capture = false;
+    sub.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (capture) {
+        const handle = { cancelled: false, fn, delay };
+        captured.push(handle);
+        return handle;
+      }
+      return realSetTimeout(fn, delay, ...rest);
+    });
+    sub.mock.method(globalThis, 'clearTimeout', handle => {
+      if (handle && typeof handle === 'object' && 'cancelled' in handle) {
+        handle.cancelled = true;
+        return;
+      }
+      return realClearTimeout(handle);
+    });
+
+    const fixture = sshFixture({ silent: true });
+    nowCount = 0;
+    capture = true;
+    const pending = listCodexChats({
+      sshHostAlias: 'codex-test-host',
+      signal: call.signal,
+      spawnImpl: fixture.spawnImpl,
+      timeoutMs: 1_000,
+    });
+    capture = false;
+
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].delay, 1_000, 'SshRpc.timer must ceil fractional remaining delay 999.6 ms to 1000 ms');
+
+    // Expire call monotonically past 2000 ms before its own timer fires, then trigger SshRpc.timer callback.
+    fakeNow += 3_000;
+    captured[0].fn();
+    await assert.rejects(
+      pending,
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
+    );
+    assert.equal(captured[0].cancelled, true);
+  });
+
+  // 3. C4-P2-1: sendSshCodex validates sshHostAlias and calls beforeWrite(signal) BEFORE connected(options) (0 SSH spawns).
+  await t.test('sendSshCodex validates alias and enforces write reserve before spawning SSH', async sub => {
+    const fixture = sshFixture();
+    const shortCall = startCall({ deadlineMs: 2_000 }); // < 5 s WRITE_RESERVE_MS
+    sub.after(() => shortCall.dispose());
+    setCallPhase(shortCall.signal, 'dispatch');
+
+    // 3a. Valid alias + exhausted write reserve -> BRIDGE_DEADLINE before connected(), 0 spawns.
+    await assert.rejects(
+      sendToCodex({ ...options(fixture), signal: shortCall.signal }),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && /write reserve/.test(err.message) && !err.deliveryUnknown,
+    );
+    assert.equal(fixture.launches.length, 0, 'sendSshCodex must not spawn SSH when write reserve is exhausted');
+
+    // 3b. Invalid alias + exhausted write reserve -> setup_incomplete (validateSshHostAlias runs before beforeWrite), 0 spawns.
+    await assert.rejects(
+      sendToCodex({ ...options(fixture), sshHostAlias: '-oProxyCommand=bad', signal: shortCall.signal }),
+      err => err.reason === 'setup_incomplete' && /SSH host alias/.test(err.message),
+    );
+    assert.equal(fixture.launches.length, 0);
   });
 });

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -6,6 +7,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
+import { startCall } from '../lib/call-time.mjs';
 import { canonicalClaudeSocket, discoverClaudeSessions, resolveClaudeCaller, resolveClaudeSession, sendToClaude } from '../lib/providers/claude/sessions.mjs';
 import { createClaudeModInbox } from '../lib/providers/claude/mod-inbox.mjs';
 import { mockPipe, nativeFixture } from './native-helpers.mjs';
@@ -351,4 +353,66 @@ test('CLI switch during socket connection is rejected before the payload write',
   });
   assert.equal(switched, true);
   assert.equal(pipe.messages.length, 0);
+});
+
+test('R13 [C5 P2-1]: selectEndpoint passes timeoutMs:1000 so tight call deadlines bind via signal without arming a floored local probe timer', nativeIdentityOnly, async t => {
+  const setup = await fixture(t);
+  const otherSocket = socketName();
+  const other = {
+    ...setup.record,
+    pid: process.ppid,
+    entrypoint: 'claude-desktop',
+    procStart: otherStart,
+    messagingSocketPath: otherSocket,
+    statusUpdatedAt: 5000,
+    name: 'Newer hung window',
+  };
+  setup.starts.set(other.pid, otherStart);
+  setup.rewrite({ statusUpdatedAt: 1000 });
+  const otherKey = `${other.pid}.${createHash('sha256').update(canonicalClaudeSocket(otherSocket)).digest('hex')}.key`;
+  fs.writeFileSync(path.join(setup.registryDir, otherKey), JSON.stringify({
+    ...setup.key,
+    peerToken: '3'.repeat(32),
+    [keyStartField]: otherStart,
+  }));
+  fs.writeFileSync(path.join(setup.registryDir, `${other.pid}.json`), JSON.stringify(other));
+
+  let now = 50_000;
+  const nowMock = t.mock.method(performance, 'now', () => now);
+  const call = startCall({ deadlineMs: 50.4, startedAt: now });
+  const origSetTimeout = globalThis.setTimeout;
+  const probeDelays = [];
+  const connectTargets = [];
+  const connectMock = t.mock.method(net, 'connect', opts => {
+    connectTargets.push(opts?.path);
+    return Object.assign(new EventEmitter(), { destroy() {} });
+  });
+  const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+    if (connectTargets.length > 0) probeDelays.push(delay);
+    return origSetTimeout(fn, delay, ...rest);
+  });
+  syncBuiltinESMExports();
+  try {
+    const resolving = resolveClaudeSession(setup.record.sessionId, {
+      registryDir: setup.registryDir,
+      probe: setup.probe,
+      signal: call.signal,
+    });
+    // Wait until selectEndpoint enters probeClaudeInbox for the newer window.
+    await new Promise(resolve => origSetTimeout(resolve, 15));
+    assert.equal(connectTargets.length, 1);
+    assert.deepEqual(probeDelays, [], `probeClaudeInbox must omit local timeout when deadlineBinding; saw ${JSON.stringify(probeDelays)}`);
+    now += 60;
+    await assert.rejects(
+      resolving,
+      err => err.reason === 'target_unverified' && /in time/.test(err.message),
+    );
+    assert.equal(connectTargets.length, 1, 'deadline expiry must stop selectEndpoint before probing a second window');
+  } finally {
+    timeoutMock.mock.restore();
+    connectMock.mock.restore();
+    syncBuiltinESMExports();
+    call.dispose();
+    nowMock.mock.restore();
+  }
 });

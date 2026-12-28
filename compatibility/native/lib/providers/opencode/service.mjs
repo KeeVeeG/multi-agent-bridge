@@ -8,7 +8,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CallDeadlineError, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
+import { CallDeadlineError, isCancelledError, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
 import { isLocalAbsolutePath } from '../../child-env.mjs';
 import { diagSpan } from '../../diagnostics.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../../node-debug.mjs';
@@ -45,7 +45,13 @@ const PRE_CONNECT_UNREACHABLE_CODES = new Set([
   'ENOTFOUND',
 ]);
 const PROBE_TIMEOUT_SENTINEL = Object.freeze({ code: 'OPENCODE_TIMEOUT' });
+const ISSUE_CHANNEL = Symbol('issueChannel');
 const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+
+function tagIssueChannel(issue, entry) {
+  issue[ISSUE_CHANNEL] = { channel: entry.channel, sortKey: entry.sortKey };
+  return issue;
+}
 
 /**
  * Fail closed when Node debug tracing could log OpenCode credentials or prompt text.
@@ -599,7 +605,8 @@ function discoverFromStateDir(stateDir, { platform = process.platform, fsImpl = 
         fsImpl,
       }));
     } catch (error) {
-      issues.push(error?.reason ? error : failure('OpenCode service registration file is malformed or unreadable.', 'state_unavailable'));
+      const issue = error?.reason ? error : failure('OpenCode service registration file is malformed or unreadable.', 'state_unavailable');
+      issues.push(tagIssueChannel(issue, entry));
     }
   }
   return {
@@ -635,7 +642,9 @@ async function discoverFromStateDirAsync(stateDir, { platform = process.platform
       }));
     } catch (error) {
       throwIfStopped(signal);
-      issues.push(error?.reason ? error : failure('OpenCode service registration file is malformed or unreadable.', 'state_unavailable'));
+      if (isStopError(error)) throw error;
+      const issue = error?.reason ? error : failure('OpenCode service registration file is malformed or unreadable.', 'state_unavailable');
+      issues.push(tagIssueChannel(issue, entry));
     }
   }
   return {
@@ -956,6 +965,13 @@ function resolveStoppedError(signal) {
     return error;
   }
   return stopError(signal);
+}
+
+export function isStopError(error) {
+  return error?.code === 'BRIDGE_DEADLINE' ||
+    error?.code === 'BRIDGE_OUTPUT_BUSY' ||
+    error?.code === 'ATTEMPT_TIMEOUT' ||
+    isCancelledError(error);
 }
 
 export function preDispatchStopError(error) {
@@ -1444,6 +1460,7 @@ async function probeOneRegistration(reg, {
     });
   } catch (error) {
     throwIfStopped(signal);
+    if (isStopError(error)) throw error;
     if (error?.reason === 'access_denied') {
       return { reachable: false, reason: 'access_denied', detail: error.message, deliveryUnknown: false };
     }
@@ -1717,7 +1734,18 @@ export async function resolveLiveOpenCodeService({
       signal,
     });
 
-    const failures = discovered.issues.map(err => ({
+    const relevantIssues = expectedService
+      ? (discovered.issues ?? []).filter(err => {
+          const scope = err?.[ISSUE_CHANNEL];
+          if (!scope) return true;
+          if (expectedService.source && expectedService.source !== 'disk') return false;
+          if (expectedService.channel && scope.channel !== expectedService.channel) return false;
+          if (expectedService.sortKey !== undefined && scope.sortKey !== expectedService.sortKey) return false;
+          return true;
+        })
+      : (discovered.issues ?? []);
+
+    const failures = relevantIssues.map(err => ({
       reason: err?.reason ?? 'state_unavailable',
       detail: err?.message ?? 'OpenCode service registration file is invalid.',
     }));
@@ -1758,6 +1786,7 @@ export async function resolveLiveOpenCodeService({
           return await readSession(service);
         } catch (error) {
           throwIfStopped(signal);
+          if (isStopError(error)) throw error;
           if (error?.reason === 'access_denied') throw error;
           if (error?.reason === 'target_unavailable') {
             sessionMiss = error;

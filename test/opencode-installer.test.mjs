@@ -3065,3 +3065,207 @@ test('R12 C10 P1-1 & P2-1: OpenCode removeStageInPlace ENOTEMPTY retry, undoInPl
     assert.deepEqual(fs.readdirSync(outsideConfigDir), [], 'must never create temporary stage inside symlinked configDir');
   }
 });
+
+test('R13 C10 P2-1: OpenCode renameDirectoryWithRetry, removeVacantDirectory, and vacant-dir restrictDirectory recheck checkConfigParent and target links', async t => {
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  const hookFs = (methodName, wrap) => {
+    const original = fs[methodName];
+    fs[methodName] = wrap(original);
+    const restore = () => { fs[methodName] = original; };
+    t.after(restore);
+    return restore;
+  };
+
+  // 1. Swapping OPENCODE_CONFIG_DIR to a symlink/junction during ocDestination -> ocBackupDirectory rename retry aborts via checkConfigParent.
+  {
+    const { homeDir } = installerFixture(t);
+    const ocConfigDir = path.join(homeDir, 'oc-rename-parent-swap');
+    const outsideConfigDir = path.join(homeDir, 'outside-oc-rename-parent');
+    fs.mkdirSync(outsideConfigDir, { recursive: true });
+    const ocDestination = path.join(ocConfigDir, PLUGIN_NAME);
+    prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+      codex: false,
+      claude: false,
+      antigravity: false,
+      opencode: true,
+      log() {},
+    });
+
+    let backupRenameAttempts = 0;
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(ocDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        backupRenameAttempts++;
+        if (backupRenameAttempts === 1) {
+          original(ocConfigDir, path.join(homeDir, 'relocated-oc-rename-parent'));
+          fs.symlinkSync(outsideConfigDir, ocConfigDir, linkType);
+          throw Object.assign(new Error('transient oc backup rename EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return original(from, to);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 500, fileTimeoutMs: 500 },
+      }),
+      /Refusing to replace a symbolic link\./,
+    );
+    unhookRename();
+
+    assert.equal(backupRenameAttempts, 1, 'checkConfigParent must abort before second renameSync when configDir becomes a link');
+    assert.deepEqual(fs.readdirSync(outsideConfigDir), [], 'must not move or write inside symlinked configDir');
+  }
+
+  // 2. Replacing ocDestination with a symlink/junction during ocTemporary -> ocDestination rename retry aborts via refuseLink(destination).
+  {
+    const { homeDir } = installerFixture(t);
+    const ocConfigDir = path.join(homeDir, 'oc-publish-dest-swap');
+    const outsideDest = path.join(homeDir, 'outside-oc-dest');
+    fs.mkdirSync(outsideDest, { recursive: true });
+    const ocDestination = path.join(ocConfigDir, PLUGIN_NAME);
+
+    let publishRenameAttempts = 0;
+    const unhookRename = hookFs('renameSync', original => (from, to) => {
+      if (path.basename(String(from)).startsWith(`.${PLUGIN_NAME}.stage-`) && path.resolve(String(to)) === path.resolve(ocDestination)) {
+        publishRenameAttempts++;
+        if (publishRenameAttempts === 1) {
+          fs.symlinkSync(outsideDest, ocDestination, linkType);
+          throw Object.assign(new Error('transient oc publish rename EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return original(from, to);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 500, fileTimeoutMs: 500 },
+      }),
+      /Refusing to replace a symbolic link\./,
+    );
+    unhookRename();
+
+    assert.equal(publishRenameAttempts, 1, 'refuseLink(destination) must abort before second renameSync');
+    assert.deepEqual(fs.readdirSync(outsideDest), [], 'must not touch symlinked ocDestination target');
+  }
+
+  // 3. removeVacantDirectory catch invokes checkConfigParent before isVacantDirectory when configDir becomes a link on EBUSY.
+  {
+    const { homeDir } = installerFixture(t);
+    const ocConfigDir = path.join(homeDir, 'oc-vacant-parent-swap');
+    const ocDestination = path.join(ocConfigDir, PLUGIN_NAME);
+    const outsideConfigDir = path.join(homeDir, 'outside-oc-vacant-parent');
+    const outsideVacant = path.join(outsideConfigDir, PLUGIN_NAME);
+    fs.mkdirSync(ocDestination, { recursive: true });
+    fs.mkdirSync(outsideVacant, { recursive: true });
+
+    let sawBusy = false;
+    let readdirAfterBusy = 0;
+    const unhookRmdir = hookFs('rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(ocDestination) && !sawBusy) {
+        sawBusy = true;
+        fs.renameSync(ocConfigDir, path.join(homeDir, 'relocated-oc-vacant-parent'));
+        fs.symlinkSync(outsideConfigDir, ocConfigDir, linkType);
+        throw Object.assign(new Error('vacant ocDestination EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+    const unhookReaddir = hookFs('readdirSync', original => (target, opts) => {
+      if (sawBusy && path.resolve(String(target)) === path.resolve(ocDestination)) readdirAfterBusy++;
+      return original(target, opts);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      /Refusing to replace a symbolic link\./,
+    );
+    unhookReaddir();
+    unhookRmdir();
+
+    assert.equal(sawBusy, true);
+    assert.equal(readdirAfterBusy, 0, 'removeVacantDirectory catch must run checkConfigParent before isVacantDirectory');
+    assert.deepEqual(fs.readdirSync(outsideVacant), [], 'must not publish into symlinked vacant parent');
+  }
+
+  // 4. Swapping ocDestination to a symlink/junction right after removeVacantDirectory returns is refused before restrictDirectory(ocDestination).
+  {
+    const { homeDir } = installerFixture(t);
+    const ocConfigDir = path.join(homeDir, 'oc-vacant-restrict-swap');
+    const ocDestination = path.join(ocConfigDir, PLUGIN_NAME);
+    const outsideTarget = path.join(homeDir, 'outside-oc-restrict');
+    fs.mkdirSync(ocDestination, { recursive: true });
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    if (process.platform !== 'win32') fs.chmodSync(outsideTarget, 0o755);
+
+    let sawBusy = false;
+    let swapped = false;
+    const origRmdir = fs.rmdirSync;
+    const unhookRmdir = hookFs('rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(ocDestination)) {
+        sawBusy = true;
+        throw Object.assign(new Error('vacant ocDestination EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+    const unhookReaddir = hookFs('readdirSync', original => (target, opts) => {
+      const result = original(target, opts);
+      if (sawBusy && !swapped && path.resolve(String(target)) === path.resolve(ocDestination)) {
+        swapped = true;
+        origRmdir(ocDestination);
+        fs.symlinkSync(outsideTarget, ocDestination, linkType);
+      }
+      return result;
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: { OPENCODE_CONFIG_DIR: ocConfigDir },
+        codex: false,
+        claude: false,
+        antigravity: false,
+        opencode: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      /Refusing to replace a symbolic link\./,
+    );
+    unhookReaddir();
+    unhookRmdir();
+
+    assert.equal(swapped, true);
+    assert.deepEqual(fs.readdirSync(outsideTarget), [], 'must refuse link before restrictDirectory and inPlace.publish');
+    if (process.platform !== 'win32') {
+      assert.equal(fs.lstatSync(outsideTarget).mode & 0o777, 0o755, 'restrictDirectory must not chmod through symlinked ocDestination');
+    }
+  }
+});

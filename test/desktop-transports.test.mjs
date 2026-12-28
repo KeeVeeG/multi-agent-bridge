@@ -5,6 +5,7 @@ import net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { CallDeadlineError, beforeWrite, callPhaseOf, deadlineOf, inquire, setCallPhase, startCall, stopError, throwIfStopped } from '../lib/call-time.mjs';
+import { currentTraceId, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { errorOutcome, sendErrorText } from '../lib/outcome.mjs';
 import { sanitizeSingleLine } from '../lib/peer-framing.mjs';
 import { sendToClaude } from '../lib/providers/claude/sessions.mjs';
@@ -1897,4 +1898,385 @@ test('R12: Codex Desktop avoids binding-deadline timer truncation races, ceils l
       );
     }
   });
+});
+
+test('R13 C3-P2-1: selectDesktopHost and desktopRoute never mask expired BRIDGE_DEADLINE or cancellation as route_unverified', async t => {
+  const listTool = { name: 'list_threads', namespace: 'codex_app' };
+
+  // 1. Outer pipe loop: signal expires monotonically right as selectDesktopHost begins iterating livePipes -> BRIDGE_DEADLINE (0 pipe calls).
+  await t.test('outer pipe loop checks throwIfStopped before deadline unchecked check', async sub => {
+    let fakeNow = 10_000;
+    let nowCalls = 0;
+    let expireAtCall = Infinity;
+    sub.mock.method(performance, 'now', () => {
+      nowCalls++;
+      if (nowCalls >= expireAtCall) fakeNow = 10_600;
+      return fakeNow;
+    });
+    const { calls, config } = await desktopProbe(sub, () => false);
+    const call = startCall({ deadlineMs: 500, startedAt: fakeNow });
+    sub.after(() => call.dispose());
+    setCallPhase(call.signal, 'route');
+    // Call 1: desktopRoute throwIfStopped; Call 2: getCodexHosts throwIfStopped; Call 3: selectDesktopHost deadline calc.
+    nowCalls = 0;
+    expireAtCall = 3;
+    await assert.rejects(
+      codexProvider.list({}, { signal: call.signal }, config),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
+    );
+    assert.deepEqual(calls, [], 'must not connect to pipe after BRIDGE_DEADLINE expires before outer loop');
+  });
+
+  // 2. Inner context loop & warm-cache accepted fast path: signal expires right after warm cache hit -> BRIDGE_DEADLINE (never route_unverified or stale host return).
+  await t.test('inner context loop and warm-cache fast path check throwIfStopped before deadline or return', async sub => {
+    let fakeNow = 20_000;
+    let nowCalls = 0;
+    let expireAtCall = Infinity;
+    sub.mock.method(performance, 'now', () => {
+      nowCalls++;
+      if (nowCalls >= expireAtCall) fakeNow = 40_000;
+      return fakeNow;
+    });
+    const { calls, config, send } = await desktopProbe(sub, () => false);
+    // Warm both compatibleCatalogs and acceptedContexts.
+    await codexProvider.list({}, {}, config);
+    assert.deepEqual(calls, ['tools/list', 'list_threads']);
+    calls.length = 0;
+
+    // 2a. Inner context loop (list with warm catalog cache, so tools/list is skipped and loop enters contexts directly).
+    fakeNow = 20_000;
+    const listCall = startCall({ deadlineMs: 1_000, startedAt: fakeNow });
+    sub.after(() => listCall.dispose());
+    setCallPhase(listCall.signal, 'route');
+    // 1: desktopRoute throwIfStopped, 2: getCodexHosts, 3: selectDesktopHost deadline,
+    // 4: outer loop throwIfStopped, 5: outer loop deadline check, 6: getCachedCatalog TTL check -> expire before inner loop!
+    nowCalls = 0;
+    expireAtCall = 7;
+    await assert.rejects(
+      codexProvider.list({}, { signal: listCall.signal }, config),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
+    );
+    assert.deepEqual(calls, [], 'expired signal before inner context loop must throw BRIDGE_DEADLINE without calling list_threads');
+
+    // 2b. Warm-cache + accepted fast path (deliver with targetId and 1 live pipe).
+    fakeNow = 20_000;
+    nowCalls = 0;
+    expireAtCall = Infinity;
+    const sendCall = startCall({ deadlineMs: 10_000, startedAt: fakeNow });
+    sub.after(() => sendCall.dispose());
+    setCallPhase(sendCall.signal, 'route');
+    // Expire right after getCachedCatalog succeeds so the fast path's throwIfStopped catches it before returning { host }.
+    nowCalls = 0;
+    expireAtCall = 7;
+    await assert.rejects(
+      send(sendCall.signal),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+    );
+    assert.deepEqual(calls, [], 'expired signal on warm-cache fast path must throw BRIDGE_DEADLINE without sending');
+  });
+
+  // 3. desktopRoute after selectDesktopHost: empty livePipes (gone endpoint) must not mask BRIDGE_DEADLINE as route_unavailable.
+  await t.test('desktopRoute checks throwIfStopped after selectDesktopHost when no live pipes remain', async sub => {
+    const fixture = await nativeFixture(sub);
+    const pipe = await mockPipe(sub, { framed: true, onMessage() {} });
+    const pipePath = pipe.pipePath;
+    await pipe.close();
+    publishCodexHost({ stateDir: fixture.stateDir, pipePath, threadId: 'gone-ctx' });
+
+    let fakeNow = 30_000;
+    let nowCalls = 0;
+    sub.mock.method(performance, 'now', () => {
+      nowCalls++;
+      // Expire right after desktopRoute entry + getCodexHosts, while selectDesktopHost processes the gone pipe.
+      if (nowCalls >= 3) fakeNow = 35_000;
+      return fakeNow;
+    });
+    const call = startCall({ deadlineMs: 1_000, startedAt: fakeNow });
+    sub.after(() => call.dispose());
+    setCallPhase(call.signal, 'route');
+    nowCalls = 0;
+    await assert.rejects(
+      codexProvider.list({}, { signal: call.signal }, { stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' } }),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+    );
+  });
+
+  // 4. Explicit cancellation before inner context loop stays ABORT_ERR (never masked as route_unverified).
+  await t.test('cancelled signal before list_threads stays ABORT_ERR', async sub => {
+    const ac = new AbortController();
+    const { calls, config } = await desktopProbe(sub, (method, message, socket) => {
+      if (method === 'tools/list') {
+        answer(socket, message.id, { tools: [messageTool, listTool] });
+        setImmediate(() => ac.abort());
+        return true;
+      }
+      return false;
+    });
+    await assert.rejects(
+      codexProvider.list({}, { signal: ac.signal }, config),
+      err => err.code === 'ABORT_ERR' || err.name === 'AbortError',
+    );
+    assert.equal(calls.includes('list_threads'), false);
+  });
+});
+
+test('R13 C3-P2-2: listNativeCodexChats and sendNativeToCodex omit double Math.round truncation and preserve binding deadline and write reserve', async t => {
+  const realSetTimeout = globalThis.setTimeout;
+  const listTool = { name: 'list_threads', namespace: 'codex_app' };
+
+  function makeFramedMockSocket(onFrame) {
+    const sock = new EventEmitter();
+    sock.write = buf => {
+      const len = buf.readUInt32LE(0);
+      const req = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+      onFrame(req, sock);
+      return true;
+    };
+    sock.destroy = () => { sock.destroyed = true; };
+    return sock;
+  }
+
+  // 1. listCodexChats without catalog: fractional elapsed during tools/list must not truncate callTimeoutMs below binding signal remainingMs.
+  await t.test('listCodexChats without catalog skips competing timers under binding signal with fractional elapsed time', async sub => {
+    let fakeNow = 50_000.0;
+    sub.mock.method(performance, 'now', () => fakeNow);
+    const call = startCall({ deadlineMs: 80.3, startedAt: fakeNow });
+    sub.after(() => call.dispose());
+    setCallPhase(call.signal, 'route');
+
+    const capturedTimers = [];
+    let capture = false;
+    sub.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (capture) capturedTimers.push({ fn, delay });
+      return realSetTimeout(fn, delay, ...rest);
+    });
+
+    let connIndex = 0;
+    let secondSock = null;
+    sub.mock.method(net, 'createConnection', () => {
+      connIndex++;
+      if (connIndex === 1) {
+        const sock = makeFramedMockSocket((req, s) => {
+          fakeNow += 0.6; // 0.6 ms fractional elapsed -> rem = 79.7 ms (previously rounded to 79 ms < 79.7 ms)
+          s.emit('data', encodeFrame({ jsonrpc: '2.0', id: req.id, result: { tools: [messageTool, listTool] } }));
+        });
+        queueMicrotask(() => sock.emit('connect'));
+        return sock;
+      }
+      capture = true;
+      secondSock = makeFramedMockSocket(() => {
+        // Leave list_threads silent so only binding deadline can fire.
+      });
+      queueMicrotask(() => {
+        fakeNow += 0.3;
+        secondSock.emit('connect');
+        capture = false;
+      });
+      return secondSock;
+    });
+
+    await assert.rejects(
+      listCodexChats({
+        pipePath: '\\\\.\\pipe\\r13-list-nocatalog-binding',
+        contextThreadId: 'ctx-1',
+        signal: call.signal,
+        timeoutMs: 80.3,
+        connectTimeoutMs: 4_000,
+      }),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
+    );
+    assert.equal(connIndex, 2);
+    assert.equal(capturedTimers.length, 0, `list_threads with omitted catalog must not arm competing timers; saw ${JSON.stringify(capturedTimers)}`);
+  });
+
+  // 2. listCodexChats without catalog: sub-ms remaining (0.4 ms) is NOT prematurely treated as timeout; rem <= 0 reports Math.round(elapsedExact).
+  await t.test('listCodexChats without catalog checks rem <= 0 on exact elapsed time', async sub => {
+    let fakeNow = 60_000.0;
+    sub.mock.method(performance, 'now', () => fakeNow);
+
+    let onConnectFactory;
+    sub.mock.method(net, 'createConnection', () => onConnectFactory());
+
+    // 2a. 99.6 ms elapsed out of 100 ms -> rem = 0.4 ms > 0 -> must still proceed to list_threads and succeed.
+    let connCount = 0;
+    onConnectFactory = () => {
+      connCount++;
+      const sock = makeFramedMockSocket((req, s) => {
+        if (req.method === 'tools/list') {
+          fakeNow += 99.6;
+          s.emit('data', encodeFrame({ jsonrpc: '2.0', id: req.id, result: { tools: [messageTool, listTool] } }));
+        } else {
+          s.emit('data', encodeFrame({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 't-ok', kind: 'codex' }] }) }] },
+          }));
+        }
+      });
+      queueMicrotask(() => sock.emit('connect'));
+      return sock;
+    };
+    const rows = await listCodexChats({
+      pipePath: '\\\\.\\pipe\\r13-list-subms',
+      contextThreadId: 'ctx-1',
+      timeoutMs: 100,
+    });
+    assert.equal(connCount, 2);
+    assert.deepEqual(rows.map(r => r.thread_id), ['t-ok']);
+
+    // 2b. tools/list arrives at 99.6 ms then event loop ticks 0.8 ms (total 100.4 ms, rem = -0.4 <= 0) -> DESKTOP_TIMEOUT with elapsedMs = 100.
+    connCount = 0;
+    onConnectFactory = () => {
+      connCount++;
+      const sock = makeFramedMockSocket((req, s) => {
+        fakeNow += 99.6;
+        s.emit('data', encodeFrame({ jsonrpc: '2.0', id: req.id, result: { tools: [messageTool, listTool] } }));
+        fakeNow += 0.8;
+      });
+      queueMicrotask(() => sock.emit('connect'));
+      return sock;
+    };
+    await assert.rejects(
+      listCodexChats({
+        pipePath: '\\\\.\\pipe\\r13-list-exact-expired',
+        contextThreadId: 'ctx-1',
+        timeoutMs: 100,
+      }),
+      err => err.code === 'DESKTOP_TIMEOUT' && err.rpcMethod === 'list_threads' && err.elapsedMs === 100 && err.wrote === false,
+    );
+    assert.equal(connCount, 1);
+  });
+
+  // 3. sendToCodex without catalog: preserves exact callTimeoutMs under binding signal AND enforces beforeWrite(signal) after tools/list.
+  await t.test('sendToCodex without catalog avoids timer truncation and enforces beforeWrite after tools/list', async sub => {
+    let fakeNow = 70_000.0;
+    sub.mock.method(performance, 'now', () => fakeNow);
+
+    let onConnectFactory;
+    sub.mock.method(net, 'createConnection', () => onConnectFactory());
+
+    // 3a. Binding 6000.3 ms deadline (> 5 s WRITE_RESERVE_MS): 0.6 ms in tools/list -> rem = 5999.7 === remainingMs(signal) -> 0 competing timers!
+    const bindCall = startCall({ deadlineMs: 6_000.3, startedAt: fakeNow });
+    sub.after(() => bindCall.dispose());
+    setCallPhase(bindCall.signal, 'dispatch');
+    const captured = [];
+    let capture = false;
+    sub.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (capture) captured.push({ fn, delay });
+      return realSetTimeout(fn, delay, ...rest);
+    });
+    let connCount = 0;
+    onConnectFactory = () => {
+      connCount++;
+      if (connCount === 1) {
+        const sock = makeFramedMockSocket((req, s) => {
+          fakeNow += 0.6;
+          s.emit('data', encodeFrame({ jsonrpc: '2.0', id: req.id, result: { tools: [messageTool, listTool] } }));
+        });
+        queueMicrotask(() => sock.emit('connect'));
+        return sock;
+      }
+      capture = true;
+      const sock = makeFramedMockSocket((req, s) => {
+        s.emit('data', encodeFrame({ jsonrpc: '2.0', id: req.id, result: { success: true, contentItems: [] } }));
+      });
+      queueMicrotask(() => {
+        fakeNow += 0.2;
+        sock.emit('connect');
+        capture = false;
+      });
+      return sock;
+    };
+    const res = await sendToCodex({
+      pipePath: '\\\\.\\pipe\\r13-send-nocatalog-binding',
+      contextThreadId: 'ctx-1',
+      threadId: 'dst-1',
+      message: 'hello',
+      signal: bindCall.signal,
+      timeoutMs: 6_000.3,
+      connectTimeoutMs: 10_000,
+    });
+    assert.equal(res.success, true);
+    assert.equal(connCount, 2);
+    assert.equal(captured.length, 0, `send_message_to_thread must not arm competing timers under binding signal; saw ${JSON.stringify(captured)}`);
+
+    // 3b. tools/list consumes enough time to enter WRITE_RESERVE_MS (< 5 s left) AND exhaust timeoutMs: beforeWrite wins with BRIDGE_DEADLINE (0 write connection).
+    fakeNow = 80_000.0;
+    const reserveCall = startCall({ deadlineMs: 6_000, startedAt: fakeNow });
+    sub.after(() => reserveCall.dispose());
+    setCallPhase(reserveCall.signal, 'dispatch');
+    connCount = 0;
+    onConnectFactory = () => {
+      connCount++;
+      const sock = makeFramedMockSocket((req, s) => {
+        fakeNow += 999; // tools/list reply finishes just inside 1000 ms timeout
+        s.emit('data', encodeFrame({ jsonrpc: '2.0', id: req.id, result: { tools: [messageTool, listTool] } }));
+        fakeNow += 501; // total 1500 ms elapsed -> 4500 ms remaining (< 5000 ms WRITE_RESERVE_MS) and rem <= 0
+      });
+      queueMicrotask(() => sock.emit('connect'));
+      return sock;
+    };
+    await assert.rejects(
+      sendToCodex({
+        pipePath: '\\\\.\\pipe\\r13-send-nocatalog-reserve',
+        contextThreadId: 'ctx-1',
+        threadId: 'dst-1',
+        message: 'hello',
+        signal: reserveCall.signal,
+        timeoutMs: 1_000,
+      }),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && /write reserve/.test(err.message) && !err.deliveryUnknown,
+    );
+    assert.equal(connCount, 1, 'beforeWrite after tools/list must reject before connecting for send_message_to_thread');
+  });
+});
+
+test('R13 C3-P2-4: selectDesktopHost does not double-count report.incompatible when list_threads fails with protocol_incompatible after an incompatible catalog', async t => {
+  const fixture = await nativeFixture(t);
+  const fs = await import('node:fs');
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+
+  // Pipe 1: catalog exposes list_threads (so collect=true proceeds to list_threads) but lacks send_message_to_thread (incompatible).
+  // Then list_threads returns RPC -32601 (protocol_incompatible). Must count incompatible === 1, NOT 2!
+  const pipe1 = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        answer(socket, message.id, { tools: [{ name: 'list_threads', namespace: 'codex_app' }] });
+      } else {
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }));
+      }
+    },
+  });
+  // Pipe 2: returns -32000 handler stall so desktopFailure includes "Also observed: 1 endpoint lacked compatible local tools."
+  const pipe2 = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'stalled' } }));
+    },
+  });
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: pipe1.pipePath, threadId: 'ctx-incompat' });
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: pipe2.pipePath, threadId: 'ctx-stall' });
+
+  let trace;
+  let caught;
+  await runWithDiagContext(
+    { stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'warn' }, comp: 'service', op: 'list_conversations', app: 'codex' },
+    async () => {
+      trace = currentTraceId();
+      try {
+        await codexProvider.list({}, {}, { stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_DAEMON: 'off' } });
+      } catch (err) {
+        caught = err;
+      }
+    },
+  );
+  assert.ok(caught, 'list must fail when neither pipe succeeds');
+  assert.match(caught.message, /Also observed: 1 endpoint lacked compatible local tools\./, `must not double-count incompatible pipe: ${caught.message}`);
+  assert.doesNotMatch(caught.message, /2 endpoints lacked compatible local tools/);
+
+  const events = readDiagnosticEvents({ stateDir: fixture.stateDir, trace, limit: 50 });
+  const listEvent = events.find(e => e.counts && typeof e.counts.incompatible === 'number');
+  assert.ok(listEvent, `expected diag event with counts.incompatible; saw ${JSON.stringify(events)}`);
+  assert.equal(listEvent.counts.incompatible, 1, 'report.incompatible must be 1, not 2');
 });

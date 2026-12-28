@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
-import { startCall } from '../lib/call-time.mjs';
+import { remainingMs, startCall } from '../lib/call-time.mjs';
 import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import {
   deterministicPromptId,
@@ -2007,5 +2007,133 @@ test('R11 [C6 P2-1]: primary service.json and sibling service-default.json keep 
     assert.deepEqual(p3.conversations.map(c => c.id), ['ses_4481']);
     assert.equal(p3.nextCursor, null);
     assert.deepEqual(visited, ['4481', '4482', '4481']);
+  }
+});
+
+test('R13 [C6 P1-1]: sub-millisecond remaining call deadline propagates BRIDGE_DEADLINE through classifyReadFetchError and collectAllChannelSessions', async t => {
+  const stateDir = makePrivateTempDir(t, 'bridge-oc-r13-subms-');
+  const writeCh = (name, port) => fs.writeFileSync(
+    path.join(stateDir, name),
+    JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid, version: '2.6.0' }),
+    { mode: 0o600 },
+  );
+  writeCh('service.json', 4491);
+  writeCh('service-beta.json', 4492);
+
+  // 1. getOpenCodeSession -> readOpenCodeSession -> classifyReadFetchError propagates sub-ms BRIDGE_DEADLINE.
+  {
+    const baseNow = performance.now();
+    let fakeNow = baseNow;
+    const nowMock = t.mock.method(performance, 'now', () => fakeNow);
+    const call = startCall({ deadlineMs: 500, startedAt: fakeNow });
+    const seen = [];
+    try {
+      await assert.rejects(
+        getOpenCodeSession({
+          env: {},
+          sessionId: 'ses_r13_subms',
+          signal: call.signal,
+          opencode: {
+            stateDir,
+            fetch: async url => {
+              const parsed = new URL(url);
+              seen.push(`${parsed.port}${parsed.pathname}`);
+              if (parsed.pathname === '/api/info') {
+                // Leave 0.4ms remaining (not yet aborted) before /api/session/ses_r13_subms runs.
+                fakeNow = baseNow + 499.6;
+                return Response.json({ pid: process.pid, version: '2.6.0' });
+              }
+              return Response.json({ data: { id: 'ses_r13_subms' } });
+            },
+          },
+        }),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+      assert.ok(remainingMs(call.signal) > 0 && remainingMs(call.signal) < 1);
+      assert.equal(call.signal.aborted, false);
+      assert.deepEqual(seen, ['4491/api/info'], 'sub-ms deadline must abort before /api/session/:id and skip channel 2');
+    } finally {
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 2. listOpenCodeSessions (paginated) -> fetchSessionsPage -> classifyReadFetchError propagates sub-ms BRIDGE_DEADLINE.
+  {
+    const baseNow = performance.now();
+    let fakeNow = baseNow;
+    const nowMock = t.mock.method(performance, 'now', () => fakeNow);
+    const call = startCall({ deadlineMs: 500, startedAt: fakeNow });
+    const seen = [];
+    try {
+      await assert.rejects(
+        listOpenCodeSessions({
+          env: {},
+          signal: call.signal,
+          opencode: {
+            stateDir,
+            fetch: async url => {
+              const parsed = new URL(url);
+              seen.push(`${parsed.port}${parsed.pathname}`);
+              if (parsed.pathname === '/api/info') {
+                fakeNow = baseNow + 499.6;
+                return Response.json({ pid: process.pid, version: '2.6.0' });
+              }
+              return Response.json({ data: [], cursor: { next: null } });
+            },
+          },
+        }),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+      assert.ok(remainingMs(call.signal) > 0 && remainingMs(call.signal) < 1);
+      assert.equal(call.signal.aborted, false);
+      assert.deepEqual(seen, ['4491/api/info']);
+    } finally {
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 3. listOpenCodeSessions({ collectChannels: true, paginate: false }) -> collectAllChannelSessions
+  //    rethrows sub-ms BRIDGE_DEADLINE on channel 2 instead of swallowing it as a channelFailed warning.
+  {
+    const baseNow = performance.now();
+    let fakeNow = baseNow;
+    const nowMock = t.mock.method(performance, 'now', () => fakeNow);
+    const call = startCall({ deadlineMs: 500, startedAt: fakeNow });
+    const seen = [];
+    try {
+      await assert.rejects(
+        listOpenCodeSessions({
+          env: {},
+          collectChannels: true,
+          paginate: false,
+          signal: call.signal,
+          opencode: {
+            stateDir,
+            fetch: async url => {
+              const parsed = new URL(url);
+              seen.push(`${parsed.port}${parsed.pathname}`);
+              if (parsed.pathname === '/api/info') {
+                return Response.json({ pid: process.pid, version: '2.6.0' });
+              }
+              if (parsed.pathname === '/api/session/active') {
+                return Response.json({});
+              }
+              // Channel 1 succeeds, leaving 0.4ms before channel 2 starts.
+              fakeNow = baseNow + 499.6;
+              return Response.json({ data: [{ id: 'ses_ch1_ok', title: 'Ch1' }], cursor: { next: null } });
+            },
+          },
+        }),
+        err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+      assert.ok(remainingMs(call.signal) > 0 && remainingMs(call.signal) < 1);
+      assert.equal(call.signal.aborted, false);
+      assert.equal(seen.some(entry => entry.startsWith('4492/')), false, 'channel 2 must fail with BRIDGE_DEADLINE before HTTP dispatch');
+    } finally {
+      call.dispose();
+      nowMock.mock.restore();
+    }
   }
 });

@@ -1235,3 +1235,300 @@ test('R10 [C5 P2-3]: mod-inbox registration reader skips Atomics.wait retries wh
     fs.writeFileSync(f.registration, fullText);
   }
 });
+
+test('R13 [C5 P1-1]: sendToClaudeMod clears entry timer after beforeWrite when finite deadline <= timeoutMs, preserving full write reserve', async t => {
+  // 1. Entry timer (50 s) would fire 20 ms after beforeWrite approves a write with 5.02 s left;
+  //    clearing it lets the delayed 202 acknowledgement succeed within the remaining call deadline.
+  {
+    const f = fixture(t), inbox = f.open();
+    await inbox.ready();
+
+    let now = 10_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 55_000, startedAt: now });
+
+    const origSetTimeout = globalThis.setTimeout;
+    let entryTimerFired = false;
+    let entryTimerArmed = false;
+    const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (delay === 50_000 && !entryTimerArmed) {
+        entryTimerArmed = true;
+        // Compress the 50 s entry timer to 40 ms real time so any failure to clearTimeout destroys the socket before the 80 ms 202 reply.
+        return origSetTimeout(() => {
+          entryTimerFired = true;
+          fn();
+        }, 40);
+      }
+      return origSetTimeout(fn, delay, ...rest);
+    });
+
+    const origWriteHead = ServerResponse.prototype.writeHead;
+    const origEnd = ServerResponse.prototype.end;
+    let delayed202 = false;
+    const writeHeadMock = t.mock.method(ServerResponse.prototype, 'writeHead', function (status, ...rest) {
+      if (status === 202 && !delayed202) {
+        delayed202 = true;
+        this._delay202 = () => origWriteHead.call(this, status, ...rest);
+        return this;
+      }
+      return origWriteHead.call(this, status, ...rest);
+    });
+    const endMock = t.mock.method(ServerResponse.prototype, 'end', function (...rest) {
+      if (this._delay202) {
+        const sendHeaders = this._delay202;
+        this._delay202 = undefined;
+        origSetTimeout(() => {
+          if (!this.destroyed) {
+            sendHeaders();
+            origEnd.apply(this, rest);
+          }
+        }, 80);
+        return this;
+      }
+      return origEnd.apply(this, rest);
+    });
+
+    try {
+      const receipt = await f.send({
+        signal: call.signal,
+        timeoutMs: 50_000,
+        verify: async () => {
+          // 49.98 s elapsed: 5.02 s remain (>= WRITE_RESERVE_MS 5 s, and <= timeoutMs 50 s).
+          now += 49_980;
+        },
+      });
+      assert.deepEqual(receipt, { status: 'queued', method: 'claude_mod', acknowledged: true });
+      assert.equal(entryTimerArmed, true, 'entry timer must have been armed');
+      assert.equal(delayed202, true, '202 response must have been delayed past the shortened entry timer');
+      assert.equal(entryTimerFired, false, 'entry timer must be cleared after beforeWrite when remainingMs <= timeoutMs');
+      const item = await inbox.take();
+      assert.equal(item.text, 'A new message\nwith Unicode Ж');
+      inbox.settle(item.id, true);
+    } finally {
+      endMock.mock.restore();
+      writeHeadMock.mock.restore();
+      timeoutMock.mock.restore();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 2. After clearing entry timer, the finite call deadline still bounds a stalled 202 reply and reports delivery_unconfirmed.
+  {
+    const f = fixture(t), inbox = f.open();
+    await inbox.ready();
+
+    let now = 30_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const origSetTimeout = globalThis.setTimeout;
+    let triggerDeadline;
+    const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (delay === 55_000 && !triggerDeadline) {
+        triggerDeadline = () => { now += 5_100; fn(); };
+        return origSetTimeout(() => {}, 60_000);
+      }
+      return origSetTimeout(fn, delay, ...rest);
+    });
+    const call = startCall({ deadlineMs: 55_000, startedAt: now });
+    timeoutMock.mock.restore();
+
+    const origWriteHead = ServerResponse.prototype.writeHead;
+    const origEnd = ServerResponse.prototype.end;
+    const writeHeadMock = t.mock.method(ServerResponse.prototype, 'writeHead', function (status, ...rest) {
+      if (status === 202) {
+        this._hold202 = true;
+        origSetTimeout(() => triggerDeadline(), 30);
+        return this;
+      }
+      return origWriteHead.call(this, status, ...rest);
+    });
+    const endMock = t.mock.method(ServerResponse.prototype, 'end', function (...rest) {
+      if (this._hold202) return this;
+      return origEnd.apply(this, rest);
+    });
+
+    try {
+      await assert.rejects(
+        f.send({
+          signal: call.signal,
+          timeoutMs: 50_000,
+          verify: async () => { now += 49_980; },
+        }),
+        error => error.reason === 'delivery_unconfirmed' && error.deliveryUnknown === true,
+      );
+    } finally {
+      endMock.mock.restore();
+      writeHeadMock.mock.restore();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 3. Without a finite deadline (or when remainingMs > timeoutMs), entry timer is NOT cleared and bounds a stalled 202 reply.
+  {
+    const f = fixture(t), inbox = f.open();
+    await inbox.ready();
+    const origWriteHead = ServerResponse.prototype.writeHead;
+    const origEnd = ServerResponse.prototype.end;
+    const writeHeadMock = t.mock.method(ServerResponse.prototype, 'writeHead', function (status, ...rest) {
+      if (status === 202) { this._hold202 = true; return this; }
+      return origWriteHead.call(this, status, ...rest);
+    });
+    const endMock = t.mock.method(ServerResponse.prototype, 'end', function (...rest) {
+      if (this._hold202) return this;
+      return origEnd.apply(this, rest);
+    });
+    const call = startCall({ deadlineMs: 55_000 });
+    try {
+      await assert.rejects(
+        f.send({ signal: call.signal, timeoutMs: 80 }),
+        error => error.reason === 'delivery_unconfirmed' && error.deliveryUnknown === true,
+      );
+    } finally {
+      call.dispose();
+      endMock.mock.restore();
+      writeHeadMock.mock.restore();
+    }
+  }
+});
+
+test('R13 [C5 P2-2]: createClaudeModInbox.take omits POLL_MS timer when deadlineBinding and reports CallDeadlineError on expiry', async t => {
+  // 1. When deadlineOf(signal) !== undefined && rem <= POLL_MS, take() arms no local timer and rejects with CallDeadlineError when signal aborts.
+  {
+    const f = fixture(t), inbox = f.open();
+    await inbox.ready();
+    let now = 40_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 50.4, startedAt: now });
+
+    const origSetTimeout = globalThis.setTimeout;
+    const takeDelays = [];
+    const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      takeDelays.push(delay);
+      return origSetTimeout(fn, delay, ...rest);
+    });
+    try {
+      const taking = inbox.take({ signal: call.signal });
+      // Wait for ready() microtask and listener registration to complete.
+      await new Promise(resolve => origSetTimeout(resolve, 15));
+      assert.deepEqual(takeDelays, [], 'deadlineBinding take() must not arm a local POLL_MS or floored deadline timer');
+      now += 60;
+      await assert.rejects(
+        taking,
+        error => error instanceof CallDeadlineError && error.code === 'BRIDGE_DEADLINE' && error.reason === 'deadline',
+      );
+    } finally {
+      timeoutMock.mock.restore();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 2. When rem > POLL_MS, take() arms POLL_MS; normal poll returns null, while monotonic expiry before POLL_MS fires rejects with CallDeadlineError.
+  {
+    const f = fixture(t), inbox = f.open();
+    await inbox.ready();
+    let now = 50_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 20_000, startedAt: now });
+    const origSetTimeout = globalThis.setTimeout;
+    let pollDelaySeen = 0;
+    const timeoutMock = t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+      if (delay === 8_000) {
+        pollDelaySeen++;
+        return origSetTimeout(fn, 15);
+      }
+      return origSetTimeout(fn, delay, ...rest);
+    });
+    try {
+      // Case 2a: POLL_MS fires with remainingMs(signal) > 0 -> resolves null.
+      assert.equal(await inbox.take({ signal: call.signal }), null);
+      assert.equal(pollDelaySeen, 1);
+
+      // Case 2b: Monotonic clock jumps past deadline before POLL_MS fires (signal.aborted still false) -> rejects with CallDeadlineError.
+      const taking = inbox.take({ signal: call.signal });
+      await new Promise(setImmediate);
+      now += 25_000;
+      await assert.rejects(
+        taking,
+        error => error instanceof CallDeadlineError && error.code === 'BRIDGE_DEADLINE' && error.reason === 'deadline',
+      );
+      assert.equal(pollDelaySeen, 2);
+    } finally {
+      timeoutMock.mock.restore();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+});
+
+test('R13 [C5 P2-3]: sendToClaudeMod throws CallDeadlineError immediately after registration() exhausts monotonic deadline without opening TLS', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+
+  // 1. Transient retry inside registration() exhausts monotonic deadline while signal.aborted is still false -> no https.request.
+  {
+    let now = 70_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 200, startedAt: now });
+    const origOpen = fs.openSync;
+    const origWait = Atomics.wait;
+    let retried = false;
+    const openMock = t.mock.method(fs, 'openSync', (file, ...rest) => {
+      if (file === f.registration && !retried) {
+        retried = true;
+        throw Object.assign(new Error('transient registration lock'), { code: 'EBUSY' });
+      }
+      return origOpen.call(fs, file, ...rest);
+    });
+    const waitMock = t.mock.method(Atomics, 'wait', () => {
+      // Simulate synchronous Atomics.wait consuming > deadlineMs without yielding to event loop timers.
+      now += 500;
+      return 'timed-out';
+    });
+    let tlsRequests = 0;
+    const reqMock = t.mock.method(https, 'request', () => {
+      tlsRequests++;
+      assert.fail('sendToClaudeMod must never open a TLS request after registration() exhausted the deadline');
+    });
+    try {
+      await assert.rejects(
+        f.send({ signal: call.signal }),
+        error => error instanceof CallDeadlineError && error.code === 'BRIDGE_DEADLINE' && error.reason === 'deadline',
+      );
+      assert.equal(retried, true);
+      assert.equal(tlsRequests, 0);
+    } finally {
+      reqMock.mock.restore();
+      waitMock.mock.restore();
+      openMock.mock.restore();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 2. Even if registration() returns null after exhausting monotonic deadline, sendToClaudeMod throws CallDeadlineError rather than returning null.
+  {
+    let now = 80_000;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 200, startedAt: now });
+    const origLstat = fs.lstatSync;
+    const lstatMock = t.mock.method(fs, 'lstatSync', (file, ...rest) => {
+      if (file === f.registration) {
+        now += 500;
+        throw Object.assign(new Error('missing after deadline'), { code: 'ENOENT' });
+      }
+      return origLstat.call(fs, file, ...rest);
+    });
+    try {
+      await assert.rejects(
+        f.send({ signal: call.signal }),
+        error => error instanceof CallDeadlineError && error.code === 'BRIDGE_DEADLINE' && error.reason === 'deadline',
+      );
+    } finally {
+      lstatMock.mock.restore();
+      call.dispose();
+      nowMock.mock.restore();
+    }
+  }
+});

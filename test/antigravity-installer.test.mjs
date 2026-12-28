@@ -4418,3 +4418,324 @@ test('R12 C10 P2-1: Antigravity undoInPlace agTemporary and inPlace.restore scra
     assert.deepEqual(fs.readdirSync(outsideDir), [], 'must never copy restore files into symlinked scratchDir target');
   }
 });
+
+test('R13 C10 P2-1: Antigravity renameDirectoryWithRetry, removeVacantDirectory, and vacant-dir restrictDirectory recheck checkStageParent and target links', async t => {
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+  // 1. Swapping ~/.gemini/config/plugins to a symlink/junction during agDestination -> agBackupDirectory rename retry aborts via checkStageParent.
+  {
+    const { homeDir } = installerFixture(t);
+    const outsidePlugins = path.join(homeDir, 'outside-ag-plugins');
+    fs.mkdirSync(outsidePlugins, { recursive: true });
+    const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    const agDestination = first.antigravityDestination;
+    const agPluginsDir = path.dirname(agDestination);
+
+    let backupRenameAttempts = 0;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        backupRenameAttempts++;
+        if (backupRenameAttempts === 1) {
+          original(agPluginsDir, path.join(homeDir, 'relocated-ag-plugins'));
+          fs.symlinkSync(outsidePlugins, agPluginsDir, linkType);
+          throw Object.assign(new Error('transient ag backup rename EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return original(from, to);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 500, fileTimeoutMs: 500 },
+      }),
+      /Refusing to traverse symbolic link\./,
+    );
+    unhookRename();
+
+    assert.equal(backupRenameAttempts, 1, 'checkStageParent must abort before second renameSync on symlinked plugins parent');
+    assert.deepEqual(fs.readdirSync(outsidePlugins), [], 'must not move or write inside symlinked plugins parent');
+  }
+
+  // 2. Replacing agDestination with a symlink/junction during agTemporary -> agDestination rename retry aborts via refuseLink(destination).
+  {
+    const { homeDir } = installerFixture(t);
+    const outsideDest = path.join(homeDir, 'outside-ag-dest');
+    fs.mkdirSync(outsideDest, { recursive: true });
+    const agDestination = path.join(homeDir, '.gemini', 'config', 'plugins', PLUGIN_NAME);
+
+    let publishRenameAttempts = 0;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.basename(String(from)).startsWith(`.${PLUGIN_NAME}.stage-`) && path.resolve(String(to)) === path.resolve(agDestination)) {
+        publishRenameAttempts++;
+        if (publishRenameAttempts === 1) {
+          fs.symlinkSync(outsideDest, agDestination, linkType);
+          throw Object.assign(new Error('transient ag publish rename EBUSY'), { code: 'EBUSY' });
+        }
+      }
+      return original(from, to);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 500, fileTimeoutMs: 500 },
+      }),
+      /Refusing to replace a symbolic link\./,
+    );
+    unhookRename();
+
+    assert.equal(publishRenameAttempts, 1, 'refuseLink(destination) must abort before second renameSync');
+    assert.deepEqual(fs.readdirSync(outsideDest), [], 'must not touch symlinked agDestination target');
+  }
+
+  // 3. removeVacantDirectory catch invokes checkStageParent before isVacantDirectory when agPluginsDir becomes a link on EBUSY.
+  {
+    const { homeDir } = installerFixture(t);
+    const agPluginsDir = path.join(homeDir, '.gemini', 'config', 'plugins');
+    const agDestination = path.join(agPluginsDir, PLUGIN_NAME);
+    const outsidePlugins = path.join(homeDir, 'outside-ag-vacant-parent');
+    const outsideVacant = path.join(outsidePlugins, PLUGIN_NAME);
+    fs.mkdirSync(agDestination, { recursive: true });
+    fs.mkdirSync(outsideVacant, { recursive: true });
+
+    let sawBusy = false;
+    let readdirAfterBusy = 0;
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(agDestination) && !sawBusy) {
+        sawBusy = true;
+        fs.renameSync(agPluginsDir, path.join(homeDir, 'relocated-ag-vacant-parent'));
+        fs.symlinkSync(outsidePlugins, agPluginsDir, linkType);
+        throw Object.assign(new Error('vacant agDestination EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+    const unhookReaddir = hookFs(t, 'readdirSync', original => (target, opts) => {
+      if (sawBusy && path.resolve(String(target)) === path.resolve(agDestination)) readdirAfterBusy++;
+      return original(target, opts);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      /Refusing to traverse symbolic link\./,
+    );
+    unhookReaddir();
+    unhookRmdir();
+
+    assert.equal(sawBusy, true);
+    assert.equal(readdirAfterBusy, 0, 'removeVacantDirectory catch must run checkStageParent before isVacantDirectory');
+    assert.deepEqual(fs.readdirSync(outsideVacant), [], 'must not publish into symlinked vacant parent');
+  }
+
+  // 4. Swapping agDestination to a symlink/junction right after removeVacantDirectory returns is refused before restrictDirectory(agDestination).
+  {
+    const { homeDir } = installerFixture(t);
+    const agDestination = path.join(homeDir, '.gemini', 'config', 'plugins', PLUGIN_NAME);
+    const outsideTarget = path.join(homeDir, 'outside-ag-restrict');
+    fs.mkdirSync(agDestination, { recursive: true });
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    if (process.platform !== 'win32') fs.chmodSync(outsideTarget, 0o755);
+
+    let sawBusy = false;
+    let swapped = false;
+    const origRmdir = fs.rmdirSync;
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(agDestination)) {
+        sawBusy = true;
+        throw Object.assign(new Error('vacant agDestination EBUSY'), { code: 'EBUSY' });
+      }
+      return original(target);
+    });
+    const unhookReaddir = hookFs(t, 'readdirSync', original => (target, opts) => {
+      const result = original(target, opts);
+      if (sawBusy && !swapped && path.resolve(String(target)) === path.resolve(agDestination)) {
+        swapped = true;
+        origRmdir(agDestination);
+        fs.symlinkSync(outsideTarget, agDestination, linkType);
+      }
+      return result;
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 0, fileTimeoutMs: 0 },
+      }),
+      /Refusing to replace a symbolic link\./,
+    );
+    unhookReaddir();
+    unhookRmdir();
+
+    assert.equal(swapped, true);
+    assert.deepEqual(fs.readdirSync(outsideTarget), [], 'must refuse link before restrictDirectory and inPlace.publish');
+    if (process.platform !== 'win32') {
+      assert.equal(fs.lstatSync(outsideTarget).mode & 0o777, 0o755, 'restrictDirectory must not chmod through symlinked agDestination');
+    }
+  }
+});
+
+test('R13 C10 P2-2: Antigravity prepareAntigravityStage cleans truncated sidecar .bridge-installed with retry and link checks and preserves competing EEXIST marker', async t => {
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+
+  // 1. Truncated 0-byte sidecar .bridge-installed from ENOSPC is retry-unlinked across transient EBUSY so retries are never wedged.
+  {
+    const { homeDir } = installerFixture(t);
+    const sidecarDir = path.join(homeDir, '.gemini', 'config', 'sidecars', 'multi-agent-bridge-host');
+    const sidecarMarkerPath = path.join(sidecarDir, '.bridge-installed');
+    let failedWrite = false;
+    let unlinkAttempts = 0;
+
+    const unhookWrite = hookFs(t, 'writeFileSync', original => (file, ...args) => {
+      if (!failedWrite && path.resolve(String(file)) === path.resolve(sidecarMarkerPath)) {
+        failedWrite = true;
+        original(file, '', { flag: 'wx', mode: 0o600 });
+        throw Object.assign(new Error('simulated sidecar marker ENOSPC'), { code: 'ENOSPC' });
+      }
+      return original(file, ...args);
+    });
+    const unhookUnlink = hookFs(t, 'unlinkSync', original => file => {
+      if (path.resolve(String(file)) === path.resolve(sidecarMarkerPath)) {
+        unlinkAttempts++;
+        if (unlinkAttempts === 1) throw Object.assign(new Error('transient AV EBUSY on sidecar marker'), { code: 'EBUSY' });
+      }
+      return original(file);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 200, fileTimeoutMs: 500 },
+      }),
+      err => err?.code === 'ENOSPC' && !/Rollback could not finish/.test(err.message),
+    );
+    unhookUnlink();
+    unhookWrite();
+
+    assert.equal(failedWrite, true);
+    assert.equal(unlinkAttempts, 2, 'sidecar partial marker cleanup must retry transient EBUSY');
+    assert.equal(fs.existsSync(sidecarMarkerPath), false, 'truncated sidecar marker must be unlinked before rethrowing');
+
+    // Subsequent --antigravity install succeeds cleanly (not wedged by assertSidecarDirectoryOwned).
+    const recovered = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+    assert.equal(antigravityStageKind(recovered.antigravityDestination), 'owned');
+    assert.equal(fs.existsSync(recovered.antigravitySidecarPath), true);
+  }
+
+  // 2. Competing writer EEXIST on sidecar .bridge-installed preserves the competing marker untouched.
+  {
+    const { homeDir } = installerFixture(t);
+    const sidecarDir = path.join(homeDir, '.gemini', 'config', 'sidecars', 'multi-agent-bridge-host');
+    const sidecarMarkerPath = path.join(sidecarDir, '.bridge-installed');
+    let raced = false;
+
+    const unhookWrite = hookFs(t, 'writeFileSync', original => (file, ...args) => {
+      if (!raced && path.resolve(String(file)) === path.resolve(sidecarMarkerPath)) {
+        raced = true;
+        original(file, 'competing-sidecar-marker\n', { flag: 'wx', mode: 0o600 });
+        throw Object.assign(new Error('simulated competing sidecar marker EEXIST'), { code: 'EEXIST' });
+      }
+      return original(file, ...args);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 200, fileTimeoutMs: 500 },
+      }),
+      err => err?.code === 'EEXIST',
+    );
+    unhookWrite();
+
+    assert.equal(raced, true);
+    assert.equal(fs.readFileSync(sidecarMarkerPath, 'utf8'), 'competing-sidecar-marker\n', 'EEXIST must preserve competing sidecar marker');
+  }
+
+  // 3. Swapping sidecarDir to a symlink/junction during partial sidecar marker unlink retry aborts via checkSidecarParent without unlinking outside decoy.
+  {
+    const { homeDir } = installerFixture(t);
+    const sidecarDir = path.join(homeDir, '.gemini', 'config', 'sidecars', 'multi-agent-bridge-host');
+    const sidecarMarkerPath = path.join(sidecarDir, '.bridge-installed');
+    const outsideSidecar = path.join(homeDir, 'outside-sidecar-dir');
+    const outsideMarker = path.join(outsideSidecar, '.bridge-installed');
+    fs.mkdirSync(outsideSidecar, { recursive: true });
+    fs.writeFileSync(outsideMarker, 'keep-outside-sidecar-marker\n');
+
+    let unlinkAttempts = 0;
+    const unhookWrite = hookFs(t, 'writeFileSync', original => (file, ...args) => {
+      if (path.resolve(String(file)) === path.resolve(sidecarMarkerPath)) {
+        original(file, '', { flag: 'wx', mode: 0o600 });
+        throw Object.assign(new Error('simulated sidecar marker EIO'), { code: 'EIO' });
+      }
+      return original(file, ...args);
+    });
+    const unhookUnlink = hookFs(t, 'unlinkSync', original => file => {
+      if (path.resolve(String(file)) === path.resolve(sidecarMarkerPath)) {
+        unlinkAttempts++;
+        if (unlinkAttempts === 1) {
+          fs.renameSync(sidecarDir, path.join(homeDir, 'relocated-sidecar-dir'));
+          fs.symlinkSync(outsideSidecar, sidecarDir, linkType);
+          throw Object.assign(new Error('transient EBUSY before sidecarDir swap'), { code: 'EBUSY' });
+        }
+      }
+      return original(file);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 200, fileTimeoutMs: 500 },
+      }),
+      error => /Rollback could not finish/.test(error.message) && /Refusing to traverse symbolic link\./.test(error.message),
+    );
+    unhookUnlink();
+    unhookWrite();
+
+    assert.equal(unlinkAttempts, 1, 'checkSidecarParent must abort partial sidecar marker unlink before retry 2');
+    assert.equal(fs.readFileSync(outsideMarker, 'utf8'), 'keep-outside-sidecar-marker\n', 'must never unlink outside decoy through symlinked sidecarDir');
+  }
+});

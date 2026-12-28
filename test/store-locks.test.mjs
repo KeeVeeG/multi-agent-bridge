@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
 import { createSession, processAlive, readSession, updateSession, readMacProcessStart, macLockOwnerAlive, withStateLock, withStateLockAsync } from '../lib/store.mjs';
 import { inspectStateLocks } from '../lib/state-lock.mjs';
-import { startCall } from '../lib/call-time.mjs';
+import { CallDeadlineError, deadlineOf, startCall } from '../lib/call-time.mjs';
 import { nativeFixture as fixture } from './native-helpers.mjs';
 
 const storeUrl = new URL('../lib/store.mjs', import.meta.url).href;
@@ -1848,5 +1848,375 @@ test('R10 C7-P2-1 & C7-P2-2: state-lock enforces MAX_PID = 0x7fffffff and conver
     } finally {
       fs.openSync.mock.restore();
     }
+  }
+});
+
+test('R13 C7-P1-1: retry() checks stop signal first, preserves 500ms incomplete grace over shorter waitMs/deadlines, and lets binding deadlines beat Windows sharing errors', async t => {
+  const mkPrivateDir = (base, name) => {
+    const dir = path.join(base, name);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') fs.chmodSync(dir, 0o700);
+    return dir;
+  };
+
+  // 1. LOCK_INCOMPLETE on main lock or recovery guard with waitMs < 500 reports state_busy (not premature LOCK_INCOMPLETE).
+  for (const kind of ['lock', 'guard']) {
+    const setup = await fixture(t);
+    const lockDir = mkPrivateDir(setup.root, `incomplete-short-wait-${kind}`);
+    const lockFile = path.join(lockDir, 'state.lock');
+    const guardFile = path.join(lockDir, 'state.lock.recovery');
+    fs.writeFileSync(lockFile, kind === 'lock' ? '' : JSON.stringify({ pid: DEAD_PID, token: 'dead-owner' }));
+    if (kind === 'guard') fs.writeFileSync(guardFile, '');
+
+    let clock = 0;
+    const targetFile = kind === 'lock' ? lockFile : guardFile;
+    const origOpen = fs.openSync;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === targetFile) clock += 60;
+      return origOpen(file, ...args);
+    });
+    try {
+      await assert.rejects(
+        withStateLockAsync(lockDir, () => assert.fail('must not enter on incomplete lock'), {
+          waitMs: 120,
+          now: () => clock,
+        }),
+        err => err.reason === 'state_busy' && err.code !== 'LOCK_INCOMPLETE',
+      );
+    } finally {
+      fs.openSync.mock.restore();
+    }
+
+    // With a binding call deadline < 500ms, reports CallDeadlineError (not premature LOCK_INCOMPLETE or state_busy).
+    const call = startCall({ deadlineMs: 80 });
+    try {
+      await assert.rejects(
+        withStateLockAsync(lockDir, () => assert.fail('must not enter on incomplete lock'), {
+          signal: call.signal,
+          waitMs: 5000,
+        }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      call.dispose();
+    }
+  }
+
+  // 2. retry() checks throwIfStopped(io.signal) FIRST, so an aborted signal wins over EIO and expired LOCK_INCOMPLETE.
+  {
+    const setup = await fixture(t);
+    const lockDir = mkPrivateDir(setup.root, 'retry-stop-first');
+    const lockFile = path.join(lockDir, 'state.lock');
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: DEAD_PID, token: 'dead-owner' }));
+    const controller = new AbortController();
+    const origOpen = fs.openSync;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === lockFile) {
+        controller.abort();
+        throw Object.assign(new Error('non-sharing io error'), { code: 'EIO' });
+      }
+      return origOpen(file, ...args);
+    });
+    try {
+      await assert.rejects(
+        withStateLockAsync(lockDir, () => assert.fail('must abort'), { signal: controller.signal }),
+        { code: 'ABORT_ERR' },
+      );
+    } finally {
+      fs.openSync.mock.restore();
+    }
+  }
+
+  // 3. Windows sharing error at io.now() >= io.until throws CallDeadlineError for a binding deadline, ABORT_ERR on abort,
+  //    and still preserves the raw sharing error when only non-binding waitMs expired.
+  {
+    const origPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    t.after(() => Object.defineProperty(process, 'platform', origPlatformDesc));
+
+    const setup = await fixture(t);
+    const lockDir = mkPrivateDir(setup.root, 'sharing-deadline');
+    const lockFile = path.join(lockDir, 'state.lock');
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: DEAD_PID, token: 'dead-owner' }));
+    const sharingErr = Object.assign(new Error('simulated sharing violation'), { code: 'EBUSY' });
+
+    // 3a. Binding call deadline with custom virtual clock reaching io.until -> CallDeadlineError (never raw EBUSY).
+    const origOpen = fs.openSync;
+    let clock = 0;
+    const call = startCall({ deadlineMs: 200 });
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === lockFile) {
+        clock += 250;
+        throw sharingErr;
+      }
+      return origOpen(file, ...args);
+    });
+    try {
+      await assert.rejects(
+        withStateLockAsync(lockDir, () => assert.fail('must throw deadline'), {
+          signal: call.signal,
+          waitMs: 5000,
+          now: () => clock,
+        }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      call.dispose();
+      fs.openSync.mock.restore();
+    }
+
+    // 3b. Signal aborted right as sharing error hits io.until -> ABORT_ERR (never raw EBUSY).
+    clock = 0;
+    const controller = new AbortController();
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === lockFile) {
+        clock += 200;
+        controller.abort();
+        throw sharingErr;
+      }
+      return origOpen(file, ...args);
+    });
+    try {
+      await assert.rejects(
+        withStateLockAsync(lockDir, () => assert.fail('must throw abort'), {
+          signal: controller.signal,
+          waitMs: 100,
+          now: () => clock,
+        }),
+        { code: 'ABORT_ERR' },
+      );
+    } finally {
+      fs.openSync.mock.restore();
+    }
+
+    // 3c. Non-binding waitMs without deadline -> preserves raw sharing error.
+    clock = 0;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === lockFile) {
+        clock += 200;
+        throw sharingErr;
+      }
+      return origOpen(file, ...args);
+    });
+    try {
+      await assert.rejects(
+        withStateLockAsync(lockDir, () => assert.fail('must throw sharing error'), {
+          waitMs: 100,
+          now: () => clock,
+        }),
+        err => err === sharingErr,
+      );
+    } finally {
+      fs.openSync.mock.restore();
+    }
+  }
+});
+
+test('R13 C7-P1-2: policy() eliminates double-clock subtraction drift and check() throws CallDeadlineError on expired binding deadlines', async t => {
+  const mkPrivateDir = (base, name) => {
+    const dir = path.join(base, name);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') fs.chmodSync(dir, 0o700);
+    return dir;
+  };
+
+  // 1. now === mono: even if performance.now() ticks between calls during policy() setup,
+  //    until equals exact signalDeadline (zero double-clock subtraction) and never downgrades to state_busy.
+  {
+    const setup = await fixture(t);
+    const lockDir = mkPrivateDir(setup.root, 'mono-no-drift');
+    const lockFile = path.join(lockDir, 'state.lock');
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, token: 'live-holder', createdAt: Date.now() }));
+
+    let monoNow = 10_000;
+    let inPolicy = false;
+    let reads = 0;
+    const origOpen = fs.openSync;
+    t.mock.method(performance, 'now', () => {
+      if (inPolicy) monoNow += 200; // Old `now() + remainingMs(signal)` subtracted 200ms of drift from deadline.
+      return monoNow;
+    });
+    const call = startCall({ deadlineMs: 5000 }); // Real timer is 5s away so only virtual monoNow drives expiry.
+    const targetDeadline = deadlineOf(call.signal);
+    assert.ok(Number.isFinite(targetDeadline));
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === lockFile) {
+        inPolicy = false;
+        reads++;
+        // First read lands inside the old 200ms drift gap (targetDeadline - 100): old code threw state_busy here.
+        // Second read crosses targetDeadline: must throw CallDeadlineError.
+        monoNow = reads === 1 ? targetDeadline - 100 : targetDeadline + 1;
+      }
+      return origOpen(file, ...args);
+    });
+    try {
+      inPolicy = true;
+      await assert.rejects(
+        withStateLockAsync(lockDir, () => assert.fail('live holder must block'), {
+          signal: call.signal,
+          waitMs: 10_000,
+          probe: () => null,
+        }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+      assert.equal(reads, 2, 'must survive targetDeadline - 100 without premature state_busy and stop at targetDeadline');
+      assert.ok(monoNow >= targetDeadline);
+    } finally {
+      call.dispose();
+      fs.openSync.mock.restore();
+      performance.now.mock.restore();
+    }
+  }
+
+  // 2. Custom now !== mono: samples now() once in policy(), tracks deadlineBinding = (rem <= waitMs),
+  //    and throws CallDeadlineError (not state_busy) when custom clock hits a binding deadline.
+  {
+    const setup = await fixture(t);
+    const lockDir = mkPrivateDir(setup.root, 'custom-clock-binding');
+    const lockFile = path.join(lockDir, 'state.lock');
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, token: 'live-holder', createdAt: Date.now() }));
+
+    const bindingCall = startCall({ deadlineMs: 500 });
+    let clock = 0;
+    const origOpen = fs.openSync;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === lockFile) clock += 300; // Virtual clock crosses binding ~500ms while real wall time is ~1ms.
+      return origOpen(file, ...args);
+    });
+    try {
+      await assert.rejects(
+        withStateLockAsync(lockDir, () => assert.fail('live holder must block'), {
+          signal: bindingCall.signal,
+          waitMs: 5000,
+          now: () => clock,
+          probe: () => null,
+        }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+      assert.equal(bindingCall.signal.aborted, false, 'virtual clock reached binding deadline before real timer fired');
+    } finally {
+      bindingCall.dispose();
+      fs.openSync.mock.restore();
+    }
+
+    // Contrast: non-binding waitMs (waitMs < rem) with custom clock still reports state_busy.
+    const nonBindingCall = startCall({ deadlineMs: 5000 });
+    clock = 0;
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === lockFile) clock += 60;
+      return origOpen(file, ...args);
+    });
+    try {
+      await assert.rejects(
+        withStateLockAsync(lockDir, () => assert.fail('live holder must block'), {
+          signal: nonBindingCall.signal,
+          waitMs: 50,
+          now: () => clock,
+          probe: () => null,
+        }),
+        { reason: 'state_busy' },
+      );
+    } finally {
+      nonBindingCall.dispose();
+      fs.openSync.mock.restore();
+    }
+  }
+
+  // 3. Binding deadline during live foreign probeWhileHeld and guard policy().start throws CallDeadlineError (never state_busy).
+  if (['win32', 'darwin'].includes(process.platform)) {
+    const setup = await fixture(t);
+    const startField = process.platform === 'win32'
+      ? { procStartFt: '133700000000000100' }
+      : { procStartUtc: '2026-10-15T07:08:09.000Z' };
+
+    // 3a. probeWhileHeld path (foreign live owner with creation identity).
+    const foreignDir = mkPrivateDir(setup.root, 'foreign-probe-deadline');
+    fs.writeFileSync(path.join(foreignDir, 'state.lock'), JSON.stringify({
+      pid: process.ppid, token: 'foreign-holder', createdAt: Date.now(), ...startField,
+    }));
+    const callA = startCall({ deadlineMs: 80 });
+    try {
+      await assert.rejects(
+        withStateLockAsync(foreignDir, () => assert.fail('foreign lock must block'), {
+          signal: callA.signal,
+          waitMs: 5000,
+        }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      callA.dispose();
+    }
+
+    // 3b. policy().start path (dead lock + foreign live recovery guard).
+    const guardDir = mkPrivateDir(setup.root, 'guard-probe-deadline');
+    fs.writeFileSync(path.join(guardDir, 'state.lock'), JSON.stringify({ pid: DEAD_PID, token: 'dead-owner' }));
+    fs.writeFileSync(path.join(guardDir, 'state.lock.recovery'), JSON.stringify({
+      pid: process.ppid, token: 'foreign-guard', createdAt: Date.now(), ...startField,
+    }));
+    const callB = startCall({ deadlineMs: 80 });
+    try {
+      await assert.rejects(
+        withStateLockAsync(guardDir, () => assert.fail('foreign guard must block'), {
+          signal: callB.signal,
+          waitMs: 5000,
+        }),
+        err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+      );
+    } finally {
+      callB.dispose();
+    }
+  }
+});
+
+test('R13 C7-P2-1: inspectStateLocks retryTransient lets a < 1 ms binding outer deadline abort cleanly instead of returning a transient warning', async t => {
+  const setup = await fixture(t);
+  const lockDir = path.join(setup.root, 'inspect-subms-deadline');
+  fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') fs.chmodSync(lockDir, 0o700);
+  const ownerFile = path.join(lockDir, 'state.lock');
+  const altFile = path.join(setup.root, 'inspect-alt.json');
+  fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, token: 'live-owner' }));
+  fs.writeFileSync(altFile, JSON.stringify({ pid: process.pid, token: 'other-owner' }));
+
+  const origLstat = fs.lstatSync;
+  const fixedNow = 50_000;
+  t.mock.method(performance, 'now', () => fixedNow);
+  // 0.4ms remaining: old `Math.min(end - mono(), remainingMs(signal)) < 1` returned a warning instead of letting delay abort.
+  const call = startCall({ deadlineMs: 0.4 });
+  t.mock.method(fs, 'lstatSync', (file, opts) => {
+    if (file === ownerFile && opts?.bigint) return origLstat(altFile, opts);
+    return origLstat(file, opts);
+  });
+  try {
+    await assert.rejects(
+      inspectStateLocks(lockDir, { signal: call.signal }),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline',
+    );
+  } finally {
+    call.dispose();
+    fs.lstatSync.mock.restore();
+    performance.now.mock.restore();
+  }
+
+  // Contrast: exhausting the local 300ms retry window while outer deadline is far away still returns the transient warning.
+  let clockOffset = 0;
+  t.mock.method(performance, 'now', () => fixedNow + clockOffset);
+  const longCall = startCall({ deadlineMs: 10_000 });
+  t.mock.method(fs, 'lstatSync', (file, opts) => {
+    if (file === ownerFile && opts?.bigint) {
+      clockOffset += 300;
+      return origLstat(altFile, opts);
+    }
+    return origLstat(file, opts);
+  });
+  try {
+    assert.deepEqual(
+      await inspectStateLocks(lockDir, { signal: longCall.signal }),
+      { status: 'warning', detail: 'The lock changed while it was inspected; retry bridge_doctor.' },
+    );
+  } finally {
+    longCall.dispose();
+    fs.lstatSync.mock.restore();
+    performance.now.mock.restore();
   }
 });

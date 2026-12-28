@@ -4,7 +4,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { getBridgeConversation, historyWarnings, listAllBridgeContacts } from './bridge-history.mjs';
 import { checkSettlementCapacity, createSession, finishMessage, listMessages, lookupMessage, recordMessage, repairSettlement, retainSettlement } from './call-store.mjs';
-import { CALL_DEADLINE_MS, ensureCall, isCancelledError, remainingMs, setCallPhase, startCall, stopError, throwIfStopped, waitForSettlement } from './call-time.mjs';
+import { CALL_DEADLINE_MS, deadlineOf, ensureCall, isCancelledError, remainingMs, setCallPhase, startCall, stopError, throwIfStopped, waitForSettlement } from './call-time.mjs';
 import { publicDelivery } from './delivery.mjs';
 import { annotateDiag, currentTraceId, diagSpan, hashRef, readRecentDoctorDiagnostics, runWithDiagContext } from './diagnostics.mjs';
 import { legacyEnvironmentWarnings } from './legacy-environment.mjs';
@@ -284,8 +284,10 @@ const issuesOf = checks => checks.filter(check => check.status !== 'pass')
 
 // Native diagnostic prose leads with an observation, followed by any repair instructions.
 function doctorFact(detail) {
-  const end = detail?.indexOf('. ');
-  return end >= 0 ? detail.slice(0, end + 1) : detail;
+  if (typeof detail !== 'string') return detail;
+  const end = detail.indexOf('. ');
+  const first = end >= 0 ? detail.slice(0, end + 1) : detail;
+  return first.replace(/;\s*retry\b[^.]*\.?$/i, '.');
 }
 
 // Diagnostic sub-budgets: each group of checks ends inconclusive, never false, when its budget runs out.
@@ -297,19 +299,28 @@ const DOCTOR_CHECK_NAMES = {
   opencode: 'opencode_service',
 };
 
-function raceDoctorSignal(promise, signal) {
-  if (!signal) return promise;
-  if (signal.aborted) {
-    promise.catch(() => {});
-    return Promise.reject(stopError(signal));
+function raceDoctorSignal(promise, ...signals) {
+  const active = [];
+  for (const sig of signals) {
+    if (sig && !active.includes(sig)) active.push(sig);
   }
-  let onAbort;
+  if (!active.length) return promise;
+  for (const sig of active) {
+    if (sig.aborted) {
+      promise.catch(() => {});
+      return Promise.reject(stopError(sig));
+    }
+  }
+  const cleanups = [];
   const aborted = new Promise((_, reject) => {
-    onAbort = () => reject(stopError(signal));
-    signal.addEventListener('abort', onAbort, { once: true });
+    for (const sig of active) {
+      const onAbort = () => reject(stopError(sig));
+      sig.addEventListener('abort', onAbort, { once: true });
+      cleanups.push(() => sig.removeEventListener('abort', onAbort));
+    }
   });
   return Promise.race([promise, aborted]).finally(() => {
-    signal.removeEventListener('abort', onAbort);
+    for (const cleanup of cleanups) cleanup();
     promise.catch(() => {});
   });
 }
@@ -391,18 +402,58 @@ async function bridgeDoctor(context, config) {
       : shouldUseOpenCodeCaller(context, config, doctorMeta) ? 'opencode'
       : shouldUseAntigravityCaller(context, config, doctorMeta) ? 'antigravity'
       : codexPipePath ? 'codex' : 'unknown';
+    const beginDoctorBudget = budgetMs => {
+      throwIfStopped(signal);
+      const parentDeadline = deadlineOf(signal);
+      const rem = remainingMs(signal);
+      const boundedMs = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : Infinity;
+      let sub = null;
+      if (Number.isFinite(boundedMs) && boundedMs < rem) {
+        const candidate = startCall({ cancelSignal: signal, deadlineMs: boundedMs });
+        if (parentDeadline !== undefined && candidate.deadline >= parentDeadline) {
+          candidate.dispose();
+        } else {
+          sub = candidate;
+        }
+      }
+      if (!sub) {
+        return {
+          signal: signal ?? doctorAbort.signal,
+          hasSubBudget: false,
+          subTimedOut: () => false,
+          dispose() {},
+        };
+      }
+      const onDoctorAbort = () => sub.cancel(doctorAbort.signal.reason);
+      if (doctorAbort.signal.aborted) onDoctorAbort();
+      else doctorAbort.signal.addEventListener('abort', onDoctorAbort, { once: true });
+      return {
+        signal: sub.signal,
+        hasSubBudget: true,
+        subTimedOut: () => sub.signal.aborted && !doctorAbort.signal.aborted,
+        dispose() {
+          doctorAbort.signal.removeEventListener('abort', onDoctorAbort);
+          sub.dispose();
+        },
+      };
+    };
     let who;
     let callerProbeError;
     let callerDiagnosis;
     setCallPhase(signal, 'caller');
-    const callerBudget = startCall({ cancelSignal: doctorAbort.signal, deadlineMs: Math.min(budgets.callerMs, remainingMs(signal)) });
+    const callerBudget = beginDoctorBudget(budgets.callerMs);
     try {
-      who = await identifyCaller({ ...context, signal: callerBudget.signal }, config, { name: 'bridge_doctor', args: {}, verify: false });
+      who = await raceDoctorSignal(
+        identifyCaller({ ...context, signal: callerBudget.signal }, config, { name: 'bridge_doctor', args: {}, verify: false }),
+        callerBudget.signal,
+        doctorAbort.signal,
+      );
+      throwIfStopped(signal);
       application = who.kind;
       add('caller', 'pass', 'The calling conversation has a verified runtime identity.');
     } catch (error) {
       throwIfStopped(signal);
-      if (error.reason === 'caller_unverified' || error.code === 'BRIDGE_DEADLINE') {
+      if (error.reason === 'caller_unverified' || (callerBudget.hasSubBudget && (error.code === 'BRIDGE_DEADLINE' || callerBudget.subTimedOut()))) {
         if (error.application) application = error.application;
         const ambiguous = codexHint(config.env, config.platform) && !hasCodexCallerMetadata(context.metadata) && application !== 'opencode' && application !== 'antigravity';
         if (!ambiguous && !error.application && application !== 'antigravity' && application !== 'opencode') application = 'claude';
@@ -491,26 +542,32 @@ async function bridgeDoctor(context, config) {
     }
     setCallPhase(signal, 'route');
     const runProviderDoctor = async (provider, { deadlineMs, checkRelevant, runDoctor }) => {
-      const budgetMs = Math.max(0, Math.min(deadlineMs, remainingMs(signal)));
-      const sub = startCall({ cancelSignal: doctorAbort.signal, deadlineMs: budgetMs });
+      throwIfStopped(signal);
+      const subBudget = beginDoctorBudget(deadlineMs);
+      const runSignal = subBudget.signal;
       try {
         if (checkRelevant) {
           const relevant = await raceDoctorSignal(
-            Promise.resolve().then(() => checkRelevant(sub.signal)),
-            sub.signal,
+            Promise.resolve().then(() => checkRelevant(runSignal)),
+            runSignal,
+            doctorAbort.signal,
           );
+          throwIfStopped(signal);
           if (!relevant) return null;
         }
-        return await diagSpan(
+        const report = await diagSpan(
           { comp: 'service', phase: 'doctor_check', app: provider.id },
-          () => raceDoctorSignal(Promise.resolve().then(() => runDoctor(sub.signal)), sub.signal),
+          () => raceDoctorSignal(Promise.resolve().then(() => runDoctor(runSignal)), runSignal, doctorAbort.signal),
         );
+        throwIfStopped(signal);
+        return report;
       } catch (error) {
         throwIfStopped(signal);
-        const timedOut = sub.signal.aborted || error?.code === 'BRIDGE_DEADLINE' || isCancelledError(error);
+        if (doctorAbort.signal.aborted) throw error;
+        const timedOut = subBudget.subTimedOut() || error?.code === 'BRIDGE_DEADLINE' || isCancelledError(error);
         return isolatedDoctorFailure(provider, timedOut);
       } finally {
-        sub.dispose();
+        subBudget.dispose();
       }
     };
     const [permissions, codex, claude, antigravity, opencode] = await Promise.all([
@@ -539,6 +596,7 @@ async function bridgeDoctor(context, config) {
         runDoctor: subSignal => opencodeProvider.doctor(context, config, { who, signal: subSignal }),
       }),
     ]);
+    throwIfStopped(signal);
     if (registrationError && (registrationError.reason === 'state_unavailable' ||
         ['EACCES', 'EROFS', 'ENOSPC', 'EDQUOT'].includes(registrationError.code) ||
         codex.checks.some(check => check.name === 'codex_registry' && check.reason === 'state_unavailable'))) {
@@ -563,8 +621,7 @@ async function bridgeDoctor(context, config) {
       checks.push(...(shouldDowngrade ? downgradePeer(entry.report.checks) : entry.report.checks));
     }
     const codexUnused = !codex.checks.some(c => c.name === 'codex_registry' && c.status === 'pass') &&
-      codex.diagnosis?.reason !== 'protocol_incompatible' &&
-      codex.diagnosis?.reason !== 'state_unavailable';
+      !['protocol_incompatible', 'state_unavailable', 'route_unverified', 'internal_error'].includes(codex.diagnosis?.reason);
     const claudeUnused = claude.checks.some(c => c.name === 'claude_registry' && c.status === 'fail' && c.reason === 'target_unavailable');
     const anyOtherPeerReady = who
       ? providerStatus.some(entry => entry.id !== who.kind && entry.ready)

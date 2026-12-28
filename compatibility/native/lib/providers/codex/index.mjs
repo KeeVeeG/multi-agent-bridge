@@ -345,7 +345,7 @@ async function terminalPlan(held, config, threadId, signal) {
     activeKept = null;
     // Explicit cancellation stays cancellation; the call's budget ending during the proof leaves it unverified (R4C04, as R3S01).
     if (signal?.aborted && signal.reason?.code !== 'BRIDGE_DEADLINE') throw stopError(signal);
-    if (error.reason !== 'access_denied' && (remainingMs(signal) <= 0 || signal?.aborted || error.inconclusive ||
+    if (error.reason !== 'access_denied' && (remainingMs(signal) <= 0 || signal?.aborted || error.code === 'BRIDGE_DEADLINE' || error.inconclusive ||
         (fenced && (error instanceof DaemonUnavailableError || error instanceof TerminalNotLoadedError)))) {
       throw unverified();
     }
@@ -443,7 +443,7 @@ async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, c
     report.livePipeCount = livePipes.size;
     report.contextCount = contextCount;
 
-    const failed = (error, rpc, localErrors, onLocalError) => {
+    const failed = (error, rpc, localErrors, onLocalError, onIncompatible) => {
       if (error.reason === 'access_denied' && targetId) throw error;
       throwIfStopped(signal);
       if (error.code === 'ENDPOINT_GONE') {
@@ -462,7 +462,8 @@ async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, c
         return;
       }
       if (error.reason === 'protocol_incompatible') {
-        report.incompatible++;
+        if (onIncompatible) onIncompatible();
+        else report.incompatible++;
         return;
       }
       const reason = error.reason ?? 'route_unavailable';
@@ -486,6 +487,7 @@ async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, c
     };
 
     for (const [pipePath, contexts] of livePipes) {
+      throwIfStopped(signal);
       if (monotonicNow() >= deadline) { report.unchecked += Math.max(1, contexts.length); continue; }
       let catalog = !bypassCatalogCache ? getCachedCatalog(pipePath) : undefined;
       const fromCache = Boolean(catalog);
@@ -512,10 +514,17 @@ async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, c
         else evictCachedCatalog(pipePath);
       }
       const isCompatible = !compatible || compatible(catalog);
+      let pipeIncompatibleCounted = !isCompatible;
       if (!isCompatible) {
         report.incompatible++;
         if (!collect || !catalog.some(tool => tool.name === 'list_threads' && tool.namespace)) continue;
       }
+      const markPipeIncompatible = () => {
+        if (!pipeIncompatibleCounted) {
+          report.incompatible++;
+          pipeIncompatibleCounted = true;
+        }
+      };
       let pipeCompatibleCounted = false;
       const markPipeCompatible = () => {
         if (isCompatible && !pipeCompatibleCounted) {
@@ -528,6 +537,7 @@ async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, c
       const accepted = contexts.includes(acceptedContexts.get(pipePath)) ? acceptedContexts.get(pipePath) : undefined;
       const remainingLivePipes = livePipes.size - runtimeGone;
       if (targetId && remainingLivePipes === 1 && accepted) {
+        throwIfStopped(signal);
         markPipeCompatible();
         return { host: { pipePath, threadId: accepted }, catalog, report };
       }
@@ -538,6 +548,7 @@ async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, c
       let pipeTimedOut = false;
       let pipeGone = false;
       for (const threadId of accepted ? [accepted, ...contexts.filter(id => id !== accepted)] : contexts) {
+        throwIfStopped(signal);
         if (monotonicNow() >= deadline) { report.unchecked++; continue; }
         try {
           const chats = await read('list_threads', timeouts.listMs, attempt =>
@@ -591,7 +602,7 @@ async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, c
             report.compatible--;
             pipeCompatibleCounted = false;
           }
-          failed(error, 'list_threads', pipeErrors, err => { pipeLastError = err; });
+          failed(error, 'list_threads', pipeErrors, err => { pipeLastError = err; }, markPipeIncompatible);
           // Every context on a stalled app waits for the same stuck tool execution, so trying the
           // pipe's other contexts only multiplies the wait. A cut wait means the budget is spent.
           if (waited || handlerStall || error.code === 'ENDPOINT_GONE' || error.rpcCode === -32601 ||
@@ -610,6 +621,7 @@ async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, c
     }
     report.livePipeCount = Math.max(0, livePipes.size - runtimeGone);
     report.contextCount = Math.max(0, contextCount - runtimeGoneContexts);
+    throwIfStopped(signal);
     if (collect && chosen) {
       const rows = [...listed.values()];
       return {
@@ -742,6 +754,7 @@ async function desktopRoute(who, config, signal, options) {
   }
   if (hosts.length === 0) throw failure('No Codex Desktop registration is in this bridge’s state directory. Open a Codex Desktop task with the bridge enabled, then retry.', 'route_unavailable');
   const selected = await selectDesktopHost(hosts, config, signal, options);
+  throwIfStopped(signal);
   if (!selected.host) throw failure(desktopFailure(selected.report), desktopReason(selected.report));
   return selected;
 }

@@ -100,16 +100,74 @@ const runtimeFiles = NATIVE_RUNTIME_FILES;
 export { runtimeFiles as RUNTIME_FILES };
 const antigravityCopiedFiles = COMMON_RUNTIME_FILES.filter(relative => ![
   '.codex-plugin/plugin.json', '.claude-plugin/plugin.json', 'package.json', 'hooks/hooks.json', 'hooks/receive.js', 'README.md',
+  'scripts/install.mjs', 'scripts/manifests.mjs',
 ].includes(relative));
 const antigravityRuntimeFiles = ['plugin.json', 'mcp_config.json', 'hooks.json', 'config/plugin-source.json', 'config/mcp-source.json', 'package.json', 'README.md', ...antigravityCopiedFiles];
 const OPENCODE_SCHEMA = 'https://opencode.ai/config.json';
 const opencodeCopiedFiles = COMMON_RUNTIME_FILES.filter(relative => ![
   '.codex-plugin/plugin.json', '.claude-plugin/plugin.json', 'package.json', 'hooks/hooks.json', 'hooks/receive.js',
+  'scripts/install.mjs', 'scripts/manifests.mjs',
 ].includes(relative));
 const opencodeRuntimeFiles = ['config/plugin-source.json', 'config/mcp-source.json', 'package.json', ...opencodeCopiedFiles];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const jsonText = value => `${JSON.stringify(value, null, 2)}\n`;
 const timestamp = () => new Date().toISOString().replace(/[-:.TZ]/g, '');
+
+function readEnvPresence(env, name, platform = process.platform) {
+  if (!env || typeof env !== 'object') return { present: false, value: undefined };
+  if (platform === 'win32') {
+    const upper = name.toUpperCase();
+    const key = Object.keys(env).findLast(candidate => candidate.toUpperCase() === upper);
+    if (key === undefined || env[key] === undefined) return { present: false, value: undefined };
+    return { present: true, value: env[key] };
+  }
+  if (!Object.hasOwn(env, name) || env[name] === undefined) return { present: false, value: undefined };
+  return { present: true, value: env[name] };
+}
+
+function readValidatedPathEnv(env, key) {
+  const raw = readEnv(env, key, process.platform);
+  if (/[\r\n\0]/.test(raw)) {
+    throw new InstallerError(`Invalid ${key}: must be a local path without control characters.`);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^(\\\\|\/\/)/.test(trimmed) || trimmed.includes('${')) {
+    throw new InstallerError(`Invalid ${key}: must be a local path without UNC prefixes or template expansions.`);
+  }
+  return trimmed;
+}
+
+function claudeConfigDir(homeDir, env = process.env) {
+  const configured = readValidatedPathEnv(env, 'CLAUDE_CONFIG_DIR');
+  return path.resolve(configured || path.join(homeDir, '.claude'));
+}
+
+function installerCodexHome({ homeDir, env = process.env }) {
+  const configured = readValidatedPathEnv(env, 'CODEX_HOME');
+  return codexHome({ env: configured ? { CODEX_HOME: configured } : {}, homeDir });
+}
+
+function restrictCopiedFile(target, sourceStat) {
+  if (process.platform === 'win32') return;
+  const stat = sourceStat ?? fs.lstatSync(target);
+  fs.chmodSync(target, (stat.mode & 0o100) ? 0o700 : 0o600);
+}
+
+function copyPrivateFile(source, target, sourceStat) {
+  fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
+  restrictCopiedFile(target, sourceStat);
+}
+
+function writePrivateFile(target, data, options) {
+  if (process.platform === 'win32') {
+    if (options === undefined) fs.writeFileSync(target, data);
+    else fs.writeFileSync(target, data, options);
+  } else {
+    fs.writeFileSync(target, data, { ...options, mode: 0o600 });
+    fs.chmodSync(target, 0o600);
+  }
+}
 
 export function antigravityOverviewReadme(text) {
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
@@ -286,7 +344,7 @@ function snapshotDirectory(sourceDir, backupDir) {
           fs.mkdirSync(dstEntry, { mode: 0o700 });
           copyWalk(srcEntry, dstEntry, depth + 1);
         } else if (stat.isFile()) {
-          fs.copyFileSync(srcEntry, dstEntry, fs.constants.COPYFILE_EXCL);
+          copyPrivateFile(srcEntry, dstEntry, stat);
         } else {
           throw new InstallerError('Refusing to copy non-regular entry during backup snapshot.');
         }
@@ -302,7 +360,7 @@ function snapshotDirectory(sourceDir, backupDir) {
       if (markerStat.isSymbolicLink() || !markerStat.isFile()) {
         throw new InstallerError('Refusing to copy symbolic link or non-regular entry during backup snapshot.');
       }
-      fs.copyFileSync(srcMarker, dstMarker, fs.constants.COPYFILE_EXCL);
+      copyPrivateFile(srcMarker, dstMarker, markerStat);
     }
   } catch (error) {
     if (created) {
@@ -645,8 +703,19 @@ function syncStageInPlace({ sourceDir, srcTree, destination, destTree, retryOpti
   const moveStagedFile = rel => {
     const bytes = srcTree.files.get(rel);
     const previous = destTree.files.get(rel);
-    if (previous?.equals(bytes)) return;
     const destPath = path.join(destination, rel);
+    if (previous?.equals(bytes)) {
+      if (process.platform !== 'win32') {
+        retryOptions.checkParent();
+        verifyAncestorsNoLinks(destination, rel);
+        const existingStat = fs.lstatSync(destPath);
+        if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+          throw new InstallerError('Refusing to replace symbolic link or non-regular file.');
+        }
+        if ((existingStat.mode & 0o077) !== 0) restrictCopiedFile(destPath, existingStat);
+      }
+      return;
+    }
     const from = path.join(scratchDir ?? sourceDir, rel);
     try {
       retryOptions.checkParent();
@@ -655,7 +724,7 @@ function syncStageInPlace({ sourceDir, srcTree, destination, destTree, retryOpti
       if (scratchDir) {
         ensureDirectoryNoLinks(scratchDir, relDir);
         checkStageFile(sourceDir, rel, bytes);
-        fs.copyFileSync(path.join(sourceDir, rel), from, fs.constants.COPYFILE_EXCL);
+        copyPrivateFile(path.join(sourceDir, rel), from);
       }
       retryOnSharingError(() => {
         checkStageFile(scratchDir ?? sourceDir, rel, bytes);
@@ -914,7 +983,7 @@ const OPENCODE_REQUIRED_STAGE_FILES = ['config/plugin-source.json', 'config/mcp-
 // predates per-file sha256 manifests). Add a retired POSIX relative path here when removing any
 // runtime file that shipped in a legacy 1-line v2 Antigravity or OpenCode stage so upgrades from
 // that release continue to pass stage ownership validation.
-const LEGACY_V2_RETIRED_FILES = Object.freeze([]);
+const LEGACY_V2_RETIRED_FILES = Object.freeze(['scripts/install.mjs', 'scripts/manifests.mjs']);
 
 function isSafeRelativeStagePath(rel) {
   if (!rel || rel === stageMarker || rel.startsWith('/') || rel.endsWith('/') || rel.includes('\\') || /[\0\r\n]/.test(rel)) return false;
@@ -1042,6 +1111,10 @@ function opencodeConfigDir(homeDir, env = process.env) {
     }
     return path.resolve(explicit);
   }
+  const xdgConfig = readValidatedPathEnv(env, 'XDG_CONFIG_HOME');
+  if (xdgConfig && isLocalAbsolutePath(xdgConfig, process.platform)) {
+    return path.resolve(path.join(xdgConfig, 'opencode'));
+  }
   return path.resolve(resolveOpenCodeConfigDir(env, { homeDir }) || path.join(homeDir, '.config', 'opencode'));
 }
 function opencodeStateDir(homeDir, env = process.env) {
@@ -1081,7 +1154,7 @@ function refuseOpenCodeConfigLinks(homeDir, configDir, env = process.env) {
       refuseLink(resolvedConfig);
     }
   }
-  const xdgConfig = readEnv(env, 'XDG_CONFIG_HOME', process.platform).trim();
+  const xdgConfig = readValidatedPathEnv(env, 'XDG_CONFIG_HOME');
   if (xdgConfig && isLocalAbsolutePath(xdgConfig, process.platform)) {
     const resolvedXdg = path.resolve(xdgConfig);
     if (contained(resolvedXdg, resolvedConfig) && !isSystemLinkBoundary(resolvedXdg)) {
@@ -1201,7 +1274,7 @@ function codexCacheTrees(homeDir, env) {
     catch (error) { if (error.code === 'ENOENT' && !fs.lstatSync(dir, { throwIfNoEntry: false })) return []; throw error; }
   };
   try {
-    const home = codexHome({ env, homeDir }), cache = path.join(home, 'plugins', 'cache');
+    const home = installerCodexHome({ env, homeDir }), cache = path.join(home, 'plugins', 'cache');
     entries(home); entries(path.dirname(cache));
     const trees = entries(cache).filter(market => !market.isFile()).flatMap(market => {
       const plugin = path.join(cache, market.name, PLUGIN_NAME);
@@ -1286,7 +1359,8 @@ function writeTemporaryNoFollow(filename, text, { existing, mode }) {
 export function writeJsonAtomic(filename, value, options) {
   return writeTextAtomic(filename, jsonText(value), options);
 }
-function writeTextAtomic(filename, next, { expectedPrevious, label = 'marketplace', saveBackup = true, onPublished, checkParent } = {}) {
+function writeTextAtomic(filename, next, { expectedPrevious, label = 'marketplace', saveBackup = true, onPublished, checkParent, retryOptions } = {}) {
+  const publishRetryOptions = { timeoutMs: 3000, enabled: process.platform === 'win32', ...(retryOptions ?? {}) };
   checkParent?.();
   refuseLink(filename);
   const previous = readRawIfPresent(filename);
@@ -1299,6 +1373,13 @@ function writeTextAtomic(filename, next, { expectedPrevious, label = 'marketplac
   const name = path.basename(filename), temporary = path.join(dir, `${name}.tmp-${randomUUID()}`);
   const backup = previous === null || !saveBackup ? null : path.join(dir, `${name}.previous`);
   const temporaryBackup = `${temporary}.prev`;
+  const verifyBeforePublish = () => {
+    checkParent?.();
+    refuseLink(filename);
+    if (readRawIfPresent(filename) !== previous) {
+      throw new InstallerError(`The ${label} changed before replacement. The newer file was preserved; retry installation.`);
+    }
+  };
   try {
     privateBackupFolder(dir, temporary, previous === null ? null : filename);
     checkParent?.();
@@ -1313,13 +1394,20 @@ function writeTextAtomic(filename, next, { expectedPrevious, label = 'marketplac
       refuseLink(backup);
       fs.writeFileSync(temporaryBackup, previous, { flag: 'wx', mode });
     }
-    checkParent?.();
-    if (readRawIfPresent(filename) !== previous) throw new InstallerError(`The ${label} changed before replacement. The newer file was preserved; retry installation.`);
-    if (backup) fs.renameSync(temporaryBackup, backup);
+    if (backup) {
+      retryOnSharingError(() => {
+        verifyBeforePublish();
+        refuseLink(backup);
+        fs.renameSync(temporaryBackup, backup);
+      }, publishRetryOptions);
+    }
     const staged = onPublished && fs.lstatSync(temporary, { bigint: true });
     try {
-      if (previous === null) fs.linkSync(temporary, filename);
-      else fs.renameSync(temporary, filename);
+      retryOnSharingError(() => {
+        verifyBeforePublish();
+        if (previous === null) fs.linkSync(temporary, filename);
+        else fs.renameSync(temporary, filename);
+      }, publishRetryOptions);
     } catch (error) {
       // If publication reported an error, only the staged file's identity proves it reached the destination.
       // Identical JSON from a competing writer (e.g. EEXIST on first creation) is not ours to undo.
@@ -1367,7 +1455,7 @@ function withInstallerLock(directory, guarded, callback) {
 /** Explicit, narrow user-level grant for Claude's outbound bridge tool. */
 export function grantClaudeSendPermission({ homeDir = os.homedir(), env = process.env, preview = false } = {}) {
   checkInstallerTracing(env);
-  const configDir = path.resolve(env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'));
+  const configDir = claudeConfigDir(homeDir, env);
   refuseLink(configDir);
   const settingsPath = path.join(configDir, 'settings.json');
   const lockDirectory = path.join(configDir, `.${PLUGIN_NAME}-permissions-lock`);
@@ -1420,7 +1508,7 @@ function mapLegacyPermissionRule(rule) {
 
 /** Migrate user choices before applying the normal narrow send grant. */
 function migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired, saveBackup = true }) {
-  const configDir = path.resolve(env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'));
+  const configDir = claudeConfigDir(homeDir, env);
   refuseLink(configDir);
   const filename = path.join(configDir, 'settings.json');
   if (!fs.existsSync(filename)) return;
@@ -1476,7 +1564,7 @@ const matchLegacyRelease = id => typeof id === 'string'
   ? LEGACY_RELEASES.find(entry => id === entry.plugin || id.startsWith(`${entry.plugin}@`)) ?? null
   : null;
 
-const codexConfigPath = ({ homeDir, env }) => path.join(codexHome({ env, homeDir }), 'config.toml');
+const codexConfigPath = ({ homeDir, env }) => path.join(installerCodexHome({ env, homeDir }), 'config.toml');
 
 // A TOML 1.0 reader for Codex's config.toml. Registrations can be written as headers, dotted keys or inline
 // tables, so membership comes from the whole grammar and never from matching lines. It is stricter than TOML
@@ -1719,7 +1807,7 @@ export function migrateLegacyInstallation({ homeDir = os.homedir(), env = proces
         continue;
       }
       const entry = market.source || registeredPath(market) ? market
-        : optionalJson(path.join(env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'), 'plugins', 'known_marketplaces.json'))?.[market.name];
+        : optionalJson(path.join(claudeConfigDir(homeDir, env), 'plugins', 'known_marketplaces.json'))?.[market.name];
       const location = registeredPath(entry), src = entry?.source;
       if (localOwner) {
         const local = localStages.get(localOwner.plugin);
@@ -2196,8 +2284,8 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
     restrictDirectory(ocTemporary);
     for (const { relative, filename } of sources) {
       const target = path.join(ocTemporary, relative);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.copyFileSync(filename, target, fs.constants.COPYFILE_EXCL);
+      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+      copyPrivateFile(filename, target);
     }
     const stagedFiles = {
       'config/plugin-source.json': ocManifest,
@@ -2206,8 +2294,8 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
     };
     for (const [relative, content] of Object.entries(stagedFiles)) {
       const target = path.join(ocTemporary, relative);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, jsonText(content));
+      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+      writePrivateFile(target, jsonText(content));
     }
     fs.writeFileSync(path.join(ocTemporary, stageMarker), buildStageMarker(ocTemporary), { flag: 'wx', mode: 0o600 });
     ({ unchangedStage: opencodeUnchangedStage, matchesRuntimeFiles: opencodeMatchesRuntimeFiles, expectedFiles: opencodeExpectedFiles } = inPlace.capture(opencodeRuntimeFiles, opencodeStageKind));
@@ -2418,7 +2506,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       if (current !== priorSkill) {
         if (current === skillContent) {
           if (priorSkill === null) fs.unlinkSync(skillPath);
-          else writeTextAtomic(skillPath, priorSkill, { expectedPrevious: current, label: 'OpenCode bridge skill', saveBackup: false, checkParent: checkSkillParent });
+          else writeTextAtomic(skillPath, priorSkill, { expectedPrevious: current, label: 'OpenCode bridge skill', saveBackup: false, checkParent: checkSkillParent, retryOptions: fileRetryOptions });
         } else if (current === null) {
           if (priorSkill !== null) throw new InstallerError('The prior OpenCode bridge skill was removed externally and could not be restored.');
         } else {
@@ -2439,7 +2527,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       if (current !== priorConfigRaw) {
         if (current === writtenConfigText) {
           if (priorConfigRaw === null) fs.unlinkSync(configPath);
-          else writeTextAtomic(configPath, priorConfigRaw, { expectedPrevious: current, label: 'OpenCode configuration', saveBackup: false, checkParent: checkConfigParent });
+          else writeTextAtomic(configPath, priorConfigRaw, { expectedPrevious: current, label: 'OpenCode configuration', saveBackup: false, checkParent: checkConfigParent, retryOptions: fileRetryOptions });
         } else if (current === null) {
           if (priorConfigRaw !== null) throw new InstallerError('The prior OpenCode configuration was removed externally and could not be restored.');
         } else {
@@ -2463,6 +2551,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       expectedPrevious: priorSkill,
       label: 'OpenCode bridge skill',
       onPublished: () => { skillPublished = true; },
+      retryOptions: fileRetryOptions,
     });
     checkConfigParent();
     const liveConfig = planOpenCodeConfig({ configDir, serverEntry });
@@ -2476,6 +2565,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
         expectedPrevious: priorConfigRaw,
         label: 'OpenCode configuration',
         onPublished: () => { configPublished = true; },
+        retryOptions: fileRetryOptions,
       });
     } else {
       configSkippedPath = liveConfig.configPath;
@@ -2595,10 +2685,10 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
     restrictDirectory(agTemporary);
     for (const { relative, filename } of sources) {
       const target = path.join(agTemporary, relative);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.copyFileSync(filename, target, fs.constants.COPYFILE_EXCL);
+      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+      copyPrivateFile(filename, target);
     }
-    fs.writeFileSync(path.join(agTemporary, 'README.md'), antigravityOverviewReadme(fs.readFileSync(readmeSource, 'utf8')));
+    writePrivateFile(path.join(agTemporary, 'README.md'), antigravityOverviewReadme(fs.readFileSync(readmeSource, 'utf8')));
     const stagedFiles = {
       ...agGenerated,
       'config/plugin-source.json': agManifest,
@@ -2607,8 +2697,8 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
     };
     for (const [relative, content] of Object.entries(stagedFiles)) {
       const target = path.join(agTemporary, relative);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, jsonText(content));
+      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+      writePrivateFile(target, jsonText(content));
     }
     fs.writeFileSync(path.join(agTemporary, stageMarker), buildStageMarker(agTemporary), { flag: 'wx', mode: 0o600 });
     ({ unchangedStage: antigravityUnchangedStage, matchesRuntimeFiles: antigravityMatchesRuntimeFiles, expectedFiles: antigravityExpectedFiles } = inPlace.capture(antigravityRuntimeFiles, antigravityStageKind));
@@ -2812,7 +2902,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       if (current !== priorSidecar) {
         if (current === sidecarText) {
           if (priorSidecar === null) fs.unlinkSync(sidecarPath);
-          else writeTextAtomic(sidecarPath, priorSidecar, { expectedPrevious: current, label: 'Antigravity sidecar configuration', saveBackup: false, checkParent: checkSidecarParent });
+          else writeTextAtomic(sidecarPath, priorSidecar, { expectedPrevious: current, label: 'Antigravity sidecar configuration', saveBackup: false, checkParent: checkSidecarParent, retryOptions: fileRetryOptions });
         } else if (current === null) {
           if (priorSidecar !== null) throw new InstallerError('The prior Antigravity sidecar configuration was removed externally and could not be restored.');
         } else {
@@ -2880,6 +2970,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       expectedPrevious: priorSidecar,
       label: 'Antigravity sidecar configuration',
       onPublished: () => { sidecarPublished = true; },
+      retryOptions: fileRetryOptions,
     });
   } catch (error) {
     try { undo(); } catch (rollbackError) {
@@ -2901,8 +2992,9 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
 
 function resolveInstallEnv({ bundle, homeDir, env, log = () => {} }) {
   let sshAlias;
-  if (env.MULTI_AGENT_BRIDGE_SSH_HOST !== undefined) {
-    try { sshAlias = validateSshHostAlias(env.MULTI_AGENT_BRIDGE_SSH_HOST); }
+  const sshEntry = readEnvPresence(env, 'MULTI_AGENT_BRIDGE_SSH_HOST', process.platform);
+  if (sshEntry.present) {
+    try { sshAlias = validateSshHostAlias(sshEntry.value); }
     catch { throw new InstallerError('MULTI_AGENT_BRIDGE_SSH_HOST must be an SSH host alias without options or shell characters.'); }
   }
   const supplied = bundle.mcp.mcpServers[PLUGIN_NAME].env;
@@ -2913,9 +3005,15 @@ function resolveInstallEnv({ bundle, homeDir, env, log = () => {} }) {
   const stateDir = path.resolve(defaultStateDir({ homeDir, env: { ...sourceConfig, ...env }, log }));
   const baseEnv = { ...sourceConfig, MULTI_AGENT_BRIDGE_STATE_DIR: stateDir };
   if (sshAlias !== undefined) baseEnv.MULTI_AGENT_BRIDGE_SSH_HOST = sshAlias;
-  for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR']) {
-    if (env[key]) baseEnv[key] = path.resolve(env[key]);
+  if (baseEnv.MULTI_AGENT_BRIDGE_SSH_HOST !== undefined) {
+    try { baseEnv.MULTI_AGENT_BRIDGE_SSH_HOST = validateSshHostAlias(baseEnv.MULTI_AGENT_BRIDGE_SSH_HOST); }
+    catch { throw new InstallerError('MULTI_AGENT_BRIDGE_SSH_HOST must be an SSH host alias without options or shell characters.'); }
   }
+  for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR']) {
+    const validated = readValidatedPathEnv(env, key);
+    if (validated) baseEnv[key] = path.resolve(validated);
+  }
+  readValidatedPathEnv(env, 'XDG_CONFIG_HOME');
   for (const key of [
     'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN',
     'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE', 'MULTI_AGENT_BRIDGE_OPENCODE_BIN',
@@ -2927,20 +3025,26 @@ function resolveInstallEnv({ bundle, homeDir, env, log = () => {} }) {
         /^(\\\\|\/\/)/.test(candidate) || candidate.includes('${') || /[\r\n\0]/.test(candidate)))) {
       throw new InstallerError(`Invalid ${key}: must be a local absolute path.`);
     }
-    if (candidate) baseEnv[key] = openCode ? path.resolve(candidate) : candidate;
+    if (candidate) {
+      if (key === 'MULTI_AGENT_BRIDGE_CODEX_BIN' && process.platform === 'win32' && !/\.exe$/i.test(candidate)) {
+        throw new InstallerError('MULTI_AGENT_BRIDGE_CODEX_BIN must point to a native Codex .exe, not a .cmd/.bat shim or script.');
+      }
+      baseEnv[key] = openCode ? path.resolve(candidate) : candidate;
+    }
   }
-  if (env.MULTI_AGENT_BRIDGE_DAEMON === 'off') baseEnv.MULTI_AGENT_BRIDGE_DAEMON = 'off';
-  if (env.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST === 'off') baseEnv.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST = 'off';
-  if (env.MULTI_AGENT_BRIDGE_OPENCODE_URL !== undefined && env.MULTI_AGENT_BRIDGE_OPENCODE_URL !== '') {
-    try { baseEnv.MULTI_AGENT_BRIDGE_OPENCODE_URL = validateLoopbackUrl(env.MULTI_AGENT_BRIDGE_OPENCODE_URL); }
+  if (readEnv(env, 'MULTI_AGENT_BRIDGE_DAEMON', process.platform) === 'off') baseEnv.MULTI_AGENT_BRIDGE_DAEMON = 'off';
+  if (readEnv(env, 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST', process.platform) === 'off') baseEnv.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST = 'off';
+  const openCodeUrl = readEnv(env, 'MULTI_AGENT_BRIDGE_OPENCODE_URL', process.platform);
+  if (openCodeUrl !== '') {
+    try { baseEnv.MULTI_AGENT_BRIDGE_OPENCODE_URL = validateLoopbackUrl(openCodeUrl); }
     catch { throw new InstallerError('MULTI_AGENT_BRIDGE_OPENCODE_URL must be a loopback http:// URL with an explicit port and no credentials or path.'); }
   }
-  if (env.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME !== undefined && env.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME !== '') {
-    const user = env.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME;
-    if (typeof user !== 'string' || !user.trim() || /[:\r\n\0]/.test(user) || user.includes('${')) {
+  const openCodeUser = readEnv(env, 'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME', process.platform);
+  if (openCodeUser !== '') {
+    if (!openCodeUser.trim() || /[:\r\n\0]/.test(openCodeUser) || openCodeUser.includes('${')) {
       throw new InstallerError('Invalid MULTI_AGENT_BRIDGE_OPENCODE_USERNAME value.');
     }
-    baseEnv.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME = user;
+    baseEnv.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME = openCodeUser;
   }
   const rawLog = readEnv(env, 'MULTI_AGENT_BRIDGE_LOG', process.platform);
   if (rawLog !== '') {
@@ -2987,7 +3091,7 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
       refuseLink(marketplacePath);
     }
     if (claude) {
-      refuseLink(path.resolve(env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude')));
+      refuseLink(claudeConfigDir(homeDir, env));
     }
     marketplace = codex ? codexMarketplacePlan(marketplacePath) : null;
     const portableMcp = structuredClone(bundle.mcp);
@@ -3024,8 +3128,8 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
       fs.writeFileSync(path.join(temporary, stageMarker), markerText, { flag: 'wx', mode: 0o600 });
       for (const { relative, filename } of sources) {
         const target = path.join(temporary, relative);
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        fs.copyFileSync(filename, target, fs.constants.COPYFILE_EXCL);
+        fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+        copyPrivateFile(filename, target);
       }
       const manifest = { ...bundle.manifest, version: `${bundle.manifest.version.split('+')[0]}+codex.${build}` };
       const stagedFiles = {
@@ -3036,10 +3140,10 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
       };
       for (const [relative, content] of Object.entries(stagedFiles)) {
         const target = path.join(temporary, relative);
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        fs.writeFileSync(target, jsonText(content));
+        fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+        writePrivateFile(target, jsonText(content));
       }
-      fs.writeFileSync(path.join(temporary, '.claude-plugin', 'marketplace.json'), jsonText({
+      writePrivateFile(path.join(temporary, '.claude-plugin', 'marketplace.json'), jsonText({
         name: CLAUDE_MARKETPLACE,
         owner: { name: publisherName },
         plugins: [{ name: PLUGIN_NAME, source: './', description: bundle.manifest.description }],
@@ -3099,7 +3203,7 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
         if (current === priorCatalog) return;
         if (current === jsonText(marketplace)) {
           if (priorCatalog === null) fs.unlinkSync(marketplacePath);
-          else writeTextAtomic(marketplacePath, priorCatalog, { expectedPrevious: current, saveBackup: false });
+          else writeTextAtomic(marketplacePath, priorCatalog, { expectedPrevious: current, saveBackup: false, retryOptions: fileRetryOptions });
         } else if (current === null) {
           if (priorCatalog !== null) throw new InstallerError('The prior marketplace was removed externally and could not be restored.');
         } else {
@@ -3109,7 +3213,7 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
           if (!rows.length && !before) return;
           if (rows.length !== 1 || !isDeepStrictEqual(rows[0], marketplace.plugins.find(entry => entry?.name === PLUGIN_NAME))) throw new InstallerError('The bridge marketplace entry changed externally and was preserved.');
           catalog.plugins = catalog.plugins.flatMap(entry => entry !== rows[0] ? [entry] : before ? [before] : []);
-          writeJsonAtomic(marketplacePath, catalog, { expectedPrevious: current, saveBackup: false });
+          writeJsonAtomic(marketplacePath, catalog, { expectedPrevious: current, saveBackup: false, retryOptions: fileRetryOptions });
         }
       });
     };
@@ -3127,7 +3231,7 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
         const expectedPrevious = readRawIfPresent(marketplacePath);
         priorCatalog = expectedPrevious;
         marketplace = codexMarketplacePlan(marketplacePath, expectedPrevious);
-        marketplaceBackup = writeJsonAtomic(marketplacePath, marketplace, { expectedPrevious, onPublished: () => { published = true; } });
+        marketplaceBackup = writeJsonAtomic(marketplacePath, marketplace, { expectedPrevious, onPublished: () => { published = true; }, retryOptions: fileRetryOptions });
       });
     } } catch (error) {
       try { undoPrimary(); } catch {
@@ -3226,7 +3330,11 @@ function clientRunner(env) {
 
 function run(command, args, { cwd, env = process.env } = {}) {
   checkInstallerTracing(env);
-  const resolveCodex = command === 'codex' && (process.platform === 'win32' || readEnv(env, 'MULTI_AGENT_BRIDGE_CODEX_BIN'));
+  const codexBin = readEnv(env, 'MULTI_AGENT_BRIDGE_CODEX_BIN', process.platform);
+  if (command === 'codex' && process.platform === 'win32' && codexBin && !/\.exe$/i.test(codexBin)) {
+    throw new InstallerError('MULTI_AGENT_BRIDGE_CODEX_BIN must point to a native Codex .exe, not a .cmd/.bat shim or script.');
+  }
+  const resolveCodex = command === 'codex' && (process.platform === 'win32' || codexBin);
   const executable = resolveCodex ? resolveCodexExecutable({ env }) : process.platform === 'win32' ? `${command}.exe` : command;
   if (!executable) throw new InstallerError('Cannot find the native Codex executable. Install Codex or set MULTI_AGENT_BRIDGE_CODEX_BIN.');
   const result = spawnSync(executable, args, {
@@ -3297,7 +3405,7 @@ function stageHolding(copyFiles, stages) {
 function stageFiles(homeDir) {
   return installerStages(homeDir).map(stage => { let files; return [stage, () => files === undefined ? (files = treeFiles(stage)) : files]; });
 }
-const codexCacheDirectory = ({ homeDir, env, marketplaceName }) => path.join(codexHome({ env, homeDir }), 'plugins', 'cache', marketplaceName, PLUGIN_NAME);
+const codexCacheDirectory = ({ homeDir, env, marketplaceName }) => path.join(installerCodexHome({ env, homeDir }), 'plugins', 'cache', marketplaceName, PLUGIN_NAME);
 
 /** Codex's add replaces its cached copy of a plugin. Hand it over only when a stage here holds the same bytes. Returns each copy with the stage holding it. */
 function checkCodexCache({ homeDir, env, marketplaceName, stagedCopy, preflight = true, stages = stageFiles(homeDir) }) {
@@ -3438,7 +3546,7 @@ export function installApplications(prepared, { homeDir = os.homedir(), env = pr
       if (!entry || (object(entry.source) && !['directory', 'local', undefined].includes(entry.source.source))) return false;
       let location = registeredPath(entry);
       if (!location) {
-        const registry = optionalJson(path.join(env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude'), 'plugins', 'known_marketplaces.json'));
+        const registry = optionalJson(path.join(claudeConfigDir(homeDir, env), 'plugins', 'known_marketplaces.json'));
         location = registeredPath(registry?.[CLAUDE_MARKETPLACE]);
       }
       return location && samePath(location, prepared.destination);
@@ -3594,11 +3702,14 @@ async function install(args, { homeDir = os.homedir(), env = process.env,
   } else {
     prepared = runLocked();
   }
-  if (!args.includes('--prepare-only') && env.CODEX_APP_TOOLS_PIPE_PATH && env.CODEX_THREAD_ID && !env.CLAUDE_CODE_MESSAGING_SOCKET) {
+  const codexPipePath = readEnv(env, 'CODEX_APP_TOOLS_PIPE_PATH', process.platform);
+  const codexThreadId = readEnv(env, 'CODEX_THREAD_ID', process.platform);
+  const claudeSocket = readEnv(env, 'CLAUDE_CODE_MESSAGING_SOCKET', process.platform);
+  if (!args.includes('--prepare-only') && codexPipePath && codexThreadId && !claudeSocket) {
     try {
       const { publishCodexHost } = await import('../lib/providers/codex/host.mjs');
       await publishCodexHost({ stateDir: prepared.stateDir,
-      pipePath: env.CODEX_APP_TOOLS_PIPE_PATH, threadId: env.CODEX_THREAD_ID });
+      pipePath: codexPipePath, threadId: codexThreadId });
       log('Registered this Codex Desktop host for local conversation discovery.');
     } catch { log('Bridge installed; Desktop registration was not refreshed. Run bridge_doctor in the intended Codex Desktop chat.'); }
   }
@@ -3665,7 +3776,11 @@ function installSelected(args, { homeDir, env, execute, log, selection, liveUpgr
   let prior = {};
   // Refuse an invalid source or route before removing a working legacy install.
   checkManifests(projectRoot, { checkNative: false, allowConfiguredSource: true });
-  if (env.MULTI_AGENT_BRIDGE_SSH_HOST !== undefined) validateSshHostAlias(env.MULTI_AGENT_BRIDGE_SSH_HOST);
+  const sshHostEnv = readEnvPresence(env, 'MULTI_AGENT_BRIDGE_SSH_HOST', process.platform);
+  if (sshHostEnv.present) {
+    try { validateSshHostAlias(sshHostEnv.value); }
+    catch { throw new InstallerError('MULTI_AGENT_BRIDGE_SSH_HOST must be an SSH host alias without options or shell characters.'); }
+  }
   const implicitAll = !args.some(arg => ['--claude', '--codex', '--antigravity', '--opencode'].includes(arg));
   if (!args.includes('--prepare-only')) {
     for (const app of ['claude', 'codex']) {
@@ -3810,10 +3925,14 @@ function installSelected(args, { homeDir, env, execute, log, selection, liveUpgr
     if (selection.antigravity && samePath(ocConfigDir, agConfigDir)) return next();
     const ocLockDir = path.join(ocConfigDir, `.${PLUGIN_NAME}-install-lock`);
     const ocConfigDirExisted = fs.existsSync(ocConfigDir);
+    let enteredLock = false;
     try {
-      return withInstallerLock(ocLockDir, 'the bridge files in the OpenCode configuration directory', next);
+      return withInstallerLock(ocLockDir, 'the bridge files in the OpenCode configuration directory', () => {
+        enteredLock = true;
+        return next();
+      });
     } catch (error) {
-      if (!ocConfigDirExisted) {
+      if (enteredLock && !ocConfigDirExisted) {
         try { fs.rmdirSync(ocLockDir); } catch {}
         try { fs.rmdirSync(ocConfigDir); } catch {}
       }
@@ -3831,19 +3950,25 @@ function installSelected(args, { homeDir, env, execute, log, selection, liveUpgr
     const agLockDir = path.join(agConfigDir, `.${PLUGIN_NAME}-install-lock`);
     const geminiDirExisted = fs.existsSync(geminiDir);
     const agConfigDirExisted = fs.existsSync(agConfigDir);
+    let enteredLock = false;
     try {
       return withInstallerLock(
         agLockDir,
         `the Antigravity plugin files in ~/.gemini/config/plugins and sidecar configuration in ~/.gemini/config/sidecars/${ANTIGRAVITY_SIDECAR_ID}`,
-        next,
+        () => {
+          enteredLock = true;
+          return next();
+        },
       );
     } catch (error) {
-      if (!agConfigDirExisted) {
-        try { fs.rmdirSync(agLockDir); } catch {}
-        try { fs.rmdirSync(agConfigDir); } catch {}
-      }
-      if (!geminiDirExisted) {
-        try { fs.rmdirSync(geminiDir); } catch {}
+      if (enteredLock) {
+        if (!agConfigDirExisted) {
+          try { fs.rmdirSync(agLockDir); } catch {}
+          try { fs.rmdirSync(agConfigDir); } catch {}
+        }
+        if (!geminiDirExisted) {
+          try { fs.rmdirSync(geminiDir); } catch {}
+        }
       }
       throw error;
     }

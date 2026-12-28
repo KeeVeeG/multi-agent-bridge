@@ -95,7 +95,7 @@ test('opencodeMcpServerEntry produces verified OpenCode v2.5 schema and rejects 
   const winEntry = opencodeMcpServerEntry({
     mcpScriptPath: 'C:\\Users\\Alice\\.config\\opencode\\multi-agent-bridge\\scripts\\mcp.mjs',
     env: {
-      MULTI_AGENT_BRIDGE_CLIENT: 'claude', // forced to 'opencode'
+      MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', // forced to 'opencode'
       MULTI_AGENT_BRIDGE_STATE_DIR: 'C:\\Users\\Alice\\.local\\share\\multi-agent-bridge',
       MULTI_AGENT_BRIDGE_OPENCODE_URL: 'http://127.0.0.1:4096',
       MULTI_AGENT_BRIDGE_OPENCODE_USERNAME: 'opencode',
@@ -135,6 +135,7 @@ test('opencodeMcpServerEntry produces verified OpenCode v2.5 schema and rejects 
     assert.throws(() => opencodeMcpServerEntry({ mcpScriptPath: invalidPath }), /absolute/, `must reject ${invalidPath}`);
   }
   for (const forbidden of [
+    { MULTI_AGENT_BRIDGE_CLIENT: 'claude' },
     { MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: 'secret-value' },
     { OPENCODE_SERVER_PASSWORD: 'secret-value' },
     { MULTI_AGENT_BRIDGE_STATE_DIR: '${HOME}/state' },
@@ -2308,4 +2309,118 @@ test('R6 P2-4: prepareOpenCodeStage validates destination before mkdir and remov
       'samePath/contained validation must reject before fs.mkdirSync(configDir, ...)',
     );
   }
+});
+
+test('R7 Item 1 & Item 6: OpenCode stage omits scripts/install.mjs and scripts/manifests.mjs, upgrades legacy 1-line v2 stages containing them, and enforces private POSIX modes', async t => {
+  const { homeDir } = installerFixture(t);
+  const first = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+  const ocDestination = first.opencodeDestination;
+
+  assert.equal(fs.existsSync(path.join(ocDestination, 'scripts', 'install.mjs')), false);
+  assert.equal(fs.existsSync(path.join(ocDestination, 'scripts', 'manifests.mjs')), false);
+  const markerText = fs.readFileSync(path.join(ocDestination, '.bridge-installed'), 'utf8');
+  assert.doesNotMatch(markerText, /scripts\/install\.mjs/);
+  assert.doesNotMatch(markerText, /scripts\/manifests\.mjs/);
+
+  if (process.platform !== 'win32') {
+    const assertTreePrivate = dir => {
+      assert.equal(fs.statSync(dir).mode & 0o077, 0, `expected private mode on ${dir}`);
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) assertTreePrivate(full);
+        else assert.equal(fs.statSync(full).mode & 0o077, 0, `expected private mode on ${full}`);
+      }
+    };
+    assertTreePrivate(ocDestination);
+  }
+
+  // Legacy 1-line v2 OpenCode stage with retired scripts/install.mjs & scripts/manifests.mjs stays recognized as owned and upgrades cleanly.
+  fs.writeFileSync(path.join(ocDestination, 'scripts', 'install.mjs'), '// legacy v2 install.mjs\n');
+  fs.writeFileSync(path.join(ocDestination, 'scripts', 'manifests.mjs'), '// legacy v2 manifests.mjs\n');
+  fs.writeFileSync(path.join(ocDestination, '.bridge-installed'), 'multi-agent-bridge installer v2\n');
+  assert.equal(opencodeStageKind(ocDestination), 'owned');
+
+  const upgraded = await main(['--opencode'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+  assert.equal(opencodeStageKind(ocDestination), 'owned');
+  assert.equal(fs.existsSync(path.join(ocDestination, 'scripts', 'install.mjs')), false);
+  assert.equal(fs.existsSync(path.join(ocDestination, 'scripts', 'manifests.mjs')), false);
+  assert.ok(upgraded.opencodeBackupDirectory && fs.existsSync(path.join(upgraded.opencodeBackupDirectory, 'scripts', 'install.mjs')));
+});
+
+test('R7 Item 7: concurrent first-time --opencode install that fails before entering lock never deletes ocLockDir or opencodeConfigDir', async t => {
+  const { homeDir } = installerFixture(t);
+  const ocConfigDir = path.join(homeDir, 'fresh-race-opencode');
+  const ocLockDir = path.join(ocConfigDir, `.${PLUGIN_NAME}-install-lock`);
+  const lockFile = path.join(ocLockDir, 'state.lock');
+  assert.equal(fs.existsSync(ocConfigDir), false);
+
+  const hookFs = (methodName, wrap) => {
+    const original = fs[methodName];
+    fs[methodName] = wrap(original);
+    const restore = () => { fs[methodName] = original; };
+    t.after(restore);
+    return restore;
+  };
+
+  let raceInjected = false;
+  let lockReleased = false;
+  let clockOffset = 0;
+  const rmdirCalls = [];
+  const origMkdir = fs.mkdirSync;
+  const origNow = performance.now.bind(performance);
+
+  hookFs('mkdirSync', original => (target, opts) => {
+    if (!raceInjected && path.resolve(String(target)) === path.resolve(ocLockDir)) {
+      raceInjected = true;
+      origMkdir(ocLockDir, { recursive: true });
+      fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, token: 'competing-oc-installer', createdAt: Date.now() }));
+      clockOffset = 30_000;
+    }
+    return original(target, opts);
+  });
+  t.mock.method(performance, 'now', () => origNow() + clockOffset);
+  hookFs('rmdirSync', original => (target, opts) => {
+    rmdirCalls.push(path.resolve(String(target)));
+    return original(target, opts);
+  });
+  hookFs('readFileSync', original => (target, ...args) => {
+    const res = original(target, ...args);
+    if (raceInjected && !lockReleased && path.resolve(String(target)) === path.resolve(lockFile)) {
+      lockReleased = true;
+      try { fs.unlinkSync(lockFile); } catch {}
+    }
+    return res;
+  });
+
+  await assert.rejects(
+    main(['--opencode'], { homeDir, env: { OPENCODE_CONFIG_DIR: ocConfigDir }, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+    /Another bridge installer holds the lock/,
+  );
+
+  assert.equal(raceInjected, true);
+  assert.equal(rmdirCalls.includes(path.resolve(ocLockDir)), false, 'must never rmdir ocLockDir when !enteredLock');
+  assert.equal(rmdirCalls.includes(path.resolve(ocConfigDir)), false, 'must never rmdir ocConfigDir when !enteredLock');
+  assert.equal(fs.existsSync(ocLockDir), true, 'competing installer lock directory must remain intact');
+  assert.equal(fs.existsSync(ocConfigDir), true, 'opencodeConfigDir created by competing installer must remain intact');
+});
+
+test('R7 Item 8: OpenCode validates XDG_CONFIG_HOME and ignores whitespace-only values', async t => {
+  for (const bad of ['\\\\attacker\\share\\xdg', '//attacker/share/xdg', '/tmp/${SECRET}', 'bad\nxdg', 'bad\0xdg']) {
+    const { homeDir } = installerFixture(t);
+    await assert.rejects(
+      main(['--opencode'], { homeDir, env: { XDG_CONFIG_HOME: bad }, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+      /Invalid XDG_CONFIG_HOME/,
+      `XDG_CONFIG_HOME must reject ${JSON.stringify(bad)}`,
+    );
+    assert.equal(fs.existsSync(path.join(homeDir, '.config')), false);
+  }
+
+  const { homeDir } = installerFixture(t);
+  const prepared = await main(['--opencode'], {
+    homeDir,
+    env: { XDG_CONFIG_HOME: '   \t  ' },
+    log() {},
+    execute() { assert.fail('must not run CLIs'); },
+  });
+  assert.equal(prepared.opencodeConfigDir, path.join(homeDir, '.config', 'opencode'));
 });

@@ -10,7 +10,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runAntigravityCallerHook } from '../hooks/antigravity-caller.mjs';
-import { antigravityConversationId, CALLER_TTL_MS, hasAntigravityCallerMetadata, hasAntigravitySubagentMetadata, hasFreshAntigravityCaller, hashAntigravityArgs, lookupAntigravityCaller, recordAntigravityCaller, recordDeniedAntigravityCall, resolveAntigravityCaller, TOOL_ARGS_TTL_MS } from '../lib/providers/antigravity/caller.mjs';
+import { antigravityConversationId, BRIDGE_SERVER_NAMES, CALLER_TTL_MS, hasAntigravityCallerMetadata, hasAntigravitySubagentMetadata, hasFreshAntigravityCaller, hashAntigravityArgs, lookupAntigravityCaller, normalizeBridgeToolName, recordAntigravityCaller, recordDeniedAntigravityCall, resolveAntigravityCaller, TOOL_ARGS_TTL_MS } from '../lib/providers/antigravity/caller.mjs';
 import { ANTIGRAVITY_PARTIAL_LIST_WARNING, ANTIGRAVITY_STALE_LIST_WARNING } from '../lib/providers/antigravity/client.mjs';
 import { computeLsKey, listAntigravityConversations, probeAntigravityHost, startAntigravityHostServer } from '../lib/providers/antigravity/host.mjs';
 import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
@@ -173,7 +173,10 @@ async function invokeCallerHook(payload, env, argv = []) {
 async function createInMemoryMcpClient(t, { env = {}, clientInfo = { name: 'test-client', version: '1.0.0' }, executor } = {}) {
   const input = new PassThrough();
   const output = new PassThrough();
-  const serverDone = runMcpServer({ input, output, env, ...(executor ? { executor } : {}) });
+  const effectiveEnv = env.MULTI_AGENT_BRIDGE_STATE_DIR || env.MULTI_AGENT_BRIDGE_LOG !== undefined
+    ? env
+    : { MULTI_AGENT_BRIDGE_LOG: 'off', ...env };
+  const serverDone = runMcpServer({ input, output, env: effectiveEnv, ...(executor ? { executor } : {}) });
   const pending = new Map();
   let buffer = '';
   output.setEncoding('utf8');
@@ -4737,5 +4740,311 @@ test('R6v2 P1-1 / P1-2 / P2-1 / P2-2: denial claim-race fails closed, exact tool
       err => err.reason === 'access_denied',
       '>256-char toolCallId must match truncated denied-*.json record',
     );
+  }
+});
+
+test('R7-4/R7-5/R7-10/R7-11/R7-12: _meta conversation_id & unmatched toolCallId denial enforcement, plugin tool prefixes, subagent hook auto-start guard, and doctor OpenCode guidance', async t => {
+  const isSubagentDenied = err => err?.reason === 'access_denied' && err?.subagent === true;
+  const allFourTools = [
+    ['send', { app: 'codex', target_id: 'thread-1', message: 'hi' }],
+    ['list_deliveries', { limit: 10 }],
+    ['list_conversations', { app: 'codex' }],
+    ['bridge_doctor', {}],
+  ];
+
+  // 1. R7-4: Subagent PreToolUse denied-*.json blocks ALL 4 bridge tools even when _meta supplies conversation_id
+  //    (both WITHOUT a live LS host and WITH a live LS host where _meta carries a main conversation ID).
+  {
+    const fixture = await nativeFixture(t);
+    const csrfToken = `csrf-r7-4-${crypto.randomUUID()}`;
+    const mainId = 'ag-r7-main-host';
+    const ls = await mockLsServer(t, {
+      csrfToken,
+      conversations: new Map([
+        [mainId, { id: mainId, annotations: { title: 'Main Conv' }, state: { runState: 'RUN_STATE_IDLE' } }],
+      ]),
+    });
+
+    for (const withLiveHost of [false, true]) {
+      let host;
+      const runStateDir = path.join(fixture.root, withLiveHost ? 'r7-4-with-host' : 'r7-4-no-host');
+      fs.mkdirSync(runStateDir, { recursive: true, mode: 0o700 });
+      if (withLiveHost) {
+        host = await startAntigravityHostServer({ stateDir: runStateDir, lsAddress: ls.lsAddress, csrfToken, env: {} });
+        t.after(() => host.close());
+      }
+      const now = Date.now();
+      for (const [toolName, args] of allFourTools) {
+        await invokeCallerHook({
+          hookEventName: 'PreToolUse',
+          conversationId: 'ag-r7-sub-1',
+          parentConversationId: mainId,
+          toolCall: { name: `multi-agent-bridge_multi-agent-bridge__${toolName}`, arguments: args },
+        }, { MULTI_AGENT_BRIDGE_STATE_DIR: runStateDir, MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST: 'off' });
+
+        await assert.rejects(
+          resolveAntigravityCaller({
+            stateDir: runStateDir,
+            metadata: { 'antigravity.google/conversation_id': mainId },
+            env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+            toolName,
+            args,
+            now: now + 50,
+          }),
+          isSubagentDenied,
+          `subagent denied-*.json must block _meta conversation_id for ${toolName} (withLiveHost=${withLiveHost})`,
+        );
+      }
+      if (host) await host.close();
+    }
+
+    // Also verify competing ptu-*.json is NOT silently consumed by reconcileMetaHookEntry Step 2 before denial collision check!
+    const collisionDir = path.join(fixture.root, 'r7-4-collision');
+    fs.mkdirSync(collisionDir, { recursive: true, mode: 0o700 });
+    const now = Date.now();
+    const args = { app: 'codex', target_id: 't-coll', message: 'same' };
+    const argsHash = hashAntigravityArgs(args);
+    recordAntigravityCaller({
+      stateDir: collisionDir,
+      conversationId: mainId,
+      toolName: 'send',
+      argsHash,
+      event: 'PreToolUse',
+      now,
+    });
+    recordDeniedAntigravityCall({
+      stateDir: collisionDir,
+      toolName: 'send',
+      argsHash,
+      now: now + 1,
+    });
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: collisionDir,
+        metadata: { 'antigravity.google/conversation_id': mainId },
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+        toolName: 'send',
+        args,
+        now: now + 5,
+      }),
+      err => err.reason === 'caller_unverified',
+      'competing ptu + denied-*.json with _meta conversation_id must fail closed with caller_unverified before Step 2',
+    );
+    const remainingDenied = fs.readdirSync(path.join(collisionDir, 'antigravity-callers')).filter(n => n.startsWith('denied-'));
+    assert.equal(remainingDenied.length, 1, 'denied-*.json must remain in place after invalidating competing ptu');
+
+    // Exact toolCallId race on source === 'meta': runs consumeMatchingDeniedCall -> throws subagentDenied if denied,
+    // or caller_unverified WITHOUT unidentified: true if not denied.
+    for (const withDenial of [false, true]) {
+      const raceDir = path.join(fixture.root, `r7-4-meta-race-${withDenial}`);
+      fs.mkdirSync(raceDir, { recursive: true, mode: 0o700 });
+      recordAntigravityCaller({
+        stateDir: raceDir,
+        conversationId: mainId,
+        toolCallId: 'tc-meta-race',
+        toolName: 'send',
+        argsHash,
+        event: 'PreToolUse',
+        now,
+      });
+      if (withDenial) {
+        recordDeniedAntigravityCall({ stateDir: raceDir, toolName: 'send', argsHash, now: now + 1 });
+      }
+      const origRename = fs.renameSync;
+      const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+        if (path.basename(String(from)).startsWith('ptu-')) {
+          fs.unlinkSync(from);
+          throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        }
+        return origRename(from, to);
+      });
+      try {
+        await assert.rejects(
+          resolveAntigravityCaller({
+            stateDir: raceDir,
+            metadata: { 'antigravity.google/conversation_id': mainId, 'antigravity.google/tool_call_id': 'tc-meta-race' },
+            env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+            toolName: 'send',
+            args,
+            now: now + 5,
+          }),
+          err => (withDenial ? isSubagentDenied(err) : err.reason === 'caller_unverified') && err.unidentified !== true,
+          `source=meta exact toolCallId race must fail closed (withDenial=${withDenial})`,
+        );
+      } finally {
+        mock.mock.restore();
+      }
+    }
+  }
+
+  // 2. R7-5: Unmatched _meta.toolCallId cannot evade denied-*.json across all 4 tools,
+  //    while a legitimate main call matching its own ptu-*.json by toolCallId still succeeds!
+  {
+    const fixture = await nativeFixture(t);
+    const now = Date.now();
+    const mainId = 'ag-r7-5-main';
+    recordAntigravityCaller({ stateDir: fixture.stateDir, conversationId: mainId, event: 'SessionStart', now });
+
+    for (const [toolName, args] of allFourTools) {
+      const argsHash = hashAntigravityArgs(args);
+      recordDeniedAntigravityCall({
+        stateDir: fixture.stateDir,
+        toolCallId: `tc-sub-hook-${toolName}`,
+        toolName,
+        argsHash,
+        now: now + 1,
+      });
+
+      // Unmatched _meta.toolCallId (with env fallback) must still hit denied-*.json!
+      await assert.rejects(
+        resolveAntigravityCaller({
+          stateDir: fixture.stateDir,
+          metadata: { 'antigravity.google/tool_call_id': `tc-spoof-${toolName}` },
+          env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: mainId },
+          toolName,
+          args,
+          now: now + 5,
+        }),
+        isSubagentDenied,
+        `unmatched _meta.toolCallId must not evade denied-*.json for ${toolName}`,
+      );
+
+      // Re-record denial and verify unmatched _meta.toolCallId WITH _meta.conversation_id also fails!
+      recordDeniedAntigravityCall({
+        stateDir: fixture.stateDir,
+        toolCallId: `tc-sub-hook2-${toolName}`,
+        toolName,
+        argsHash,
+        now: now + 6,
+      });
+      await assert.rejects(
+        resolveAntigravityCaller({
+          stateDir: fixture.stateDir,
+          metadata: {
+            'antigravity.google/conversation_id': mainId,
+            'antigravity.google/tool_call_id': `tc-spoof2-${toolName}`,
+          },
+          env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+          toolName,
+          args,
+          now: now + 10,
+        }),
+        isSubagentDenied,
+        `unmatched _meta.toolCallId + conversation_id must not evade denied-*.json for ${toolName}`,
+      );
+
+      // Meanwhile, a valid main call whose toolCallId matches its OWN ptu-*.json STILL SUCCEEDS
+      // even when a subagent's denied-*.json with the exact same (toolName, argsHash) exists!
+      recordDeniedAntigravityCall({
+        stateDir: fixture.stateDir,
+        toolCallId: `tc-sub-concurrent-${toolName}`,
+        toolName,
+        argsHash,
+        now: now + 11,
+      });
+      recordAntigravityCaller({
+        stateDir: fixture.stateDir,
+        conversationId: mainId,
+        toolCallId: `tc-main-real-${toolName}`,
+        toolName,
+        argsHash,
+        event: 'PreToolUse',
+        now: now + 12,
+      });
+      const validMeta = await resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: {
+          'antigravity.google/conversation_id': mainId,
+          'antigravity.google/tool_call_id': `tc-main-real-${toolName}`,
+        },
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+        toolName,
+        args,
+        now: now + 15,
+      });
+      assert.equal(validMeta.conversationId, mainId);
+      assert.equal(validMeta.source, 'meta');
+
+      // And hook-only main call with its own matching toolCallId also succeeds!
+      recordAntigravityCaller({
+        stateDir: fixture.stateDir,
+        conversationId: mainId,
+        toolCallId: `tc-main-hook-${toolName}`,
+        toolName,
+        argsHash,
+        event: 'PreToolUse',
+        now: now + 16,
+      });
+      const validHook = await resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: { 'antigravity.google/tool_call_id': `tc-main-hook-${toolName}` },
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' },
+        toolName,
+        args,
+        now: now + 20,
+      });
+      assert.equal(validHook.conversationId, mainId);
+      assert.equal(validHook.source, 'hook');
+    }
+  }
+
+  // 3. R7-10: ALLOWED_TOOL_PREFIXES covers <server>__ and mcp__<server>__ for every BRIDGE_SERVER_NAMES entry.
+  for (const server of BRIDGE_SERVER_NAMES) {
+    for (const [tool] of allFourTools) {
+      assert.equal(normalizeBridgeToolName(`${server}__${tool}`), tool, `expected ${server}__${tool} -> ${tool}`);
+      assert.equal(normalizeBridgeToolName(`mcp__${server}__${tool}`), tool, `expected mcp__${server}__${tool} -> ${tool}`);
+    }
+  }
+  assert.equal(normalizeBridgeToolName('multi-agent-bridge_other__send'), null, 'unknown server prefix must be rejected');
+  assert.equal(normalizeBridgeToolName('evil_multi-agent-bridge__send'), null, 'foreign server prefix must be rejected');
+
+  // 4. R7-11: Subagent SessionStart / PreInvocation hooks NEVER write autostart-*.lock or spawn antigravity-host.mjs!
+  {
+    const fixture = await nativeFixture(t);
+    let spawns = 0;
+    const fakeSpawn = () => { spawns++; return { on() {}, unref() {} }; };
+    const lsEnv = {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:49999',
+      ANTIGRAVITY_CSRF_TOKEN: 'csrf-r7-11',
+    };
+
+    for (const hookEventName of ['SessionStart', 'PreInvocation']) {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const run = runAntigravityCallerHook({ stdin, stdout, env: lsEnv, spawnImpl: fakeSpawn });
+      stdin.end(JSON.stringify({
+        hookEventName,
+        conversationId: 'ag-sub-autostart',
+        parentConversationId: 'ag-main-autostart',
+      }));
+      await run;
+    }
+    assert.equal(spawns, 0, 'subagent SessionStart/PreInvocation hooks must never spawn antigravity-host.mjs');
+    const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+    const autoStartLocks = fs.existsSync(callersDir)
+      ? fs.readdirSync(callersDir).filter(name => name.startsWith('autostart-'))
+      : [];
+    assert.deepEqual(autoStartLocks, [], 'subagent hooks must never write autostart-*.lock');
+
+    // Main SessionStart hook with the same env DOES auto-start!
+    const mainStdin = new PassThrough();
+    const mainStdout = new PassThrough();
+    const mainRun = runAntigravityCallerHook({ stdin: mainStdin, stdout: mainStdout, env: lsEnv, spawnImpl: fakeSpawn });
+    mainStdin.end(JSON.stringify({ hookEventName: 'SessionStart', conversationId: 'ag-main-autostart' }));
+    await mainRun;
+    assert.equal(spawns, 1, 'main SessionStart hook must still auto-start antigravity-host.mjs');
+  }
+
+  // 5. R7-12: antigravityProvider.doctor default diagnosis.next_action includes OpenCode alongside Claude Code and Codex.
+  {
+    const fixture = await nativeFixture(t);
+    const doc = await antigravityProvider.doctor(
+      { signal: undefined },
+      { stateDir: fixture.stateDir, env: {} },
+      { who: { kind: 'codex', id: 't-doc' } },
+    );
+    assert.equal(doc.diagnosis?.reason, 'route_unavailable');
+    assert.match(doc.diagnosis?.next_action ?? '', /Claude Code, Codex, and OpenCode/);
   }
 });

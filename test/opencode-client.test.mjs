@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -781,4 +782,139 @@ test('R2-C5#6: OpenCode client preserves consecutive spaces in cwd while still s
   const fetched = await getOpenCodeSession({ sessionId: 'ses_spaced_1', opencode });
   assert.equal(fetched.session.cwd, spacedCwd);
   assert.equal(fetched.session.title, 'Multi Space Title');
+});
+
+test('R7#3: requestBounded preserves complete early 409/200 responses when large POST writes hit EPIPE/ECONNRESET, while truncated responses still fail', async t => {
+  // 1. Real TCP/HTTP server replying early 409 target_busy + Connection: close as soon as POST headers arrive
+  //    (graceful half-close so the 409 payload is not wiped by a Windows RST) against a large 2 MiB POST body.
+  {
+    const sockets = new Set();
+    const server = net.createServer(socket => {
+      sockets.add(socket);
+      socket.on('error', () => {});
+      socket.once('close', () => sockets.delete(socket));
+      let headers = '';
+      const onData = chunk => {
+        headers += chunk.toString('latin1');
+        const headerEnd = headers.indexOf('\r\n\r\n');
+        if (headerEnd < 0) return;
+        socket.off('data', onData);
+        socket.resume();
+        const requestLine = headers.slice(0, headers.indexOf('\r\n'));
+        if (requestLine.startsWith('GET /api/info ')) {
+          const body = JSON.stringify({ version: '2.5.0', pid: process.pid });
+          socket.end(
+            'HTTP/1.1 200 OK\r\n' +
+            'Content-Type: application/json\r\n' +
+            `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+            'Connection: close\r\n\r\n' +
+            body,
+          );
+          return;
+        }
+        if (requestLine.startsWith('POST /api/session/ses_early_409/prompt ')) {
+          const body = JSON.stringify({ error: { code: 'session_busy', message: 'Session is busy' } });
+          socket.end(
+            'HTTP/1.1 409 Conflict\r\n' +
+            'Content-Type: application/json\r\n' +
+            `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+            'Connection: close\r\n\r\n' +
+            body,
+          );
+          return;
+        }
+        socket.end('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      };
+      socket.on('data', onData);
+    });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => { server.off('error', reject); resolve(); });
+    });
+    t.after(async () => {
+      for (const s of sockets) s.destroy();
+      if (server.listening) await new Promise(resolve => server.close(resolve));
+    });
+
+    const largeText = 'x'.repeat(2 * 1024 * 1024);
+    await assert.rejects(
+      sendOpenCodePrompt({
+        sessionId: 'ses_early_409',
+        messageId: 'msg-early-409-real',
+        text: largeText,
+        opencode: { url: `http://127.0.0.1:${server.address().port}` },
+      }),
+      err => err.reason === 'target_busy' && err.deliveryUnknown === false,
+      'early 409 + Connection: close against large POST must classify as target_busy, not delivery_unconfirmed',
+    );
+  }
+
+  // 2. Deterministic EPIPE / ECONNRESET during active 409, active 200, and truncated 409 response streams.
+  {
+    const sessionId = 'ses_early_epipe';
+    let mode;
+    const mock = t.mock.method(http, 'request', (options, onResponse) => {
+      const req = new EventEmitter();
+      req.destroy = () => {};
+      req.end = payload => {
+        const socket = { remoteAddress: '127.0.0.1' };
+        req.emit('socket', socket);
+        if (options.path === '/api/info') {
+          onResponse(Object.assign(Readable.from([JSON.stringify({ version: '2.5.0', pid: process.pid })]), {
+            socket, complete: true, statusCode: 200,
+          }));
+          return;
+        }
+        const res = new EventEmitter();
+        res.socket = socket;
+        res.complete = false;
+        res.destroy = () => {};
+        res.statusCode = mode.status;
+        onResponse(res);
+        // Simulate write-side EPIPE / ECONNRESET arriving while response body is still being read.
+        queueMicrotask(() => {
+          req.emit('error', Object.assign(new Error(`write ${mode.errCode}`), { code: mode.errCode }));
+          queueMicrotask(() => {
+            if (mode.truncated) {
+              res.emit('data', Buffer.from('{"error":'));
+              res.emit('close');
+            } else {
+              const body = mode.status === 200
+                ? JSON.stringify({ data: { id: JSON.parse(payload).id, sessionID: sessionId } })
+                : JSON.stringify({ error: { code: 'session_busy', message: 'Busy' } });
+              res.emit('data', Buffer.from(body));
+              res.complete = true;
+              res.emit('end');
+            }
+          });
+        });
+      };
+      return req;
+    });
+    try {
+      const opencode = { url: 'http://127.0.0.1:4199' };
+      for (const errCode of ['EPIPE', 'ECONNRESET']) {
+        mode = { status: 409, errCode, truncated: false };
+        await assert.rejects(
+          sendOpenCodePrompt({ sessionId, messageId: `msg-409-${errCode}`, text: 'hello', opencode }),
+          err => err.reason === 'target_busy' && err.deliveryUnknown === false,
+          `409 with write ${errCode} must still read complete 409 body`,
+        );
+
+        mode = { status: 200, errCode, truncated: false };
+        const ack = await sendOpenCodePrompt({ sessionId, messageId: `msg-200-${errCode}`, text: 'hello', opencode });
+        assert.equal(ack.status, 'queued');
+        assert.equal(ack.acknowledged, true);
+      }
+
+      // Genuinely truncated 409 after ECONNRESET must still fail as delivery_unconfirmed.
+      mode = { status: 409, errCode: 'ECONNRESET', truncated: true };
+      await assert.rejects(
+        sendOpenCodePrompt({ sessionId, messageId: 'msg-trunc-409', text: 'hello', opencode }),
+        err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true,
+      );
+    } finally {
+      mock.mock.restore();
+    }
+  }
 });

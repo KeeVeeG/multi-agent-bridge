@@ -3,7 +3,7 @@ import https from 'node:https';
 import path from 'node:path';
 import timers from 'node:timers/promises';
 import { constants, randomUUID } from 'node:crypto';
-import { beforeWrite, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
+import { beforeWrite, CallDeadlineError, remainingMs, stopError, throwIfStopped } from '../../call-time.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../../node-debug.mjs';
 import { ensureStateDirectory, resolveStateDirectory } from '../../state-directory.mjs';
 import { readBoundedJson, replaceTextSync } from '../../state-files.mjs';
@@ -216,6 +216,7 @@ async function yieldPrevious(dir, endpoint, window, key) {
 }
 
 function reply(res, status) {
+  if (res.destroyed || res.writableEnded) return;
   res.writeHead(status, { 'Content-Length': 0, Connection: 'close' });
   res.end();
 }
@@ -359,9 +360,9 @@ export function createClaudeModInbox(stateDir, endpoint) {
       });
       req.on('end', () => {
         if (closed || res.destroyed || !queue.has(slot)) return;
-        if (size !== length) return reply(res, 400);
+        if (size !== length) { remove(slot); return reply(res, 400); }
         try { slot.text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size)); }
-        catch { return reply(res, 400); }
+        catch { remove(slot); return reply(res, 400); }
         if (queuedReceipt) reply(res, 202);
         slot.wake?.();
         offer();
@@ -486,9 +487,18 @@ export async function sendToClaudeMod({ stateDir, endpoint, message, from, signa
     const failConnection = () => failure('Could not authenticate the selected Claude mod inbox.', 'target_unverified');
     const abort = () => finish(writing ? uncertain() : stopError(signal));
     // An authenticated sender still without its 100 Continue is waiting behind earlier deliveries.
-    const timer = setTimeout(() => finish(writing ? uncertain() : authenticated && !verifying
-      ? failure('The Claude mod is still handling earlier bridge deliveries. Nothing was sent.', 'target_busy') : failConnection()),
-    Math.min(timeoutMs, remainingMs(signal)));
+    const timer = setTimeout(() => {
+      if (!writing && (signal?.aborted || remainingMs(signal) <= 0)) {
+        return finish(signal?.aborted ? stopError(signal) : new CallDeadlineError(signal));
+      }
+      finish(
+        writing ? uncertain()
+        : authenticated && verifying ? failure('Could not verify the selected Claude conversation before sending. Nothing was sent.', 'target_unverified')
+        : authenticated ? failure('The Claude mod is still handling earlier bridge deliveries. Nothing was sent.', 'target_busy')
+        : failConnection(),
+      );
+    }, Math.max(0, Math.min(timeoutMs, remainingMs(signal))));
+    timer.unref?.();
     req.on('socket', socket => socket.once('secureConnect', () => { authenticated = true; }));
     function finish(error, value) {
       if (finished) return;

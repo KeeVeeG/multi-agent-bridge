@@ -6,13 +6,15 @@ import path from 'node:path';
 import test from 'node:test';
 import { getBridgeConversation, listAllBridgeContacts } from '../lib/bridge-history.mjs';
 import { decodePanelCursor, encodePanelCursor, executeBridgeTool, MAX_PANEL_CURSOR_LENGTH, PANEL_CATALOG } from '../lib/bridge-service.mjs';
-import { startCall } from '../lib/call-time.mjs';
+import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
 import { diagSpan, readDiagnosticEvents, resetDiagnosticsCache } from '../lib/diagnostics.mjs';
 import { readManualRecords } from '../lib/manual-service.mjs';
 import { failure } from '../lib/outcome.mjs';
 import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
+import { OPENCODE_META_KEY } from '../lib/providers/opencode/caller.mjs';
 import { deterministicPromptId } from '../lib/providers/opencode/client.mjs';
 import { createSession, finishMessage, recordMessage } from '../lib/store.mjs';
+import { performance } from 'node:perf_hooks';
 import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
 
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -1006,35 +1008,281 @@ test('runCoalescedPanelScan isolates differing env/adapters and isolates Caller 
   );
 });
 
-test('R5-P1-1: joined bridge_panel waiter retries cleanly when Waiter 1 deadline expires during Claude verifiedClaudeSessions', async t => {
+test('R5-P1-1: joined bridge_panel waiter succeeds without poisoning when Waiter 1 deadline expires during Claude verifiedClaudeSessions', async t => {
   const f = await setupUnifiedPanelFixture(t, { withClaude: true });
   let probeCalls = 0;
   let firstStartedResolve;
+  let releaseProbe;
+  let probeAborted = false;
   const firstStarted = new Promise(resolve => { firstStartedResolve = resolve; });
   const procStart = process.platform === 'win32' ? '133700000000000000' : 'Thu Oct  8 02:03:05 2026';
   const sharedCtx = {
     ...f.context,
     processProbe: (_pid, { signal } = {}) => {
       probeCalls++;
-      if (probeCalls === 1) {
-        firstStartedResolve();
-        return new Promise((_resolve, reject) => {
-          const onAbort = () => reject(signal.reason ?? new Error('aborted'));
-          if (signal?.aborted) onAbort();
-          else signal?.addEventListener('abort', onAbort, { once: true });
-        });
-      }
-      return Promise.resolve({ start: procStart });
+      firstStartedResolve?.();
+      return new Promise((resolve, reject) => {
+        releaseProbe = () => resolve({ start: procStart });
+        const onAbort = () => {
+          probeAborted = true;
+          reject(signal.reason ?? new Error('aborted'));
+        };
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener('abort', onAbort, { once: true });
+      });
     },
   };
-  const shortCall = startCall({ deadlineMs: 250 });
+  const shortCall = startCall({ deadlineMs: 5_000 });
   t.after(() => shortCall.dispose());
   const p1 = executeBridgeTool('bridge_panel', {}, { ...sharedCtx, signal: shortCall.signal });
   await firstStarted;
   const p2 = executeBridgeTool('bridge_panel', {}, sharedCtx);
+  await new Promise(resolve => setImmediate(resolve));
+  shortCall.cancel(new CallDeadlineError(shortCall.signal));
 
   await assert.rejects(p1, err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline');
+  assert.equal(probeAborted, false, 'short-deadline waiter 1 must not abort upstream probe while waiter 2 is waiting');
+  releaseProbe();
   const r2 = await p2;
   assert.equal(r2.sessions.some(s => s.app === 'claude' && s.session_id === f.claudeSessionId && s.live), true);
-  assert.equal(probeCalls, 2);
+  assert.equal(probeCalls, 1, 'waiter 2 finishes on the single shared probe without a redundant scan');
+});
+
+test('R7-1: runCoalescedPanelScan handles structuredClone throws and synchronous retry throws without UnhandledPromiseRejection or hanging', async t => {
+  const unhandled = [];
+  const onUnhandled = err => unhandled.push(err);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+
+  // 1. structuredClone throw rejects the caller cleanly without emitting unhandledRejection.
+  {
+    const f = await setupUnifiedPanelFixture(t, { withClaude: true });
+    const origClone = globalThis.structuredClone;
+    let cloneCalls = 0;
+    t.mock.method(globalThis, 'structuredClone', value => {
+      if (++cloneCalls === 1) throw new DOMException('Simulated clone failure', 'DataCloneError');
+      return origClone(value);
+    });
+    await assert.rejects(
+      executeBridgeTool('bridge_panel', {}, f.context),
+      err => err.name === 'DataCloneError',
+    );
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(unhandled.length, 0, 'structuredClone failure must not trigger unhandledRejection');
+  }
+
+  // 2. Synchronous throw inside retry path (waiter 2 signal expires right before recursive runCoalescedPanelScan) rejects cleanly without hanging or unhandledRejection.
+  {
+    const f = await setupUnifiedPanelFixture(t, { withClaude: false });
+    const origNow = performance.now.bind(performance);
+    let offset = 0;
+    let armed = false;
+    let nowCallsAfterReject = 0;
+    t.mock.method(performance, 'now', () => {
+      if (armed) {
+        nowCallsAfterReject++;
+        // Call 1 (throwIfStopped in error handler): still before call2 deadline (90s)
+        // Call 2 (remainingMs(upstream) in error handler): past upstream deadline (55s)
+        // Call 3+ (throwIfStopped inside recursive runCoalescedPanelScan): past call2 deadline (90s) -> throws synchronously!
+        if (nowCallsAfterReject >= 3) return origNow() + 130_000;
+      }
+      return origNow() + offset;
+    });
+
+    let startedResolve;
+    const started = new Promise(resolve => { startedResolve = resolve; });
+    let rejectUpstream;
+    const gateAntigravity = {
+      async list({ signal }) {
+        startedResolve?.();
+        return new Promise((_resolve, reject) => {
+          rejectUpstream = () => {
+            offset = 60_000; // Upstream (55s) is expired, while waiter 2 (90s) still has 30s left on entry to error handler.
+            armed = true;
+            reject(new CallDeadlineError(signal));
+          };
+        });
+      },
+    };
+    const ctx = { ...f.context, antigravity: gateAntigravity };
+    const call1 = startCall({ deadlineMs: 55_000 });
+    const call2 = startCall({ deadlineMs: 90_000 });
+    t.after(() => { call1.dispose(); call2.dispose(); });
+
+    const p1 = executeBridgeTool('bridge_panel', {}, { ...ctx, signal: call1.signal });
+    await started;
+    const p2 = executeBridgeTool('bridge_panel', {}, { ...ctx, signal: call2.signal });
+    await new Promise(resolve => setImmediate(resolve));
+
+    rejectUpstream();
+    await assert.rejects(p1, { code: 'BRIDGE_DEADLINE' });
+    await assert.rejects(p2, { code: 'BRIDGE_DEADLINE' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(unhandled.length, 0, 'synchronous throw in coalesced retry must not trigger unhandledRejection');
+  }
+});
+
+test('R7-2: panelScanKey isolates NODE_DEBUG/NODE_DEBUG_NATIVE, absent vs empty env values, and process.env identity', async t => {
+  const fixture = await nativeFixture(t);
+  const owner = `codex-panel-key-${crypto.randomUUID()}`;
+  const regDir = path.join(fixture.root, 'reg');
+  const claudeDir = path.join(fixture.root, 'claude');
+  fs.mkdirSync(regDir, { recursive: true });
+  fs.mkdirSync(path.join(claudeDir, 'projects'), { recursive: true });
+  const pipePath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\panel-key-${crypto.randomUUID()}`
+    : path.join(fixture.root, 'panel-key.sock');
+
+  const runConcurrentPair = async (ctxA, ctxB) => {
+    let calls = 0;
+    const releases = [];
+    const started = [];
+    const adapter = {
+      async list() {
+        const idx = ++calls;
+        let rel;
+        const gate = new Promise(resolve => { rel = resolve; });
+        releases.push(rel);
+        started.shift()?.();
+        await gate;
+        return {
+          conversations: [{ conversation_id: `ag-key-${idx}`, title: `Key ${idx}`, status: 'idle', updated_at: '2026-12-28T10:00:00Z' }],
+          warnings: [],
+        };
+      },
+    };
+    const waitStart = () => new Promise(resolve => started.push(resolve));
+    const w1 = waitStart();
+    const p1 = executeBridgeTool('bridge_panel', {}, { ...ctxA, antigravity: adapter });
+    await w1;
+    const w2 = waitStart();
+    const p2 = executeBridgeTool('bridge_panel', {}, { ...ctxB, antigravity: adapter });
+    await w2;
+    assert.equal(calls, 2);
+    for (const rel of releases) rel();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.notEqual(r1.sessions[0].session_id, r2.sessions[0].session_id);
+  };
+
+  const baseEnv = {
+    CODEX_APP_TOOLS_PIPE_PATH: pipePath,
+    CLAUDE_CONFIG_DIR: claudeDir,
+    MULTI_AGENT_BRIDGE_DAEMON: 'off',
+  };
+  const baseCtx = env => ({
+    stateDir: fixture.stateDir,
+    registryDir: regDir,
+    metadata: { 'x-codex-turn-metadata': { thread_id: owner } },
+    env,
+  });
+
+  // 1. NODE_DEBUG and NODE_DEBUG_NATIVE differences never coalesce.
+  await runConcurrentPair(baseCtx({ ...baseEnv }), baseCtx({ ...baseEnv, NODE_DEBUG: 'http' }));
+  await runConcurrentPair(baseCtx({ ...baseEnv }), baseCtx({ ...baseEnv, NODE_DEBUG_NATIVE: '1' }));
+
+  // 2. Absent env key vs explicit empty string '' never coalesce.
+  await runConcurrentPair(baseCtx({ ...baseEnv }), baseCtx({ ...baseEnv, USERPROFILE: '' }));
+  await runConcurrentPair(baseCtx({ ...baseEnv }), baseCtx({ ...baseEnv, HOME: '' }));
+
+  // 3. config.env === process.env vs shallow copy { ...process.env } never coalesce.
+  const envKeys = ['CODEX_APP_TOOLS_PIPE_PATH', 'CLAUDE_CONFIG_DIR', 'MULTI_AGENT_BRIDGE_DAEMON'];
+  const savedEnv = Object.fromEntries(envKeys.map(k => [k, process.env[k]]));
+  t.after(() => {
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  });
+  Object.assign(process.env, baseEnv);
+  await runConcurrentPair(
+    { stateDir: fixture.stateDir, registryDir: regDir, metadata: { 'x-codex-turn-metadata': { thread_id: owner } } },
+    { stateDir: fixture.stateDir, registryDir: regDir, metadata: { 'x-codex-turn-metadata': { thread_id: owner } }, env: { ...process.env } },
+  );
+});
+
+test('R7-3: list_conversations propagates every OpenCode caller error and matches win32 MULTI_AGENT_BRIDGE_CLIENT case-insensitively', async t => {
+  const fixture = await nativeFixture(t);
+  let lists = 0;
+  const opencode = {
+    async list() { lists++; return { conversations: [], warnings: [] }; },
+    async get() { return null; },
+  };
+
+  // 1. Spoofed OpenCode caller metadata without opencodeClient or MULTI_AGENT_BRIDGE_CLIENT must reject (never swallowed!).
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'opencode' }, {
+      stateDir: fixture.stateDir,
+      env: {},
+      metadata: { [OPENCODE_META_KEY]: 'ses_spoof_caller' },
+      opencode,
+    }),
+    { reason: 'caller_invalid' },
+  );
+
+  // 2. Malformed OpenCode caller metadata without explicit client also propagates caller_invalid.
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'opencode' }, {
+      stateDir: fixture.stateDir,
+      env: {},
+      metadata: { [OPENCODE_META_KEY]: 'not-a-valid-session-id' },
+      opencode,
+    }),
+    { reason: 'caller_invalid' },
+  );
+
+  // 3. Lowercase multi_agent_bridge_client on win32 is recognized by isExplicitClient even with inherited CLAUDE_CODE_MESSAGING_SOCKET.
+  await assert.rejects(
+    executeBridgeTool('list_conversations', { app: 'opencode' }, {
+      platform: 'win32',
+      stateDir: fixture.stateDir,
+      env: {
+        CLAUDE_CODE_MESSAGING_SOCKET: 'stale-parent-socket',
+        multi_agent_bridge_client: 'opencode',
+      },
+      metadata: { [OPENCODE_META_KEY]: 'ses_missing_on_server' },
+      opencode,
+    }),
+    { reason: 'caller_invalid' },
+  );
+  assert.equal(lists, 0, 'provider.list must never run when OpenCode caller verification fails');
+});
+
+test('R7-4: replay() on recorded id_conflict gives inspect-only advice without telling the caller to use retry_failed', async t => {
+  const agConvs = new Map([
+    ['ag-replay-1', { conversation_id: 'ag-replay-1', title: 'AG Replay', status: 'idle' }],
+  ]);
+  const f = await setupUnifiedPanelFixture(t, { withClaude: false, antigravityConversations: agConvs });
+  const ownerLedger = createSession({ stateDir: f.stateDir, threadId: f.owner, cwd: f.cwd });
+  const route = { from: { kind: 'codex', id: f.owner }, to: { kind: 'antigravity', id: 'ag-replay-1' } };
+  const messageId = 'conflict-replay-id';
+  const text = 'Recorded id_conflict text';
+  recordMessage(ownerLedger, { id: messageId, direction: 'to_antigravity', route, message: text });
+  finishMessage(ownerLedger, messageId, { status: 'failed', route, reason: 'id_conflict', error: 'Prior id_conflict' });
+
+  for (const retry_failed of [false, true]) {
+    await assert.rejects(
+      executeBridgeTool('send', {
+        app: 'antigravity',
+        target_id: 'ag-replay-1',
+        message: text,
+        message_id: messageId,
+        ...(retry_failed ? { retry_failed: true } : {}),
+      }, f.context),
+      err => {
+        assert.equal(err.reason, 'id_conflict');
+        assert.deepEqual(err.outcome, {
+          delivered: false,
+          retry: 'inspect',
+          reason: 'id_conflict',
+          record: { message_id: messageId, status: 'failed' },
+        });
+        assert.match(err.message, /No new send was made\./);
+        assert.match(err.message, /list_deliveries/);
+        assert.match(err.message, /do not reuse this message_id/);
+        assert.doesNotMatch(err.message, /retry_failed/);
+        return true;
+      },
+    );
+  }
+  assert.equal(f.agSent.length, 0);
 });

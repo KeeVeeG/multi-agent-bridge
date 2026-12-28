@@ -142,35 +142,75 @@ async function resolveOwnStartAsync({ signal, remaining, settle = false }) {
     warmup.then(value => finish(value ?? ownStart ?? null));
   });
 }
-async function asyncStart(pid, { signal, until }) {
+async function asyncStart(pid, { signal, until, attempts } = {}) {
   if (!['win32', 'darwin'].includes(process.platform)) return null;
   try {
-    const value = await inquire(a => readProcessStart(pid, { signal: a.signal }), { signal, until });
+    const value = await inquire(
+      a => readProcessStart(pid, { signal: a.signal }),
+      { signal, until, ...(attempts ? { attempts } : {}) },
+    );
     return parseProcessStart(value);
   } catch { throwIfStopped(signal); return null; } // An inconclusive query never authorizes takeover.
 }
 
 // Keep one OS query in flight while the same owner holds the lock. A handoff
 // or an unreadable snapshot ends the wait, never proving that the owner died.
-async function probeWhileHeld(file, owner, { signal, remaining, probe }) {
+async function probeWhileHeld(file, owner, { signal, remaining, probe }, state) {
   const key = ownerIdentityKey(owner);
   const controller = new AbortController();
   let timer;
+  let finished = false;
+  let finishChanged;
+  const onSignalAbort = () => {
+    controller.abort(signal.reason);
+    finishChanged?.('stopped');
+  };
   const changed = new Promise(resolve => {
-    timer = setInterval(() => {
-      try {
-        if (!signal?.aborted && remaining() > 0 && processAlive(owner.pid) && ownerIdentityKey(readOwner(file)) === key) return;
-      } catch { /* Let the acquisition loop retry or report the read error. */ }
+    finishChanged = reason => {
+      if (finished) return;
+      finished = true;
+      if (state) state.reason = reason;
       resolve(null);
+    };
+    if (signal?.aborted) { finishChanged('stopped'); return; }
+    signal?.addEventListener('abort', onSignalAbort, { once: true });
+    timer = setInterval(() => {
+      if (signal?.aborted || remaining() <= 0) { finishChanged('stopped'); return; }
+      if (!processAlive(owner.pid)) { finishChanged('dead'); return; }
+      try {
+        if (ownerIdentityKey(readOwner(file)) === key) return;
+        finishChanged('owner_changed');
+      } catch (error) {
+        finishChanged(error?.code === 'ENOENT' ? 'enoent' : 'read_error');
+      }
     }, 15);
   });
+  if (finished) {
+    clearInterval(timer);
+    signal?.removeEventListener('abort', onSignalAbort);
+    return null;
+  }
+  const query = Promise.resolve()
+    .then(() => (probe ? probe(owner.pid, remaining())
+      : asyncStart(owner.pid, { signal: controller.signal, until: mono() + remaining(), attempts: 1 })))
+    .then(result => {
+      if (!finished) {
+        finished = true;
+        if (state) state.reason = 'probed';
+      }
+      return result;
+    });
+  query.catch(() => {});
   try {
-    const query = probe ? probe(owner.pid, remaining())
-      : asyncStart(owner.pid, { signal: controller.signal, until: mono() + remaining() });
     return await Promise.race([query, changed]);
   } finally {
     clearInterval(timer);
-    controller.abort();
+    signal?.removeEventListener('abort', onSignalAbort);
+    // On Windows, aborting an active WindowsProcessHelper query kills the singleton PowerShell
+    // process. Only abort on non-Windows or when the caller's signal aborted.
+    if (process.platform !== 'win32' || signal?.aborted) {
+      controller.abort(signal?.reason);
+    }
   }
 }
 
@@ -281,17 +321,21 @@ function* alive(owner, io) {
     const actual = (io.useOwnStartCache && owner.pid === process.pid && validDate(ownStart))
       ? ownStart
       : yield io.start(owner.pid);
-    return !validDate(actual) || actual === owner.procStartUtc;
+    if (!validDate(actual)) return true;
+    const matched = actual === owner.procStartUtc;
+    if (matched) io.onVerified?.();
+    return matched;
   }
   if (process.platform === 'win32' && (isFt(owner.procStartFt) || Number.isSafeInteger(owner.procStartMs))) {
     const actual = (io.useOwnStartCache && owner.pid === process.pid && isFt(ownStart))
       ? ownStart
       : yield io.start(owner.pid);
     if (!isFt(actual)) return true;
-    if (isFt(owner.procStartFt)) return actual === owner.procStartFt;
-    // Old writers used a wall-derived process origin, not the OS token. Preserve their tolerance;
-    // the creation date of a lock is not proof of death across a clock adjustment.
-    return Math.abs(winMs(actual) - owner.procStartMs) <= 5000;
+    const matched = isFt(owner.procStartFt)
+      ? actual === owner.procStartFt
+      : Math.abs(winMs(actual) - owner.procStartMs) <= 5000;
+    if (matched) io.onVerified?.();
+    return matched;
   }
   return true;
 }
@@ -362,12 +406,15 @@ function* transaction(directory, callback, io) {
     } else if (!sharing(e) || io.now() >= io.until) throw e;
     throwIfStopped(io.signal); yield io.pause(15, true);
   };
+  const prepareDirectory = () => {
+    ensureStateDirectory(directory);
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw failure('The lock location must be a real local directory. Check the configured state directory.', 'state_unavailable');
+    }
+  };
   throwIfStopped(io.signal);
-  ensureStateDirectory(directory);
-  const stat = fs.lstatSync(directory);
-  if (!stat.isDirectory() || stat.isSymbolicLink()) {
-    throw failure('The lock location must be a real local directory. Check the configured state directory.', 'state_unavailable');
-  }
+  prepareDirectory();
   const lock = path.join(directory, 'state.lock'), guard = path.join(directory, 'state.lock.recovery');
   for (const file of [lock, guard]) if (pendingRelease.has(file)) try { clean(file, pendingRelease.get(file)); } catch {}
   const token = randomUUID();
@@ -380,6 +427,7 @@ function* transaction(directory, callback, io) {
   let contended = false;
   let waitingForOwner = false;
   let tookOverStale = false;
+  let enoentRetries = 0;
   const acquireStartedAt = io.now();
   for (;;) {
     if (tried) check();
@@ -390,6 +438,13 @@ function* transaction(directory, callback, io) {
     if (!waitingForOwner) {
       try { publish(lock, owner); break; } catch (e) {
         contended = true;
+        if (e.code === 'ENOENT') {
+          check();
+          prepareDirectory();
+          if (enoentRetries++ > 0) yield io.pause(15, true);
+          continue;
+        }
+        enoentRetries = 0;
         if (e.code !== 'EEXIST') { yield* retry(e); continue; }
         waitingForOwner = true;
       }
@@ -397,7 +452,7 @@ function* transaction(directory, callback, io) {
     check();
     let other;
     try { other = readOwner(lock); lockIncompleteUntil = undefined; } catch (e) {
-      if (e.code === 'ENOENT') { lockIncompleteUntil = undefined; waitingForOwner = false; continue; }
+      if (e.code === 'ENOENT') { lockIncompleteUntil = undefined; waitingForOwner = false; verifiedLive = undefined; continue; }
       yield* retry(e, 'lock'); continue;
     }
     if (typeof other.token === 'string' && pendingRelease.get(lock) === other.token) {
@@ -413,14 +468,28 @@ function* transaction(directory, callback, io) {
     if (otherKey && verifiedLive && verifiedLive.key === otherKey && io.now() < verifiedLive.nextProbeAt && processAlive(other.pid)) {
       yield io.pause(15, true); continue;
     }
-    const evidence = otherKey && io.probeWhileHeld ? { start: () => io.probeWhileHeld(lock, other) } : io;
+    let verified = false;
+    const probeState = { reason: null };
+    const evidence = otherKey && io.probeWhileHeld
+      ? { start: () => io.probeWhileHeld(lock, other, probeState), onVerified: () => { verified = true; } }
+      : { ...io, onVerified: () => { verified = true; } };
     if (yield* alive(other, evidence)) {
-      if (otherKey) verifiedLive = { key: otherKey, nextProbeAt: io.now() + FOREIGN_PROBE_INTERVAL_MS };
+      if (otherKey && verified) verifiedLive = { key: otherKey, nextProbeAt: io.now() + FOREIGN_PROBE_INTERVAL_MS };
+      if (probeState.reason === 'enoent') { waitingForOwner = false; verifiedLive = undefined; continue; }
+      if (probeState.reason === 'owner_changed' || probeState.reason === 'dead' || probeState.reason === 'stopped') continue;
       yield io.pause(15, true); continue;
     }
     verifiedLive = undefined;
     check();
     try { publish(guard, owner); } catch (e) {
+      if (e.code === 'ENOENT') {
+        check();
+        prepareDirectory();
+        waitingForOwner = false;
+        if (enoentRetries++ > 0) yield io.pause(15, true);
+        continue;
+      }
+      enoentRetries = 0;
       if (e.code !== 'EEXIST') { yield* retry(e, 'guard'); continue; }
       let guardian;
       try { guardian = readOwner(guard); guardIncompleteUntil = undefined; } catch (e) { if (e.code === 'ENOENT') { guardIncompleteUntil = undefined; continue; } yield* retry(e, 'guard'); continue; }
@@ -490,7 +559,7 @@ function policy(async, { signal, now = mono, waitMs = 5000, probe, stateDir, set
         ? () => resolveOwnStartAsync({ signal, remaining: remaining(), settle })
         : () => resolveOwnStartSync(remaining()),
     start: probe ?? (async ? (pid, maxMs = Infinity) => asyncStart(pid, { signal, until: mono() + Math.max(0, Math.min(maxMs, remaining())) }) : pid => syncStart(pid, remaining())),
-    probeWhileHeld: async ? (file, owner) => probeWhileHeld(file, owner, { signal, remaining, probe }) : null,
+    probeWhileHeld: async ? (file, owner, state) => probeWhileHeld(file, owner, { signal, remaining, probe }, state) : null,
     pause: async ? (ms, cancellable) => delay(ms, undefined, { signal: cancellable ? signal : undefined }).catch(error => { if (cancellable) throwIfStopped(signal); throw error; })
       : ms => Atomics.wait(sleep, 0, 0, ms),
   };

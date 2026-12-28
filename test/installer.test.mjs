@@ -950,3 +950,292 @@ test('R5 P2-2: primary backup pruning uses removeVerifiedTree and preserves conc
     );
   }
 });
+
+test('R7 Item 2 & Item 8: resolveInstallEnv validates inherited SSH host, uses last-key case-insensitive env lookup, trims/validates path vars, and rejects non-.exe Codex bin on Windows', async t => {
+  // 1. Inherited invalid empty MULTI_AGENT_BRIDGE_SSH_HOST from sourceConfig is rejected in resolveInstallEnv.
+  {
+    const { homeDir } = fixture(t);
+    const customSource = path.join(homeDir, 'custom-source');
+    const sourceMcp = JSON.parse(fs.readFileSync(path.join(root, 'mcp.json'), 'utf8'));
+    for (const rel of ['plugin.json', 'mcp.json', 'package.json', '.codex-plugin/plugin.json', '.claude-plugin/plugin.json', ...RUNTIME_FILES.filter(f => !['config/plugin-source.json', 'config/mcp-source.json'].includes(f))]) {
+      const src = path.join(root, rel);
+      if (!fs.existsSync(src)) continue;
+      const dst = path.join(customSource, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(src, dst);
+    }
+    sourceMcp.mcpServers[PLUGIN_NAME].env = { MULTI_AGENT_BRIDGE_SSH_HOST: '' };
+    fs.writeFileSync(path.join(customSource, 'mcp.json'), JSON.stringify(sourceMcp, null, 2) + '\n');
+    assert.throws(
+      () => prepareInstallation({ sourceRoot: customSource, homeDir: path.join(homeDir, 'profile'), env: {}, codex: false, claude: true, log() {} }),
+      /SSH host alias/,
+    );
+
+    // Valid inherited alias is preserved.
+    sourceMcp.mcpServers[PLUGIN_NAME].env = { MULTI_AGENT_BRIDGE_SSH_HOST: 'inherited-box' };
+    fs.writeFileSync(path.join(customSource, 'mcp.json'), JSON.stringify(sourceMcp, null, 2) + '\n');
+    const okPrepared = prepareInstallation({ sourceRoot: customSource, homeDir: path.join(homeDir, 'profile-ok'), env: {}, codex: false, claude: true, log() {} });
+    assert.equal(stagedServer(okPrepared.destination, '.codex-plugin').env.MULTI_AGENT_BRIDGE_SSH_HOST, 'inherited-box');
+  }
+
+  // 2. Trim and validate CLAUDE_CONFIG_DIR, CODEX_HOME, MULTI_AGENT_BRIDGE_REGISTRY_DIR, and XDG_CONFIG_HOME.
+  {
+    const { homeDir } = fixture(t);
+    const customClaude = path.join(homeDir, 'trimmed-claude');
+    const customCodex = path.join(homeDir, 'trimmed-codex');
+    const customRegistry = path.join(homeDir, 'trimmed-registry');
+    const prepared = prepareInstallation({
+      sourceRoot: root,
+      homeDir,
+      codex: false,
+      claude: true,
+      env: {
+        CLAUDE_CONFIG_DIR: `  ${customClaude}  `,
+        CODEX_HOME: `\t${customCodex}\t`,
+        MULTI_AGENT_BRIDGE_REGISTRY_DIR: ` ${customRegistry} `,
+        XDG_CONFIG_HOME: '   ',
+      },
+      log() {},
+    });
+    const pinned = stagedServer(prepared.destination, '.codex-plugin').env;
+    assert.equal(pinned.CLAUDE_CONFIG_DIR, path.resolve(customClaude));
+    assert.equal(pinned.CODEX_HOME, path.resolve(customCodex));
+    assert.equal(pinned.MULTI_AGENT_BRIDGE_REGISTRY_DIR, path.resolve(customRegistry));
+
+    // Whitespace-only values are ignored (not pinned).
+    const { homeDir: wsHome } = fixture(t);
+    const wsPrepared = prepareInstallation({
+      sourceRoot: root,
+      homeDir: wsHome,
+      codex: false,
+      claude: true,
+      env: {
+        CLAUDE_CONFIG_DIR: '   ',
+        CODEX_HOME: '\t ',
+        MULTI_AGENT_BRIDGE_REGISTRY_DIR: '  ',
+        XDG_CONFIG_HOME: '  ',
+      },
+      log() {},
+    });
+    const wsPinned = stagedServer(wsPrepared.destination, '.codex-plugin').env;
+    assert.equal(Object.hasOwn(wsPinned, 'CLAUDE_CONFIG_DIR'), false);
+    assert.equal(Object.hasOwn(wsPinned, 'CODEX_HOME'), false);
+    assert.equal(Object.hasOwn(wsPinned, 'MULTI_AGENT_BRIDGE_REGISTRY_DIR'), false);
+
+    // Control chars, UNC prefixes, and ${ template expansions fail closed before creating ~/plugins.
+    for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR', 'XDG_CONFIG_HOME']) {
+      for (const bad of ['\\\\attacker\\share\\dir', '//attacker/share/dir', '/tmp/${SECRET}', 'bad\npath', 'bad\rpath', 'bad\0path']) {
+        const { homeDir: badHome } = fixture(t);
+        await assert.rejects(
+          main(['--claude', '--prepare-only'], { homeDir: badHome, env: { [key]: bad }, log() {}, execute() { assert.fail('no cli'); } }),
+          new RegExp(`Invalid ${key}`),
+          `${key} must reject ${JSON.stringify(bad)}`,
+        );
+        assert.equal(fs.existsSync(path.join(badHome, 'plugins')), false);
+      }
+    }
+  }
+
+  // 3. Last-key case-insensitive env reads on Windows across resolveInstallEnv and grantClaudeSendPermission.
+  if (process.platform === 'win32') {
+    const { homeDir } = fixture(t);
+    const customClaude = path.join(homeDir, 'win-claude-lower');
+    const customCodex = path.join(homeDir, 'win-codex-lower');
+    const customReg = path.join(homeDir, 'win-reg-lower');
+    const env = {
+      MULTI_AGENT_BRIDGE_SSH_HOST: 'bad;cmd',
+      multi_agent_bridge_ssh_host: 'win-alias',
+      CLAUDE_CONFIG_DIR: '\\\\ignored-first\\share',
+      claude_config_dir: customClaude,
+      codex_home: customCodex,
+      multi_agent_bridge_registry_dir: customReg,
+      multi_agent_bridge_daemon: 'off',
+      multi_agent_bridge_antigravity_host: 'off',
+      multi_agent_bridge_opencode_url: 'http://127.0.0.1:4199',
+      multi_agent_bridge_opencode_username: 'winuser',
+      multi_agent_bridge_log: 'INFO',
+    };
+    const prepared = prepareInstallation({ sourceRoot: root, homeDir, codex: false, claude: true, env, log() {} });
+    const pinned = stagedServer(prepared.destination, '.codex-plugin').env;
+    assert.equal(pinned.MULTI_AGENT_BRIDGE_SSH_HOST, 'win-alias');
+    assert.equal(pinned.CLAUDE_CONFIG_DIR, path.resolve(customClaude));
+    assert.equal(pinned.CODEX_HOME, path.resolve(customCodex));
+    assert.equal(pinned.MULTI_AGENT_BRIDGE_REGISTRY_DIR, path.resolve(customReg));
+    assert.equal(pinned.MULTI_AGENT_BRIDGE_DAEMON, 'off');
+    assert.equal(pinned.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST, 'off');
+    assert.equal(pinned.MULTI_AGENT_BRIDGE_OPENCODE_URL, 'http://127.0.0.1:4199');
+    assert.equal(pinned.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME, 'winuser');
+    assert.equal(pinned.MULTI_AGENT_BRIDGE_LOG, 'info');
+
+    const granted = grantClaudeSendPermission({ homeDir, env });
+    assert.equal(granted.settingsPath, path.join(customClaude, 'settings.json'));
+    assert.equal(granted.added, true);
+  }
+
+  // 4. Reject non-.exe MULTI_AGENT_BRIDGE_CODEX_BIN on Windows in both resolveInstallEnv and run().
+  if (process.platform === 'win32') {
+    for (const badBin of ['C:\\bin\\codex.cmd', 'C:\\bin\\codex.bat', 'C:\\bin\\codex.js', 'C:\\bin\\codex']) {
+      const { homeDir } = fixture(t);
+      await assert.rejects(
+        main(['--codex', '--prepare-only'], { homeDir, env: { MULTI_AGENT_BRIDGE_CODEX_BIN: badBin }, log() {}, execute() { assert.fail('no cli'); } }),
+        /MULTI_AGENT_BRIDGE_CODEX_BIN must point to a native Codex \.exe, not a \.cmd\/\.bat shim or script\./,
+        `main must reject ${badBin}`,
+      );
+      assert.throws(
+        () => prepareInstallation({ sourceRoot: root, homeDir, codex: true, claude: false, env: { multi_agent_bridge_codex_bin: badBin }, log() {} }),
+        /MULTI_AGENT_BRIDGE_CODEX_BIN must point to a native Codex \.exe, not a \.cmd\/\.bat shim or script\./,
+      );
+      // Direct run() path via installApplications without custom execute.
+      const prepared = prepareInstallation({ sourceRoot: root, homeDir, codex: true, claude: false, env: {}, log() {} });
+      assert.throws(
+        () => installApplications(prepared, { homeDir, env: { MULTI_AGENT_BRIDGE_CODEX_BIN: badBin }, log() {} }),
+        /MULTI_AGENT_BRIDGE_CODEX_BIN must point to a native Codex \.exe, not a \.cmd\/\.bat shim or script\./,
+      );
+    }
+    // Native .exe (process.execPath) succeeds cleanly.
+    const { homeDir } = fixture(t);
+    const ok = prepareInstallation({ sourceRoot: root, homeDir, codex: true, claude: false, env: { MULTI_AGENT_BRIDGE_CODEX_BIN: process.execPath }, log() {} });
+    assert.equal(stagedServer(ok.destination, '.codex-plugin').env.MULTI_AGENT_BRIDGE_CODEX_BIN, process.execPath);
+  }
+});
+
+test('R7 Item 9: writeJsonAtomic retries transient sharing errors on linkSync/renameSync and re-verifies checkParent and expectedPrevious before each retry', t => {
+  // 1. Transient sharing errors on linkSync (first creation) and renameSync (backup + target replacement) succeed on retry.
+  {
+    const { homeDir } = fixture(t);
+    const target = path.join(homeDir, 'atomic-retry', 'config.json');
+    let linkFailures = 0;
+    const origLink = fs.linkSync;
+    fs.linkSync = (src, dst) => {
+      if (path.resolve(String(dst)) === path.resolve(target) && linkFailures < 2) {
+        linkFailures++;
+        throw Object.assign(new Error('transient link EBUSY'), { code: linkFailures === 1 ? 'EBUSY' : 'EPERM' });
+      }
+      return origLink(src, dst);
+    };
+    try {
+      const backup = writeJsonAtomic(target, { step: 1 }, { expectedPrevious: null, retryOptions: { enabled: true, timeoutMs: 1000 } });
+      assert.equal(backup, null);
+    } finally {
+      fs.linkSync = origLink;
+    }
+    assert.equal(linkFailures, 2);
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { step: 1 });
+
+    const beforeStep2 = fs.readFileSync(target, 'utf8');
+    let backupRenameFailures = 0;
+    let targetRenameFailures = 0;
+    const origRename = fs.renameSync;
+    fs.renameSync = (src, dst) => {
+      const resolvedDst = path.resolve(String(dst));
+      if (resolvedDst.endsWith('.previous') && backupRenameFailures < 1) {
+        backupRenameFailures++;
+        throw Object.assign(new Error('transient backup rename EACCES'), { code: 'EACCES' });
+      }
+      if (resolvedDst === path.resolve(target) && targetRenameFailures < 2) {
+        targetRenameFailures++;
+        throw Object.assign(new Error('transient target rename EBUSY'), { code: targetRenameFailures === 1 ? 'EBUSY' : 'EPERM' });
+      }
+      return origRename(src, dst);
+    };
+    let backup;
+    try {
+      backup = writeJsonAtomic(target, { step: 2 }, { expectedPrevious: beforeStep2, retryOptions: { enabled: true, timeoutMs: 1000 } });
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(backupRenameFailures, 1);
+    assert.equal(targetRenameFailures, 2);
+    assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')), { step: 2 });
+    assert.equal(fs.readFileSync(backup, 'utf8'), beforeStep2);
+  }
+
+  // 2. Concurrent modification between retry attempts is detected by re-running expectedPrevious check before retrying rename.
+  {
+    const { homeDir } = fixture(t);
+    const target = path.join(homeDir, 'atomic-race', 'config.json');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const initial = '{"v":1}\n';
+    const external = '{"v":"external-concurrent-edit"}\n';
+    fs.writeFileSync(target, initial);
+    const origRename = fs.renameSync;
+    let renameAttempts = 0;
+    fs.renameSync = (src, dst) => {
+      if (path.resolve(String(dst)) === path.resolve(target)) {
+        renameAttempts++;
+        if (renameAttempts === 1) {
+          fs.writeFileSync(target, external);
+          throw Object.assign(new Error('transient lock during concurrent edit'), { code: 'EBUSY' });
+        }
+      }
+      return origRename(src, dst);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { v: 2 }, { expectedPrevious: initial, label: 'test config', retryOptions: { enabled: true, timeoutMs: 1000 } }),
+        /changed before replacement/,
+      );
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(renameAttempts, 1, 'second rename attempt must be prevented after expectedPrevious mismatch');
+    assert.equal(fs.readFileSync(target, 'utf8'), external);
+  }
+
+  // 3. checkParent is re-run on each retry attempt before renaming.
+  {
+    const { homeDir } = fixture(t);
+    const target = path.join(homeDir, 'atomic-parent', 'config.json');
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const initial = '{"v":1}\n';
+    fs.writeFileSync(target, initial);
+    let parentSafe = true;
+    let checkParentCalls = 0;
+    let renameAttempts = 0;
+    const origRename = fs.renameSync;
+    fs.renameSync = (src, dst) => {
+      if (path.resolve(String(dst)) === path.resolve(target)) {
+        renameAttempts++;
+        if (renameAttempts === 1) {
+          parentSafe = false;
+          throw Object.assign(new Error('transient lock before parent became unsafe'), { code: 'EPERM' });
+        }
+      }
+      return origRename(src, dst);
+    };
+    try {
+      assert.throws(
+        () => writeJsonAtomic(target, { v: 2 }, {
+          expectedPrevious: initial,
+          checkParent() {
+            checkParentCalls++;
+            if (!parentSafe) throw new Error('parent became symlink during retry');
+          },
+          retryOptions: { enabled: true, timeoutMs: 1000 },
+        }),
+        /parent became symlink during retry/,
+      );
+    } finally {
+      fs.renameSync = origRename;
+    }
+    assert.equal(renameAttempts, 1, 'second rename must not execute once checkParent fails');
+    assert.ok(checkParentCalls >= 4);
+    assert.equal(fs.readFileSync(target, 'utf8'), initial);
+  }
+});
+
+test('R7 Item 1: primary stage and backup files enforce private POSIX permissions (no group/other bits)', { skip: process.platform === 'win32' }, async t => {
+  const { homeDir } = fixture(t);
+  await main(['--claude', '--prepare-only'], installationOptions(homeDir));
+  const second = await main(['--claude', '--prepare-only'], installationOptions(homeDir));
+  const walkAndAssertPrivate = dir => {
+    assert.equal(fs.statSync(dir).mode & 0o077, 0, `expected private mode on dir ${dir}`);
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walkAndAssertPrivate(full);
+      else assert.equal(fs.statSync(full).mode & 0o077, 0, `expected private mode on file ${full}`);
+    }
+  };
+  walkAndAssertPrivate(second.destination);
+  walkAndAssertPrivate(second.backupDirectory);
+});

@@ -6,7 +6,8 @@ import { Worker } from 'node:worker_threads';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { createSession, ledgerAt, lookupMessage, recordMessage, getMessages, readSession, finishMessage, updateSession, withStateLockAsync, interruptedSend } from '../lib/store.mjs';
+import { createSession, ledgerAt, lookupMessage, recordMessage, getMessages, readSession, finishMessage, updateSession, withStateLock, withStateLockAsync, interruptedSend } from '../lib/store.mjs';
+import { defaultStateDir, ensureStateDirectory, resolveStateDirectory } from '../lib/state-directory.mjs';
 import * as calls from '../lib/call-store.mjs';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { nativeFixture } from './native-helpers.mjs';
@@ -616,4 +617,230 @@ test('R5-P2#3: interruptedSend transitions unfingerprinted future-dated legacy s
   assert.equal(interruptedSend(fingerprinted), false);
   mono += 60_001;
   assert.equal(interruptedSend(fingerprinted), true);
+});
+
+test('R7-1: non-existent stateDir canonicalizes existing ancestors before/after creation and pendingKey normalizes session.stateFile for repairSettlement', async t => {
+  const root = await nativeFixture(t);
+
+  // 1a. Symlink/junction ancestor canonicalizes identically BEFORE and AFTER directory creation.
+  const realParent = path.join(root.root, 'real-parent');
+  const aliasParent = path.join(root.root, 'alias-parent');
+  fs.mkdirSync(realParent, { recursive: true });
+  fs.symlinkSync(realParent, aliasParent, process.platform === 'win32' ? 'junction' : 'dir');
+  const missingViaAlias = path.join(aliasParent, 'new-state');
+  const expectedCanonical = path.join(fs.realpathSync.native(realParent), 'new-state');
+  assert.equal(resolveStateDirectory(missingViaAlias), expectedCanonical);
+  assert.equal(
+    defaultStateDir({ homeDir: path.join(root.root, 'h'), env: { MULTI_AGENT_BRIDGE_STATE_DIR: missingViaAlias } }),
+    expectedCanonical,
+  );
+  fs.mkdirSync(expectedCanonical, { recursive: true });
+  assert.equal(resolveStateDirectory(missingViaAlias), expectedCanonical);
+
+  if (process.platform === 'win32') {
+    const flipDrive = p => (/^[A-Z]:/.test(p) ? p[0].toLowerCase() : p[0].toUpperCase()) + p.slice(1);
+    const missingLowerDrive = flipDrive(path.join(realParent, 'win-cased-state'));
+    const beforeCreate = resolveStateDirectory(missingLowerDrive);
+    assert.equal(beforeCreate, path.join(fs.realpathSync.native(realParent), 'win-cased-state'));
+    fs.mkdirSync(beforeCreate, { recursive: true });
+    assert.equal(resolveStateDirectory(missingLowerDrive), beforeCreate);
+  }
+
+  // Symlink/file rejection remains intact: regular file ancestor or non-directory target still fails closed.
+  const regularFile = path.join(root.root, 'not-a-dir');
+  fs.writeFileSync(regularFile, 'x');
+  assert.throws(() => resolveStateDirectory(regularFile), { reason: 'state_unavailable' });
+  assert.throws(() => resolveStateDirectory(path.join(regularFile, 'child')), { reason: 'state_unavailable' });
+
+  // 1b. retainSettlement with alias/non-canonical stateFile is found and repaired by repairSettlement with canonical session.
+  const stateReal = path.join(realParent, 'repair-state');
+  const stateAlias = path.join(aliasParent, 'repair-state');
+  const owner = { root: root.root, cwd: root.cwd, stateDir: stateReal, threadId: randomUUID() };
+  const canonicalSession = createSession(owner);
+  const draft = {
+    id: 'r7-1-repair-key',
+    direction: 'to_claude',
+    message: 'Deferred via alias path',
+    route: { from: { kind: 'codex', id: owner.threadId }, to: { kind: 'claude', id: 'peer' } },
+  };
+  const { message } = await calls.recordMessage(canonicalSession, draft);
+  const aliasStateFile = process.platform === 'win32'
+    ? path.join(stateAlias, canonicalSession.key, 'state.json').toLowerCase()
+    : path.join(stateAlias, canonicalSession.key, 'state.json');
+  const aliasSession = { ...canonicalSession, dir: path.dirname(aliasStateFile), stateFile: aliasStateFile };
+  assert.notEqual(aliasSession.stateFile, canonicalSession.stateFile);
+
+  calls.retainSettlement(aliasSession, message, { status: 'submitted', route: draft.route, receipt: { ok: true } });
+  const repaired = await calls.repairSettlement(canonicalSession, lookupMessage(owner, draft).prior);
+  assert.equal(repaired.status, 'submitted');
+  assert.equal(lookupMessage(owner, draft).prior.status, 'submitted');
+});
+
+test('R7-6: ensureStateDirectory verify() tags untagged inspectDirectory errors as state_unavailable', async t => {
+  const root = await nativeFixture(t);
+  const homeDir = path.join(root.root, 'r7-6-home');
+  const legacyV1 = path.join(homeDir, '.local', 'share', 'claude-codex-bridge');
+  fs.mkdirSync(legacyV1, { recursive: true });
+  assert.equal(
+    defaultStateDir({ homeDir, env: { MULTI_AGENT_BRIDGE_STATE_DIR: legacyV1 } }),
+    fs.realpathSync.native(legacyV1),
+  );
+  // Replace pinned legacy directory with a regular file so inspectDirectory(root) throws untagged Error.
+  fs.rmSync(legacyV1, { recursive: true, force: true });
+  fs.writeFileSync(legacyV1, 'replaced-with-file');
+  assert.throws(
+    () => ensureStateDirectory(path.join(legacyV1, 'nested')),
+    err => err.reason === 'state_unavailable' && /moved or changed/.test(err.message),
+  );
+});
+
+test('R7-7: state-lock retries external lockDir ENOENT with symlink safety, avoids false verifiedLive, and avoids killing Windows helper on lock release', async t => {
+  // 7a. External lockDir removal between ensureStateDirectory and publish(lock, owner) recreates and succeeds.
+  {
+    const root = await nativeFixture(t);
+    const syncDir = path.join(root.root, 'r7-7-enoent-sync');
+    const asyncDir = path.join(root.root, 'r7-7-enoent-async');
+    const origWrite = fs.writeFileSync;
+    let removedSync = false;
+    let removedAsync = false;
+    t.mock.method(fs, 'writeFileSync', (target, ...args) => {
+      if (!removedSync && typeof target === 'string' && path.dirname(target) === syncDir && target.endsWith('.tmp')) {
+        removedSync = true;
+        fs.rmSync(syncDir, { recursive: true, force: true });
+      }
+      if (!removedAsync && typeof target === 'string' && path.dirname(target) === asyncDir && target.endsWith('.tmp')) {
+        removedAsync = true;
+        fs.rmSync(asyncDir, { recursive: true, force: true });
+      }
+      return origWrite(target, ...args);
+    });
+    assert.equal(withStateLock(syncDir, () => 'sync-ok'), 'sync-ok');
+    assert.equal(removedSync, true);
+    assert.equal(await withStateLockAsync(asyncDir, async () => 'async-ok'), 'async-ok');
+    assert.equal(removedAsync, true);
+    fs.writeFileSync.mock.restore();
+
+    // Symlink replacement during ENOENT retry still fails closed with state_unavailable.
+    const symlinkRetryDir = path.join(root.root, 'r7-7-enoent-link');
+    const outsideTarget = path.join(root.root, 'r7-7-outside');
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    let swappedToLink = false;
+    t.mock.method(fs, 'writeFileSync', (target, ...args) => {
+      if (!swappedToLink && typeof target === 'string' && path.dirname(target) === symlinkRetryDir && target.endsWith('.tmp')) {
+        swappedToLink = true;
+        fs.rmSync(symlinkRetryDir, { recursive: true, force: true });
+        fs.symlinkSync(outsideTarget, symlinkRetryDir, process.platform === 'win32' ? 'junction' : 'dir');
+        throw Object.assign(new Error('removed externally'), { code: 'ENOENT' });
+      }
+      return origWrite(target, ...args);
+    });
+    await assert.rejects(
+      withStateLockAsync(symlinkRetryDir, () => assert.fail('must not enter symlink lock dir')),
+      { reason: 'state_unavailable' },
+    );
+    assert.equal(swappedToLink, true);
+    assert.deepEqual(fs.readdirSync(outsideTarget), []);
+    fs.writeFileSync.mock.restore();
+  }
+
+  // 7b. Inconclusive null probe or transient read error in probeWhileHeld must NOT populate verifiedLive.
+  if (['win32', 'darwin'].includes(process.platform)) {
+    const root = await nativeFixture(t);
+    const lockDir = path.join(root.root, 'r7-7-no-false-verified-live');
+    fs.mkdirSync(lockDir, { recursive: true });
+    const lockFile = path.join(lockDir, 'state.lock');
+    const startField = process.platform === 'win32'
+      ? { procStartFt: '133700000000000100' }
+      : { procStartUtc: '2026-10-15T07:08:09.000Z' };
+    const staleToken = process.platform === 'win32'
+      ? '133700000000000999'
+      : '2026-10-16T07:08:09.000Z';
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.ppid, token: 'foreign-stale', createdAt: Date.now(), ...startField }));
+
+    let probeCalls = 0;
+    const clock = 1000;
+    // First probe returns null (inconclusive); second probe returns mismatched staleToken.
+    // Because virtual clock never advances past FOREIGN_PROBE_INTERVAL_MS (500ms), a false
+    // verifiedLive cache on the null probe would block the second probe forever until timeout!
+    const result = await withStateLockAsync(lockDir, () => 'recovered-immediately', {
+      waitMs: 500,
+      now: () => clock,
+      probe: pid => {
+        if (pid !== process.ppid) return null;
+        probeCalls++;
+        return probeCalls === 1 ? null : staleToken;
+      },
+    });
+    assert.equal(result, 'recovered-immediately');
+    assert.ok(probeCalls >= 2, `expected immediate re-probe after null result without 500ms verifiedLive delay, got ${probeCalls}`);
+  }
+
+  // 7c. On Windows, normal lock release during probeWhileHeld acquires promptly without killing singleton WindowsProcessHelper.
+  if (process.platform === 'win32') {
+    const root = await nativeFixture(t);
+    const lockDir = path.join(root.root, 'r7-7-no-helper-kill');
+    fs.mkdirSync(lockDir, { recursive: true });
+    const helperFile = path.join(root.root, 'slow-query-helper.mjs');
+    fs.writeFileSync(helperFile, `
+      import { createInterface } from 'node:readline';
+      process.stdout.write('R\\n');
+      createInterface({ input: process.stdin }).on('line', () => {
+        setTimeout(() => { process.stdout.write('S:133700000000000100\\n'); }, 120);
+      });
+    `);
+    const script = `
+      import assert from 'node:assert/strict';
+      import childProcess from 'node:child_process';
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { syncBuiltinESMExports } from 'node:module';
+      const [lockDir, helperFile] = process.argv.slice(1);
+      const origSpawn = childProcess.spawn;
+      let helperSpawns = 0;
+      let helperKills = 0;
+      childProcess.spawn = (command, args, options) => {
+        if (typeof command === 'string' && path.basename(command).toLowerCase() === 'powershell.exe' && args.at(-1)?.includes("WriteLine('R')")) {
+          helperSpawns++;
+          const child = origSpawn(process.execPath, [helperFile], options);
+          const origKill = child.kill.bind(child);
+          child.kill = (...kargs) => { helperKills++; return origKill(...kargs); };
+          return child;
+        }
+        return origSpawn(command, args, options);
+      };
+      syncBuiltinESMExports();
+      const { withStateLockAsync } = await import(${JSON.stringify(new URL('../lib/state-lock.mjs', import.meta.url).href)});
+      const { stopProcessProbe } = await import(${JSON.stringify(new URL('../lib/providers/claude/process.mjs', import.meta.url).href)});
+      try {
+        // Warm ownStart once so helper is running.
+        await withStateLockAsync(lockDir, async () => {});
+        assert.equal(helperSpawns, 1);
+        assert.equal(helperKills, 0);
+
+        const lockFile = path.join(lockDir, 'state.lock');
+        fs.writeFileSync(lockFile, JSON.stringify({
+          pid: process.ppid,
+          token: 'foreign-releasing',
+          createdAt: Date.now(),
+          procStartFt: '133700000000000100',
+        }));
+        // Release the lock after probeWhileHeld has started its 120ms WindowsProcessHelper query.
+        const releaseTimer = setTimeout(() => { try { fs.unlinkSync(lockFile); } catch {} }, 45);
+        try {
+          const got = await withStateLockAsync(lockDir, async () => 'acquired-cleanly');
+          assert.equal(got, 'acquired-cleanly');
+        } finally { clearTimeout(releaseTimer); }
+
+        assert.equal(helperSpawns, 1, 'singleton PowerShell helper must not be respawned');
+        assert.equal(helperKills, 0, 'normal lock release during probeWhileHeld must NOT kill WindowsProcessHelper');
+      } finally {
+        stopProcessProbe();
+      }
+    `;
+    const res = await execFileAsync(process.execPath, ['--input-type=module', '-e', script, lockDir, helperFile], {
+      timeout: 15_000,
+      windowsHide: true,
+    });
+    assert.equal(res.stderr, '');
+  }
 });

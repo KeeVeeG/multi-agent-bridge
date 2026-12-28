@@ -3763,15 +3763,28 @@ test('R5 P1-1: boundConversationsDir scans only the bound surface, and async bac
   const listState = createAntigravityListState();
   listState.boundConversationsDir = ideConvDir;
   const touchedDirs = [];
+  const syncTouchedDirs = [];
   const origReaddirSync = fs.readdirSync;
   const origLstatSync = fs.lstatSync;
+  const origBoundAsyncReaddir = fs.promises.readdir;
+  const origBoundAsyncLstat = fs.promises.lstat;
   t.mock.method(fs, 'readdirSync', (target, opts) => {
+    syncTouchedDirs.push(String(target));
     touchedDirs.push(String(target));
     return origReaddirSync(target, opts);
   });
   t.mock.method(fs, 'lstatSync', (target, opts) => {
+    syncTouchedDirs.push(String(target));
     touchedDirs.push(String(target));
     return origLstatSync(target, opts);
+  });
+  t.mock.method(fs.promises, 'readdir', (target, opts) => {
+    touchedDirs.push(String(target));
+    return origBoundAsyncReaddir.call(fs.promises, target, opts);
+  });
+  t.mock.method(fs.promises, 'lstat', (target, opts) => {
+    touchedDirs.push(String(target));
+    return origBoundAsyncLstat.call(fs.promises, target, opts);
   });
 
   const listed = await listAntigravityConversationsDirect({
@@ -3783,6 +3796,7 @@ test('R5 P1-1: boundConversationsDir scans only the bound surface, and async bac
   });
   t.mock.restoreAll();
   assert.deepEqual(listed.conversations.map(c => c.conversation_id), [ideRoot]);
+  assert.equal(syncTouchedDirs.some(p => p.startsWith(fakeHome)), false, 'boundConversationsDir scan must use async fs.promises');
   assert.equal(touchedDirs.some(p => p.startsWith(appConvDir)), false, 'boundConversationsDir must not scan antigravity surface');
   assert.equal(touchedDirs.some(p => p.startsWith(cliConvDir)), false, 'boundConversationsDir must not scan antigravity-cli surface');
   assert.equal(touchedDirs.some(p => p.startsWith(ideConvDir)), true, 'boundConversationsDir must scan only the bound surface');
@@ -4392,4 +4406,193 @@ test('R6 P2-2: runAntigravityHostSidecar retries all three findLiveAntigravityHo
     stdin.end();
     assert.equal(await done, 0);
   }
+});
+
+test('R7-3 & R7-9: forCaller:true caps /get timeout at 6s across host/direct paths, and outbound sends refuse subagent targets', async t => {
+  const fixture = await nativeFixture(t);
+  t.after(() => resetDiagnosticsCache());
+  const csrfToken = `csrf-r7-host-${crypto.randomUUID()}`;
+  const mainId = 'conv-r7-main';
+  const subId = 'conv-r7-sub';
+  let sendRpcCount = 0;
+  let cliSpawns = 0;
+
+  const ls = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      if (req.headers['x-antigravity-csrf-token'] !== csrfToken && req.headers['x-codeium-csrf-token'] !== csrfToken) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'unauthenticated' }));
+        return;
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        if (body.conversationId === mainId) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            conversation: { id: mainId, annotations: { title: 'Main Conv' }, state: { runState: 'RUN_STATE_IDLE' } },
+          }));
+          return;
+        }
+        if (body.conversationId === subId) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            conversation: {
+              id: subId,
+              metadata: { parentConversationId: mainId },
+              annotations: { title: 'Sub Conv' },
+              state: { runState: 'RUN_STATE_IDLE' },
+            },
+          }));
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'not_found' }));
+        return;
+      }
+      if (req.url === '/exa.language_server_pb.LanguageServerService/SendAgentMessage') {
+        sendRpcCount++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+      res.writeHead(404).end('{}');
+    });
+  });
+  await new Promise(resolve => ls.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => ls.close(resolve)));
+  const lsAddress = `127.0.0.1:${ls.address().port}`;
+  const spyExecFile = () => { cliSpawns++; throw new Error('must not spawn CLI'); };
+
+  const host = await startAntigravityHostServer({
+    stateDir: fixture.stateDir,
+    lsAddress,
+    csrfToken,
+    binary: { command: process.execPath, prefixArgs: [fakeCliPath, 'agentapi'] },
+    execFileImpl: spyExecFile,
+    env: { MULTI_AGENT_BRIDGE_LOG: 'debug' },
+  });
+  t.after(() => host.close());
+
+  // 1. R7-3: forCaller: true caps /get timeout at 6_000ms (both host-proxy client/server and direct LS), while forCaller: false keeps 15_000ms.
+  const callLong = startCall({ deadlineMs: 25_000 });
+  t.after(() => callLong.dispose());
+
+  const hostDiagDir = path.join(fixture.root, 'diag-r7-3-host');
+  fs.mkdirSync(hostDiagDir, { recursive: true, mode: 0o700 });
+  await runWithDiagContext({
+    stateDir: hostDiagDir,
+    env: { MULTI_AGENT_BRIDGE_LOG: 'debug' },
+    comp: 'antigravity',
+    op: 'r7_for_caller_host',
+    app: 'antigravity',
+  }, () => resolveAntigravityTarget({
+    stateDir: fixture.stateDir,
+    env: {},
+    conversationId: mainId,
+    signal: callLong.signal,
+    forCaller: true,
+  }));
+  const hostCallerEvents = readDiagnosticEvents({ stateDir: hostDiagDir, limit: 50 });
+  const hostReqCaller = hostCallerEvents.find(ev => ev.comp === 'antigravity' && ev.phase === 'host_request');
+  assert.ok(hostReqCaller, 'expected client host_request diagnostic for forCaller:true');
+  assert.equal(hostReqCaller.budget_ms, 6_000, `forCaller:true host /get must cap budget_ms at 6000 (saw ${hostReqCaller.budget_ms})`);
+
+  // Server-side /get ls_rpc span for forCaller:true must also be capped at 6000ms.
+  const serverEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, limit: 100 });
+  const serverGetLsRpc = serverEvents.find(ev => ev.comp === 'antigravity' && ev.phase === 'ls_rpc' && ev.budget_ms === 6_000);
+  assert.ok(serverGetLsRpc, `expected host server /get ls_rpc span capped at 6000ms; saw ${JSON.stringify(serverEvents)}`);
+
+  // Direct LS path forCaller:true caps budget_ms at 6000ms, while forCaller:false stays 15000ms.
+  const directDiagDir = path.join(fixture.root, 'diag-r7-3-direct');
+  fs.mkdirSync(directDiagDir, { recursive: true, mode: 0o700 });
+  await runWithDiagContext({
+    stateDir: directDiagDir,
+    env: { MULTI_AGENT_BRIDGE_LOG: 'debug' },
+    comp: 'antigravity',
+    op: 'r7_for_caller_direct',
+    app: 'antigravity',
+  }, () => resolveAntigravityTarget({
+    stateDir: fixture.stateDir,
+    env: { ANTIGRAVITY_LS_ADDRESS: lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken },
+    conversationId: mainId,
+    signal: callLong.signal,
+    forCaller: true,
+  }));
+  const directCallerRpc = readDiagnosticEvents({ stateDir: directDiagDir, limit: 50 })
+    .find(ev => ev.comp === 'antigravity' && ev.phase === 'ls_rpc');
+  assert.ok(directCallerRpc);
+  assert.equal(directCallerRpc.budget_ms, 6_000, `direct LS forCaller:true /get must cap budget_ms at 6000 (saw ${directCallerRpc.budget_ms})`);
+
+  const nonCallerDiagDir = path.join(fixture.root, 'diag-r7-3-noncaller');
+  fs.mkdirSync(nonCallerDiagDir, { recursive: true, mode: 0o700 });
+  await runWithDiagContext({
+    stateDir: nonCallerDiagDir,
+    env: { MULTI_AGENT_BRIDGE_LOG: 'debug' },
+    comp: 'antigravity',
+    op: 'r7_non_caller_host',
+    app: 'antigravity',
+  }, () => resolveAntigravityTarget({
+    stateDir: fixture.stateDir,
+    env: {},
+    conversationId: mainId,
+    signal: callLong.signal,
+    forCaller: false,
+  }));
+  const nonCallerReq = readDiagnosticEvents({ stateDir: nonCallerDiagDir, limit: 50 })
+    .find(ev => ev.comp === 'antigravity' && ev.phase === 'host_request');
+  assert.ok(nonCallerReq);
+  assert.equal(nonCallerReq.budget_ms, 15_000, 'non-caller /get keeps default 15000ms budget');
+
+  // 2. R7-9: Refuse Antigravity subagent targets across deliver(), host /send, and direct sendToAntigravity!
+  const isSubagentTargetRefused = err =>
+    err?.reason === 'target_unavailable' &&
+    err?.deliveryUnknown === false &&
+    /Cannot message an Antigravity subagent conversation/i.test(err.message);
+
+  // 2a. antigravityProvider.deliver (used by send & panel_send) refuses BEFORE commit() runs.
+  let commitRan = false;
+  await assert.rejects(
+    antigravityProvider.deliver({
+      route: { from: { kind: 'codex', id: 'thread-1' }, to: { kind: 'antigravity', id: subId } },
+      messageId: 'msg-sub-1',
+      message: 'hello subagent',
+      who: { kind: 'codex', id: 'thread-1' },
+      context: {},
+      config: { stateDir: fixture.stateDir, env: {}, platform: process.platform },
+      commit: fn => { commitRan = true; return fn(); },
+    }),
+    isSubagentTargetRefused,
+    'antigravityProvider.deliver must refuse subagent targets before commit',
+  );
+  assert.equal(commitRan, false, 'commit must not run when target is a subagent');
+
+  // 2b. sendToAntigravity via host proxy (/send) refuses subagent target.
+  await assert.rejects(
+    sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: subId, text: 'nope via host' }),
+    isSubagentTargetRefused,
+    'host:/send must refuse subagent targets',
+  );
+
+  // 2c. sendToAntigravity via direct LS env refuses subagent target.
+  await assert.rejects(
+    sendToAntigravity({
+      stateDir: fixture.stateDir,
+      env: { ANTIGRAVITY_LS_ADDRESS: lsAddress, ANTIGRAVITY_CSRF_TOKEN: csrfToken },
+      conversationId: subId,
+      text: 'nope direct',
+      execFileImpl: spyExecFile,
+    }),
+    isSubagentTargetRefused,
+    'direct sendToAntigravity must refuse subagent targets',
+  );
+
+  assert.equal(sendRpcCount, 0, 'refused subagent targets must deliver 0 messages over Connect RPC');
+  assert.equal(cliSpawns, 0, 'refused subagent targets must spawn 0 CLI processes');
+
+  // 2d. Main root conversation still delivers normally.
+  const mainSent = await sendToAntigravity({ stateDir: fixture.stateDir, env: {}, conversationId: mainId, text: 'hello main' });
+  assert.equal(mainSent.status, 'submitted');
+  assert.equal(sendRpcCount, 1);
 });

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { resolveAntigravityExecutable } from '../lib/providers/antigravity/binary.mjs';
 import {
   ANTIGRAVITY_PARTIAL_LIST_WARNING,
   ANTIGRAVITY_STALE_LIST_WARNING,
@@ -1787,26 +1789,63 @@ test('R2-6/R2-7/R2-9: win32 readEnvValue last-key override, scanDiskBackedConver
   fs.writeFileSync(path.join(dirB, 'conversations', `${idB}.pb`), '');
   fs.writeFileSync(path.join(homeAConv, `${idHome}.pb`), '');
 
-  const overridden = discoverDiskCandidateIds({
-    env: { ANTIGRAVITY_APP_DATA_DIR: dirA, antigravity_app_data_dir: dirB },
-    platform: 'win32',
-  });
-  assert.equal(overridden.explicitAppData, true);
-  assert.deepEqual(overridden.candidates.map(c => c.id), [idB], 'last case-variant key must win on win32');
+  if (process.platform === 'win32') {
+    const overridden = discoverDiskCandidateIds({
+      env: { ANTIGRAVITY_APP_DATA_DIR: dirA, antigravity_app_data_dir: dirB },
+      platform: 'win32',
+    });
+    assert.equal(overridden.explicitAppData, true);
+    assert.deepEqual(overridden.candidates.map(c => c.id), [idB], 'last case-variant key must win on win32');
 
-  const clearedToEmpty = discoverDiskCandidateIds({
-    env: { ANTIGRAVITY_APP_DATA_DIR: dirA, antigravity_app_data_dir: '', USERPROFILE: homeA, userprofile: '' },
-    platform: 'win32',
-  });
-  assert.equal(clearedToEmpty.explicitAppData, false);
-  assert.deepEqual(clearedToEmpty.candidates, [], 'empty last case-variant key must clear earlier win32 value');
+    const clearedToEmpty = discoverDiskCandidateIds({
+      env: { ANTIGRAVITY_APP_DATA_DIR: dirA, antigravity_app_data_dir: '', USERPROFILE: homeA, userprofile: '' },
+      platform: 'win32',
+    });
+    assert.equal(clearedToEmpty.explicitAppData, false);
+    assert.deepEqual(clearedToEmpty.candidates, [], 'empty last case-variant key must clear earlier win32 value');
 
-  const clearedAppDataFallsBackHome = discoverDiskCandidateIds({
-    env: { ANTIGRAVITY_APP_DATA_DIR: dirA, antigravity_app_data_dir: '   ', USERPROFILE: homeA },
-    platform: 'win32',
-  });
-  assert.equal(clearedAppDataFallsBackHome.explicitAppData, false);
-  assert.deepEqual(clearedAppDataFallsBackHome.candidates.map(c => c.id), [idHome]);
+    const clearedAppDataFallsBackHome = discoverDiskCandidateIds({
+      env: { ANTIGRAVITY_APP_DATA_DIR: dirA, antigravity_app_data_dir: '   ', USERPROFILE: homeA },
+      platform: 'win32',
+    });
+    assert.equal(clearedAppDataFallsBackHome.explicitAppData, false);
+    assert.deepEqual(clearedAppDataFallsBackHome.candidates.map(c => c.id), [idHome]);
+  } else {
+    // On POSIX hosts, fixture.root is not a Windows drive path; verify win32 last-key parsing
+    // with synthetic Windows drive paths and POSIX exact-case behavior with real directories.
+    const winDirA = 'C:\\ag-r2-6\\app-data-a';
+    const winDirB = 'C:\\ag-r2-6\\app-data-b';
+    const winHomeA = 'C:\\ag-r2-6\\home-a';
+    assert.equal(
+      discoverDiskCandidateIds({
+        env: { ANTIGRAVITY_APP_DATA_DIR: winDirA, antigravity_app_data_dir: winDirB },
+        platform: 'win32',
+      }).explicitAppData,
+      true,
+      'last case-variant key must win on win32',
+    );
+    assert.equal(
+      discoverDiskCandidateIds({
+        env: { ANTIGRAVITY_APP_DATA_DIR: winDirA, antigravity_app_data_dir: '', USERPROFILE: winHomeA, userprofile: '' },
+        platform: 'win32',
+      }).explicitAppData,
+      false,
+      'empty last case-variant key must clear earlier win32 value',
+    );
+    assert.equal(
+      discoverDiskCandidateIds({
+        env: { ANTIGRAVITY_APP_DATA_DIR: winDirA, antigravity_app_data_dir: '   ', USERPROFILE: winHomeA },
+        platform: 'win32',
+      }).explicitAppData,
+      false,
+    );
+    const posixDisc = discoverDiskCandidateIds({
+      env: { ANTIGRAVITY_APP_DATA_DIR: dirA, antigravity_app_data_dir: dirB },
+      platform: process.platform,
+    });
+    assert.equal(posixDisc.explicitAppData, true);
+    assert.deepEqual(posixDisc.candidates.map(c => c.id), [idA]);
+  }
 
   // 2. R2-7: scanDiskBackedConversations honors softStopAt while awaiting waitForIdle (both worker loop and ownership probe).
   const scanAppData = path.join(fixture.root, 'scan-softstop-data');
@@ -1825,10 +1864,12 @@ test('R2-6/R2-7/R2-9: win32 readEnvValue last-key override, scanDiskBackedConver
     fs.writeFileSync(f, '');
     fs.utimesSync(f, baseMtimeSec, baseMtimeSec + 50 - i);
   }
+  let ownershipRootFetched = false;
   const server = await mockConnectServer(t, (info, _req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     if (info.url === '/product.v1.ConversationService/GetConversation') {
       const id = info.json.conversationId;
+      if (id === rootId) ownershipRootFetched = true;
       res.end(JSON.stringify({
         conversation: {
           id,
@@ -1870,7 +1911,6 @@ test('R2-6/R2-7/R2-9: win32 readEnvValue last-key override, scanDiskBackedConver
   });
 
   // 2a. Worker loop blocks in waitForIdle after ownership probe finds rootId -> returns partial list near softStopAt!
-  let idleCallsWorker = 0;
   const workerState = createAntigravityListState();
   const workerStart = performance.now();
   const workerResult = await listAntigravityConversationsDirect({
@@ -1882,8 +1922,7 @@ test('R2-6/R2-7/R2-9: win32 readEnvValue last-key override, scanDiskBackedConver
     listState: workerState,
     concurrency: 1,
     waitForIdle: sig => {
-      idleCallsWorker++;
-      if (idleCallsWorker === 1) return Promise.resolve();
+      if (!ownershipRootFetched) return Promise.resolve();
       return blockUntilAbort(sig);
     },
   });
@@ -2215,5 +2254,470 @@ test('R3-3: foreign JSON HTTP servers on a reused port fail GetConversation and 
   await assert.rejects(
     getAntigravityConversationDirect({ lsAddress: foreignServer.lsAddress, csrfToken: 'tok-r3-3', conversationId: 'conv-r3-3' }),
     err => err.reason === 'target_unavailable' && err.rpcCode === 'not_found',
+  );
+});
+
+test('R7-1: foreground listAntigravityConversationsDirect uses async disk discovery, yields to event loop, honors waitForIdle/signal, and avoids sync lstatSync', async t => {
+  const fixture = await nativeFixture(t);
+  const appData = path.join(fixture.root, 'r7-async-app');
+  const convDir = path.join(appData, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+
+  const rootId = '11111111-1111-4111-8111-000000000001';
+  const knownSubIds = [];
+  const otherSubIds = [];
+  const baseSec = Math.floor(Date.now() / 1000);
+  const writeConv = (id, offsetSec) => {
+    const file = path.join(convDir, `${id}.pb`);
+    fs.writeFileSync(file, '');
+    fs.utimesSync(file, baseSec, baseSec + offsetSec);
+  };
+  writeConv(rootId, 200);
+  for (let i = 1; i <= 10; i++) {
+    const id = `22222222-2222-4222-8222-${String(i).padStart(12, '0')}`;
+    knownSubIds.push(id);
+    writeConv(id, 100 + i);
+  }
+  for (let i = 1; i <= 25; i++) {
+    const id = `33333333-3333-4333-8333-${String(i).padStart(12, '0')}`;
+    otherSubIds.push(id);
+    writeConv(id, 50 + i);
+  }
+
+  let getRpcCount = 0;
+  const server = await mockConnectServer(t, (info, _req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (info.url === '/product.v1.ConversationService/GetConversation') {
+      getRpcCount++;
+      const id = info.json.conversationId;
+      res.end(JSON.stringify({
+        conversation: {
+          id,
+          metadata: id === rootId ? {} : { parentConversationId: rootId },
+          annotations: { title: id === rootId ? 'Async Root' : `Sub ${id}` },
+          state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-28T05:00:00Z' },
+        },
+      }));
+      return;
+    }
+    if (info.url === '/product.v1.ConversationService/ListConversations') {
+      res.end(JSON.stringify({
+        conversations: [{
+          id: rootId,
+          annotations: { title: 'Async Root' },
+          state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-28T05:00:00Z' },
+        }],
+      }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  const syncCandidateLstats = [];
+  const asyncCandidateLstats = [];
+  const origLstatSync = fs.lstatSync;
+  const origAsyncLstat = fs.promises.lstat;
+  t.mock.method(fs, 'lstatSync', (p, ...rest) => {
+    if (String(p).startsWith(convDir)) syncCandidateLstats.push(String(p));
+    return origLstatSync.call(fs, p, ...rest);
+  });
+  t.mock.method(fs.promises, 'lstat', (p, ...rest) => {
+    if (String(p).startsWith(convDir) && String(p).endsWith('.pb')) asyncCandidateLstats.push(path.basename(String(p)));
+    return origAsyncLstat.call(fs.promises, p, ...rest);
+  });
+
+  // 1. Rule A (explicitAppData): zero sync lstatSync, skips state.subagentIds before async lstat, yields to event loop, calls waitForIdle across chunks.
+  const listState = createAntigravityListState();
+  for (const id of knownSubIds) listState.subagentIds.add(id);
+  let idleCallsDuringDiscovery = 0;
+  let eventLoopTickFired = false;
+  const listPromise = listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-r7-1',
+    limit: 20,
+    env: { ANTIGRAVITY_APP_DATA_DIR: appData },
+    listState,
+    scanChunkSize: 8,
+    waitForIdle: async () => {
+      if (getRpcCount === 0) idleCallsDuringDiscovery++;
+    },
+  });
+  setImmediate(() => { eventLoopTickFired = true; });
+  const result = await listPromise;
+  assert.equal(eventLoopTickFired, true, 'foreground disk discovery must yield to the event loop');
+  assert.deepEqual(syncCandidateLstats, [], 'foreground listAntigravityConversationsDirect must never call fs.lstatSync on candidate files');
+  assert.ok(idleCallsDuringDiscovery >= 3, `expected waitForIdle before and between scan chunks (saw ${idleCallsDuringDiscovery})`);
+  for (const subId of knownSubIds) {
+    assert.equal(asyncCandidateLstats.includes(`${subId}.pb`), false, `known subagent ${subId} must be skipped before fs.promises.lstat`);
+  }
+  assert.deepEqual(result.conversations.map(c => c.conversation_id), [rootId]);
+
+  // 2. Rule B (home dir -> hasAnyDiskCandidateAsync): zero sync lstatSync!
+  const fakeHome = path.join(fixture.root, 'r7-home-rule-b');
+  const homeConvDir = path.join(fakeHome, '.gemini', 'antigravity', 'conversations');
+  fs.mkdirSync(homeConvDir, { recursive: true });
+  fs.writeFileSync(path.join(homeConvDir, `${rootId}.pb`), '');
+  syncCandidateLstats.length = 0;
+  const ruleBHomeLstats = [];
+  const ruleBOrigLstatSync = fs.lstatSync;
+  t.mock.restoreAll();
+  t.mock.method(fs, 'lstatSync', (p, ...rest) => {
+    if (String(p).startsWith(homeConvDir)) ruleBHomeLstats.push(String(p));
+    return ruleBOrigLstatSync.call(fs, p, ...rest);
+  });
+  const ruleBRes = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-r7-1',
+    limit: 20,
+    env: process.platform === 'win32' ? { USERPROFILE: fakeHome } : { HOME: fakeHome },
+  });
+  assert.deepEqual(ruleBHomeLstats, [], 'Rule B hasAnyDiskCandidateAsync must never call fs.lstatSync');
+  assert.deepEqual(ruleBRes.conversations.map(c => c.conversation_id), [rootId]);
+
+  // 3. Aborting signal during async discovery waitForIdle aborts promptly with 0 RPCs!
+  getRpcCount = 0;
+  const ac = new AbortController();
+  let sawDiscoveryWait = 0;
+  await assert.rejects(
+    listAntigravityConversationsDirect({
+      lsAddress: server.lsAddress,
+      csrfToken: 'tok-r7-1',
+      limit: 20,
+      env: { ANTIGRAVITY_APP_DATA_DIR: appData },
+      signal: ac.signal,
+      scanChunkSize: 8,
+      waitForIdle: async sig => {
+        sawDiscoveryWait++;
+        if (sawDiscoveryWait === 2) {
+          ac.abort(Object.assign(new Error('cancelled during discovery'), { name: 'AbortError', code: 'ABORT_ERR' }));
+        }
+        if (sig?.aborted) throw sig.reason;
+      },
+    }),
+    err => err?.name === 'AbortError' || err?.code === 'ABORT_ERR',
+  );
+  assert.equal(getRpcCount, 0, 'aborted async discovery must issue 0 GetConversation RPCs');
+});
+
+test('R7-2: connectRpc maps non-JSON 502/503/504 and code:unavailable to route_unavailable, and HTTP 408 / code:deadline_exceeded to route_unverified', async t => {
+  const fixture = await nativeFixture(t);
+  let status = 503;
+  let rawPayload = Buffer.from('<html>503 Service Unavailable</html>', 'utf8');
+  let listMode = 'direct';
+  const rootId = '44444444-4444-4444-8444-444444444444';
+
+  const server = await mockConnectServer(t, (info, _req, res) => {
+    if (listMode === 'fallback_408' && info.url === '/product.v1.ConversationService/GetConversation') {
+      if (info.json?.conversationId === rootId) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversation: {
+            id: rootId,
+            annotations: { title: 'Recovered After 408' },
+            state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-28T06:00:00Z' },
+          },
+        }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'not_found' }));
+      return;
+    }
+    res.writeHead(status, { 'Content-Type': 'text/plain' });
+    res.end(rawPayload);
+  });
+
+  // 1. Non-JSON (HTML/plain text) and invalid UTF-8 on 502/503/504 -> route_unavailable (NOT protocol_incompatible).
+  for (const code of [502, 503, 504]) {
+    for (const payload of [
+      Buffer.from(`<html>${code} Bad Gateway</html>`, 'utf8'),
+      Buffer.from([0xff, 0xfe, 0x80]), // invalid UTF-8
+      Buffer.from('"not-an-object"', 'utf8'),
+    ]) {
+      status = code;
+      rawPayload = payload;
+      await assert.rejects(
+        getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok-r7-2', conversationId: rootId }),
+        err => err.reason === 'route_unavailable',
+        `HTTP ${code} with non-JSON/invalid UTF-8 must throw route_unavailable`,
+      );
+    }
+  }
+
+  // 2. Connect code:"unavailable" on HTTP 503, 500, and 200 -> route_unavailable.
+  for (const code of [503, 500, 200]) {
+    status = code;
+    rawPayload = Buffer.from(JSON.stringify({ code: 'unavailable', message: 'server overloaded' }), 'utf8');
+    await assert.rejects(
+      getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok-r7-2', conversationId: rootId }),
+      err => err.reason === 'route_unavailable' && err.rpcCode === 'unavailable',
+      `HTTP ${code} code:unavailable must map to route_unavailable`,
+    );
+  }
+
+  // 3. HTTP 408 (JSON, empty, plain text) and Connect code:"deadline_exceeded" (HTTP 408, 504, 200) -> route_unverified.
+  for (const [code, body] of [
+    [408, JSON.stringify({ code: 'deadline_exceeded' })],
+    [408, '{}'],
+    [408, 'Request Timeout'],
+    [504, JSON.stringify({ code: 'deadline_exceeded' })],
+    [200, JSON.stringify({ code: 'deadline_exceeded' })],
+  ]) {
+    status = code;
+    rawPayload = Buffer.from(body, 'utf8');
+    await assert.rejects(
+      getAntigravityConversationDirect({ lsAddress: server.lsAddress, csrfToken: 'tok-r7-2', conversationId: rootId }),
+      err => err.reason === 'route_unverified',
+      `HTTP ${code} body=${body} must map to route_unverified`,
+    );
+  }
+
+  // 4. Verify ListConversations HTTP 408 / deadline_exceeded triggers BOTH Rule B disk-scan fallback AND probeAntigravityLsHealth GetConversation fallback!
+  const appData = path.join(fixture.root, 'r7-408-app');
+  const convDir = path.join(appData, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.writeFileSync(path.join(convDir, `${rootId}.pb`), '');
+  listMode = 'fallback_408';
+  status = 408;
+  rawPayload = Buffer.from(JSON.stringify({ code: 'deadline_exceeded' }), 'utf8');
+
+  const listState = createAntigravityListState();
+  const listed = await listAntigravityConversationsDirect({
+    lsAddress: server.lsAddress,
+    csrfToken: 'tok-r7-2',
+    limit: 10,
+    env: { ANTIGRAVITY_APP_DATA_DIR: appData },
+    listState,
+  });
+  assert.deepEqual(listed.conversations.map(c => c.conversation_id), [rootId]);
+
+  const healthState = createAntigravityListState();
+  assert.equal(
+    await probeAntigravityLsHealth({ lsAddress: server.lsAddress, csrfToken: 'tok-r7-2', listState: healthState }),
+    true,
+    'probeAntigravityLsHealth must fall back to GetConversation on HTTP 408 deadline_exceeded',
+  );
+});
+
+test('R7-7 & R7-8: sendAntigravityMessageDirect checks custom env NODE_DEBUG, and localhost non-loopback DNS is rejected before sending CSRF', async t => {
+  const receivedHeaders = [];
+  const server = await mockConnectServer(t, (info, _req, res) => {
+    receivedHeaders.push(info.headers);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      conversation: {
+        id: 'conv-r7-loop',
+        annotations: { title: 'Loopback OK' },
+        state: { runState: 'RUN_STATE_IDLE' },
+      },
+    }));
+  });
+  const port = Number(server.lsAddress.split(':').at(-1));
+  let cliSpawns = 0;
+  const spyExecFile = () => { cliSpawns++; throw new Error('must not spawn CLI'); };
+
+  // 1. R7-7: custom env with NODE_DEBUG or NODE_DEBUG_NATIVE is blocked even when process.env is clean.
+  for (const badEnv of [{ NODE_DEBUG: 'http' }, { NODE_DEBUG_NATIVE: 'tls' }]) {
+    await assert.rejects(
+      sendAntigravityMessageDirect({
+        lsAddress: server.lsAddress,
+        csrfToken: 'secret-csrf-r7',
+        conversationId: 'conv-r7-loop',
+        text: 'hello',
+        env: badEnv,
+        binary: { command: 'fake-agy', prefixArgs: [] },
+        execFileImpl: spyExecFile,
+      }),
+      err => err.reason === 'access_denied' && err.deliveryUnknown === false,
+      `custom env ${JSON.stringify(badEnv)} must reject with access_denied`,
+    );
+  }
+  assert.equal(receivedHeaders.length, 0, 'blocked NODE_DEBUG send must issue 0 RPC requests');
+  assert.equal(cliSpawns, 0, 'blocked NODE_DEBUG send must issue 0 CLI spawns');
+
+  // 2. R7-8: Non-loopback localhost DNS (both { all: true } mixed array and single non-loopback IP) is rejected BEFORE sending CSRF headers!
+  for (const mode of ['all_mixed', 'single_remote']) {
+    const mockLookup = t.mock.method(dns, 'lookup', (_host, opts, cb) => {
+      const callback = typeof opts === 'function' ? opts : cb;
+      const options = typeof opts === 'function' ? {} : (opts || {});
+      if (options.all) {
+        callback(null, mode === 'all_mixed'
+          ? [{ address: '127.0.0.1', family: 4 }, { address: '93.184.216.34', family: 4 }]
+          : [{ address: '192.0.2.1', family: 4 }]);
+      } else {
+        callback(null, '192.0.2.1', 4);
+      }
+    });
+    try {
+      await assert.rejects(
+        getAntigravityConversationDirect({
+          lsAddress: `localhost:${port}`,
+          csrfToken: 'secret-csrf-r7',
+          conversationId: 'conv-r7-loop',
+        }),
+        err => err.reason === 'route_unverified' && err.code === 'ANTIGRAVITY_NON_LOOPBACK' && err.deliveryUnknown === false,
+        `connectRpc must reject non-loopback localhost (${mode})`,
+      );
+      await assert.rejects(
+        sendAntigravityMessageDirect({
+          lsAddress: `localhost:${port}`,
+          csrfToken: 'secret-csrf-r7',
+          conversationId: 'conv-r7-loop',
+          text: 'do not leak',
+          binary: { command: 'fake-agy', prefixArgs: [] },
+          execFileImpl: spyExecFile,
+        }),
+        err => err.reason === 'route_unverified' && err.code === 'ANTIGRAVITY_NON_LOOPBACK' && err.deliveryUnknown === false,
+        `sendViaConnectRpc must reject non-loopback localhost (${mode})`,
+      );
+    } finally {
+      mockLookup.mock.restore();
+    }
+  }
+  assert.equal(receivedHeaders.length, 0, 'non-loopback localhost resolution must never transmit CSRF headers');
+  assert.equal(cliSpawns, 0, 'non-loopback localhost rejection must not fall back to CLI');
+
+  // 3. Valid loopback localhost resolution (127.0.0.1) succeeds cleanly for both connectRpc and sendViaConnectRpc.
+  const okLookup = t.mock.method(dns, 'lookup', (_host, opts, cb) => {
+    const callback = typeof opts === 'function' ? opts : cb;
+    const options = typeof opts === 'function' ? {} : (opts || {});
+    if (options.all) callback(null, [{ address: '127.0.0.1', family: 4 }]);
+    else callback(null, '127.0.0.1', 4);
+  });
+  try {
+    const conv = await getAntigravityConversationDirect({
+      lsAddress: `localhost:${port}`,
+      csrfToken: 'secret-csrf-r7',
+      conversationId: 'conv-r7-loop',
+    });
+    assert.equal(conv.conversation_id, 'conv-r7-loop');
+  } finally {
+    okLookup.mock.restore();
+  }
+});
+
+test('R7-6: Windows .bat/.cmd shims allow metachar parent dirs, unquoted %~dp0, PATH .cmd/.bat, and MSIX App Execution Alias fallback', t => {
+  const filesOnly = known => candidate => known.includes(candidate);
+
+  // 1. Directory containing &, !, ^, ;, % works for %~dp0-relative shims (both quoted and unquoted)!
+  const metaDir = 'C:\\Users\\R&D!^;100%\\.gemini\\antigravity\\bin';
+  const shim = path.win32.join(metaDir, 'agentapi.bat');
+  const exe = path.win32.join(metaDir, 'agy.exe');
+  const relExe = path.win32.resolve(metaDir, '..\\native\\agentapi.exe');
+
+  for (const [content, expected] of [
+    ['@echo off\r\n"%~dp0\\agy.exe" agentapi %*\r\n', { command: exe, prefixArgs: ['agentapi'] }],
+    ['@echo off\r\n%~dp0\\agy.exe agentapi %*\r\n', { command: exe, prefixArgs: ['agentapi'] }],
+    ['@echo off\r\n%~dp0\\..\\native\\agentapi.exe %*\r\n', { command: relExe, prefixArgs: [] }],
+    ['@echo off\r\n%dp0%\\agy.exe %*\r\n', { command: exe, prefixArgs: ['agentapi'] }],
+  ]) {
+    const resolved = resolveAntigravityExecutable({
+      platform: 'win32',
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: shim },
+      exists: filesOnly([shim, exe, relExe]),
+      read: () => content,
+    });
+    assert.deepEqual(resolved, expected, `expected shim to resolve cleanly: ${JSON.stringify(content)}`);
+  }
+
+  // Metacharacters or % authored inside the shim's relative rest or non-%~dp0 target remain rejected!
+  for (const badContent of [
+    '@echo off\r\n"%~dp0\\%EVIL%\\agy.exe" agentapi %*\r\n',
+    '@echo off\r\n"%~dp0\\sub&evil\\agy.exe" agentapi %*\r\n',
+    '@echo off\r\n"C:\\Users\\R&D\\agy.exe" agentapi %*\r\n',
+    '@echo off\r\n"C:\\%LOCALAPPDATA%\\agy.exe" agentapi %*\r\n',
+  ]) {
+    const resolved = resolveAntigravityExecutable({
+      platform: 'win32',
+      env: { MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN: shim },
+      exists: () => true,
+      read: () => badContent,
+    });
+    assert.equal(resolved, null, `unsafe shim content must be rejected: ${JSON.stringify(badContent)}`);
+  }
+
+  // 2. Windows PATH loop discovers agentapi.cmd, agy.cmd, and agy.bat!
+  const pathDir = 'C:\\tools\\ag';
+  const targetAgy = 'C:\\opt\\Antigravity\\agy.exe';
+  const targetApi = 'C:\\opt\\Antigravity\\agentapi.exe';
+  for (const [shimName, targetExe, content, expectedPrefix] of [
+    ['agentapi.cmd', targetApi, `@echo off\r\n"${targetApi}" %*\r\n`, []],
+    ['agy.cmd', targetAgy, `@echo off\r\n"${targetAgy}" %*\r\n`, ['agentapi']],
+    ['agy.bat', targetAgy, `@echo off\r\n"${targetAgy}" agentapi %*\r\n`, ['agentapi']],
+  ]) {
+    const shimPath = path.win32.join(pathDir, shimName);
+    const resolved = resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: '',
+      env: { PATH: pathDir, LOCALAPPDATA: '' },
+      exists: filesOnly([shimPath, targetExe]),
+      read: file => {
+        assert.equal(file, shimPath);
+        return content;
+      },
+    });
+    assert.deepEqual(resolved, { command: targetExe, prefixArgs: expectedPrefix }, `PATH must resolve ${shimName}`);
+  }
+
+  // 3. Windows defaultFileProbe MSIX App Execution Alias fallback (EACCES from statSync on .exe -> lstatSync symlink non-dir + accessSync F_OK).
+  const msixExe = 'C:\\Users\\Alice\\AppData\\Local\\Microsoft\\WindowsApps\\agy.exe';
+  const regularDeniedExe = 'C:\\Users\\Alice\\Denied\\agy.exe';
+  const dirLinkExe = 'C:\\Users\\Alice\\DirLink\\agy.exe';
+  const eacces = () => Object.assign(new Error('EACCES'), { code: 'EACCES' });
+  const enoent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+
+  let accessShouldFail = false;
+  t.mock.method(fs, 'statSync', candidate => {
+    if (candidate === msixExe || candidate === regularDeniedExe || candidate === dirLinkExe) throw eacces();
+    throw enoent();
+  });
+  t.mock.method(fs, 'lstatSync', candidate => {
+    if (candidate === msixExe) return { isSymbolicLink: () => true, isDirectory: () => false };
+    if (candidate === regularDeniedExe) return { isSymbolicLink: () => false, isDirectory: () => false };
+    if (candidate === dirLinkExe) return { isSymbolicLink: () => true, isDirectory: () => true };
+    throw enoent();
+  });
+  t.mock.method(fs, 'accessSync', (candidate, mode) => {
+    if (candidate === msixExe && mode === fs.constants.F_OK && !accessShouldFail) return undefined;
+    throw eacces();
+  });
+
+  assert.deepEqual(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: '',
+      env: { PATH: 'C:\\Users\\Alice\\AppData\\Local\\Microsoft\\WindowsApps', LOCALAPPDATA: '' },
+    }),
+    { command: msixExe, prefixArgs: ['agentapi'] },
+    'MSIX App Execution Alias .exe must resolve via lstatSync symlink + accessSync F_OK fallback',
+  );
+  accessShouldFail = true;
+  assert.equal(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: '',
+      env: { PATH: 'C:\\Users\\Alice\\AppData\\Local\\Microsoft\\WindowsApps', LOCALAPPDATA: '' },
+    }),
+    null,
+    'MSIX alias must fail closed if accessSync(F_OK) fails',
+  );
+  accessShouldFail = false;
+  assert.equal(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: '',
+      env: { PATH: 'C:\\Users\\Alice\\Denied', LOCALAPPDATA: '' },
+    }),
+    null,
+    'non-symlink EACCES .exe must not be accepted',
+  );
+  assert.equal(
+    resolveAntigravityExecutable({
+      platform: 'win32',
+      homeDir: '',
+      env: { PATH: 'C:\\Users\\Alice\\DirLink', LOCALAPPDATA: '' },
+    }),
+    null,
+    'directory-symlink EACCES .exe must not be accepted',
   );
 });

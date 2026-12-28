@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
-import { diagEvent, readDiagnosticEvents, resetDiagnosticsCache, runWithDiagContext } from '../lib/diagnostics.mjs';
+import { diagEvent, diagSpan, MAX_READ_SEGMENT_BYTES, parseLogConfig, readDiagnosticEvents, resetDiagnosticsCache, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { CallDeadlineError, callPhaseOf, inquire, startCall } from '../lib/call-time.mjs';
 import { errorOutcome, failure, sendErrorText } from '../lib/outcome.mjs';
 import { withStateLockAsync } from '../lib/state-lock.mjs';
@@ -707,7 +707,7 @@ test('bridge_panel({}) coalesces concurrent live catalog scans per owner and abo
     registryDir,
     metadata: { 'x-codex-turn-metadata': { thread_id: threadId } },
     env: {
-      CODEX_APP_TOOLS_PIPE_PATH: process.platform === 'win32' ? `\\\\.\\pipe\\unused-${randomUUID()}` : path.join(fixture.root, 'unused.sock'),
+      CODEX_APP_TOOLS_PIPE_PATH: process.platform === 'win32' ? `\\\\.\\pipe\\unused-${randomUUID()}` : `/tmp/unused-${randomUUID().slice(0, 12)}.sock`,
       CLAUDE_CONFIG_DIR: claudeConfigDir,
       MULTI_AGENT_BRIDGE_DAEMON: 'off',
     },
@@ -1475,7 +1475,7 @@ test('publishCodexHost({ skipIfFreshMs }) skips lock/disk write when primary is 
   const fixture = await nativeFixture(t);
   const pipePath = process.platform === 'win32'
     ? `\\\\.\\pipe\\Codex-FreshCase-${randomUUID()}`
-    : path.join(fixture.root, 'codex-fresh.sock');
+    : `/tmp/codex-fresh-${randomUUID().slice(0, 12)}.sock`;
 
   const initial = publishCodexHost({ stateDir: fixture.stateDir, pipePath, threadId: 'fresh-thread-1' });
   assert.equal(initial.threadId, 'fresh-thread-1');
@@ -1857,7 +1857,7 @@ test('R1-7: bridge-service sets accurate call phases for bridge_panel, list_deli
   fs.mkdirSync(registryDir, { recursive: true });
   const codexPipe = process.platform === 'win32'
     ? `\\\\.\\pipe\\phase-test-${randomUUID()}`
-    : path.join(fixture.root, 'phase.sock');
+    : `/tmp/phase-${randomUUID().slice(0, 12)}.sock`;
   const codexDesktopCtx = {
     stateDir: fixture.stateDir,
     registryDir,
@@ -2379,7 +2379,7 @@ test('R2-4: call phase transitions cover list_conversations caller hooks, termin
     t.after(() => precheckCall.dispose());
     const codexPipe = process.platform === 'win32'
       ? `\\\\.\\pipe\\r2-4-precheck-${randomUUID()}`
-      : path.join(fixture.root, 'precheck.sock');
+      : `/tmp/r2-4-precheck-${randomUUID().slice(0, 12)}.sock`;
     await assert.rejects(
       executeBridgeTool('bridge_doctor', {}, {
         stateDir: fixture.stateDir,
@@ -3017,4 +3017,163 @@ test('R5-P2-5: bridge_doctor sets diagnosis.next_action for Desktop-only outboun
       });
     });
   }
+});
+
+test('R7-8: diagnostics logs delivery_unconfirmed on deliveryUnknown, rescans on rollover/pruning races, tail-reads oversized segments, and honors win32 parseLogConfig', async t => {
+  // 8a. diagReasonOf logs delivery_unconfirmed for deliveryUnknown errors and honors error.outcome.reason.
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    const trace1 = 'aa11bb22cc33dd44';
+    const trace2 = 'ee55ff6600112233';
+    const trace3 = '445566778899aabb';
+
+    const rawUnknown = Object.assign(new Error('socket closed post-write'), { deliveryUnknown: true });
+    await assert.rejects(
+      runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'send', trace: trace1 }, async () => {
+        await diagSpan({ phase: 'dispatch' }, () => { throw rawUnknown; });
+      }),
+      err => err === rawUnknown,
+    );
+    const ev1 = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: trace1 });
+    assert.deepEqual(ev1.map(e => [e.phase, e.reason, e.delivered]), [
+      ['dispatch', 'delivery_unconfirmed', 'unknown'],
+      ['finish', 'delivery_unconfirmed', 'unknown'],
+    ]);
+
+    const preWriteTaggedUnknown = failure('dropped after write', 'route_unavailable', { deliveryUnknown: true });
+    await assert.rejects(
+      runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'send', trace: trace2 }, async () => {
+        await diagSpan({ phase: 'dispatch' }, () => { throw preWriteTaggedUnknown; });
+      }),
+      err => err === preWriteTaggedUnknown,
+    );
+    const ev2 = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: trace2 });
+    assert.deepEqual(ev2.map(e => [e.phase, e.reason, e.delivered]), [
+      ['dispatch', 'delivery_unconfirmed', 'unknown'],
+      ['finish', 'delivery_unconfirmed', 'unknown'],
+    ]);
+
+    const withOutcome = Object.assign(new Error('settlement failed'), {
+      reason: 'internal_error',
+      outcome: { reason: 'settlement_failed', delivered: true, retry: 'no' },
+    });
+    await assert.rejects(
+      runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'send', trace: trace3 }, async () => {
+        await diagSpan({ phase: 'settle' }, () => { throw withOutcome; });
+      }),
+      err => err === withOutcome,
+    );
+    const ev3 = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: trace3 });
+    assert.deepEqual(ev3.map(e => [e.phase, e.reason, e.delivered]), [
+      ['settle', 'settlement_failed', true],
+      ['finish', 'settlement_failed', true],
+    ]);
+  }
+
+  // 8b. segmentCache detects external rollover to index + 1 and rescans instead of writing stale segment.
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    resetDiagnosticsCache();
+    const fixedNow = Date.UTC(2026, 11, 20, 12, 0, 0);
+    const opts = { stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug' }, now: () => fixedNow };
+    diagEvent({ comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'before_rollover' }, opts);
+
+    const diagDir = path.join(fixture.stateDir, 'diagnostics');
+    const seg0 = path.join(diagDir, 'bridge-20261220-00.jsonl');
+    const seg1 = path.join(diagDir, 'bridge-20261220-01.jsonl');
+    const seg0Before = fs.readFileSync(seg0, 'utf8');
+    fs.writeFileSync(seg1, `${JSON.stringify({ v: 1, ts: '2026-12-20T12:00:01.000Z', pid: 1, comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'external_seg1' })}\n`, { mode: 0o600 });
+
+    diagEvent({ comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'after_rollover' }, opts);
+    assert.equal(fs.readFileSync(seg0, 'utf8'), seg0Before, 'must not keep appending to stale cached segment 00');
+    assert.match(fs.readFileSync(seg1, 'utf8'), /after_rollover/);
+  }
+
+  // 8c. Pruning race: st.nlink === 0 (POSIX unlinked open fd) and Windows create=false EPERM/EACCES/EBUSY rescan instead of dropping batches.
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    resetDiagnosticsCache();
+    const fixedNow = Date.UTC(2026, 11, 20, 13, 0, 0);
+    const opts = { stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug' }, now: () => fixedNow };
+    diagEvent({ comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'seed_nlink0' }, opts);
+
+    const diagDir = path.join(fixture.stateDir, 'diagnostics');
+    const seg0 = path.join(diagDir, 'bridge-20261220-00.jsonl');
+    const seg1 = path.join(diagDir, 'bridge-20261220-01.jsonl');
+
+    // Simulate unlinked open fd (nlink === 0) on first fstatSync while seg0 was pruned.
+    const origFstat = fs.fstatSync;
+    let simulatedUnlinked = false;
+    t.mock.method(fs, 'fstatSync', (fd, ...rest) => {
+      const st = origFstat(fd, ...rest);
+      if (!simulatedUnlinked) {
+        simulatedUnlinked = true;
+        fs.unlinkSync(seg0);
+        fs.writeFileSync(seg1, `${JSON.stringify({ v: 1, ts: '2026-12-20T13:00:01.000Z', pid: 1, comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'peer_seg1' })}\n`, { mode: 0o600 });
+        return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { nlink: 0 });
+      }
+      return st;
+    });
+    diagEvent({ comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'recovered_after_nlink0' }, opts);
+    fs.fstatSync.mock.restore();
+    assert.equal(simulatedUnlinked, true);
+    assert.ok(readDiagnosticEvents({ stateDir: fixture.stateDir }).some(ev => ev.detail === 'recovered_after_nlink0'));
+
+    if (process.platform === 'win32') {
+      // Simulate Windows STATUS_DELETE_PENDING (EPERM) on cached seg1 (create === false) while seg2 exists.
+      const seg2 = path.join(diagDir, 'bridge-20261220-02.jsonl');
+      const origOpen = fs.openSync;
+      let simulatedDeletePending = false;
+      t.mock.method(fs, 'openSync', (target, flags, ...rest) => {
+        if (!simulatedDeletePending && target === seg1 && !(flags & fs.constants.O_CREAT)) {
+          simulatedDeletePending = true;
+          fs.unlinkSync(seg1);
+          fs.writeFileSync(seg2, `${JSON.stringify({ v: 1, ts: '2026-12-20T13:00:02.000Z', pid: 1, comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'peer_seg2' })}\n`, { mode: 0o600 });
+          throw Object.assign(new Error('STATUS_DELETE_PENDING'), { code: 'EPERM' });
+        }
+        return origOpen(target, flags, ...rest);
+      });
+      diagEvent({ comp: 'mcp', lvl: 'info', op: 'rpc', detail: 'recovered_after_delete_pending' }, opts);
+      fs.openSync.mock.restore();
+      assert.equal(simulatedDeletePending, true);
+      assert.ok(readDiagnosticEvents({ stateDir: fixture.stateDir }).some(ev => ev.detail === 'recovered_after_delete_pending'));
+    }
+  }
+
+  // 8d. Oversized segment (> MAX_READ_SEGMENT_BYTES) reads the LAST maxBytes tail, dropping head & partial leading line.
+  {
+    const fixture = await nativeFixture(t);
+    const diagDir = path.join(fixture.stateDir, 'diagnostics');
+    fs.mkdirSync(diagDir, { recursive: true, mode: 0o700 });
+    const now = Date.UTC(2026, 11, 20, 18, 0, 0);
+    const headSentinel = `${JSON.stringify({ v: 1, ts: '2026-12-20T17:00:00.000Z', pid: 1, comp: 'mcp', lvl: 'error', op: 'send', detail: 'oldest_head_sentinel' })}\n`;
+    const padLine = `${JSON.stringify({ v: 1, ts: '2026-12-20T17:30:00.000Z', pid: 1, comp: 'mcp', lvl: 'error', op: 'send', detail: 'padding_middle_event_for_tail_window' })}\n`;
+    const tailSentinel = `${JSON.stringify({ v: 1, ts: '2026-12-20T17:59:59.000Z', pid: 1, comp: 'mcp', lvl: 'error', op: 'send', detail: 'newest_tail_sentinel' })}\n`;
+    const repeatCount = Math.ceil((MAX_READ_SEGMENT_BYTES + 64 * 1024) / Buffer.byteLength(padLine, 'utf8'));
+    fs.writeFileSync(path.join(diagDir, 'bridge-20261220-00.jsonl'), headSentinel + padLine.repeat(repeatCount) + tailSentinel, { mode: 0o600 });
+
+    const tailEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, limit: 10_000, now });
+    assert.ok(tailEvents.length > 100);
+    assert.equal(tailEvents.at(-1).detail, 'newest_tail_sentinel', 'oversized segment must preserve newest tail events');
+    assert.equal(tailEvents.some(ev => ev.detail === 'oldest_head_sentinel'), false, 'oversized segment must drop events older than the 544 KiB tail window');
+  }
+
+  // 8e. parseLogConfig honors last-key case-insensitive lookup on win32 and exact-case on POSIX.
+  assert.deepEqual(parseLogConfig({ multi_agent_bridge_log: 'debug,stderr' }, { platform: 'win32' }), { level: 'debug', stderr: true });
+  assert.deepEqual(
+    parseLogConfig({ MULTI_AGENT_BRIDGE_LOG: 'debug', multi_agent_bridge_log: 'error' }, { platform: 'win32' }),
+    { level: 'error', stderr: false },
+  );
+  assert.deepEqual(
+    parseLogConfig({ MULTI_AGENT_BRIDGE_LOG: 'debug', multi_agent_bridge_log: '' }, { platform: 'win32' }),
+    { level: 'warn', stderr: false },
+  );
+  assert.deepEqual(
+    parseLogConfig({ MULTI_AGENT_BRIDGE_LOG: 'debug', multi_agent_bridge_log: 'off' }, { platform: 'darwin' }),
+    { level: 'debug', stderr: false },
+  );
+  assert.deepEqual(parseLogConfig({ multi_agent_bridge_log: 'debug' }, { platform: 'darwin' }), { level: 'warn', stderr: false });
 });

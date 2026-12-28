@@ -454,7 +454,7 @@ export async function runAntigravityCallerHook({
           typeof rawLsAddress === 'string' && rawLsAddress.trim() &&
           typeof rawCsrfToken === 'string' && rawCsrfToken.trim(),
         );
-        if (hasLsEnv && readEnvLast(env, 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST', platform) !== 'off' &&
+        if (hasLsEnv && !isSubagentPayload && readEnvLast(env, 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST', platform) !== 'off' &&
             getPinned().MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST !== 'off') {
           const hostStateDir = hookStateDir ?? resolveHookStateDir(env, getPinned, platform);
           maybeAutoStartHost({ stateDir: hostStateDir, env, spawnImpl, now });

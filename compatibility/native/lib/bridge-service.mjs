@@ -8,11 +8,12 @@ import { publicDelivery } from './delivery.mjs';
 import { annotateDiag, currentTraceId, diagSpan, hashRef, readRecentDoctorDiagnostics, runWithDiagContext } from './diagnostics.mjs';
 import { legacyEnvironmentWarnings } from './legacy-environment.mjs';
 import { manualSend, retryManualNotice } from './manual-service.mjs';
-import { REASONS, errorOutcome, failure, outcome, sendErrorText } from './outcome.mjs';
+import { REASONS, errorOutcome, failure, isRetryableFailedOutcome, outcome, sendErrorText } from './outcome.mjs';
 import { antigravityConversationId, hasAntigravityCallerMetadata, hasAntigravitySubagentMetadata, resolveAntigravityCaller } from './providers/antigravity/caller.mjs';
 import { callerSessionId, resolveClaudeCaller } from './providers/claude/sessions.mjs';
 import { publishCodexHost } from './providers/codex/host.mjs';
 import { codexIdentity, codexThreadId, hasCodexCallerMetadata, shouldReportTerminalUnavailable } from './providers/codex/index.mjs';
+import { readEnv } from './providers/opencode/binary.mjs';
 import { hasOpenCodeCallerMetadata, resolveOpenCodeCaller } from './providers/opencode/caller.mjs';
 import { antigravityProvider, claudeProvider, codexProvider, DEFAULT_PANEL_APP, getPeerProvider, getProvider, opencodeProvider, panelProviderDescriptors, PEER_PROVIDER_IDS, PROVIDER_IDS, PROVIDERS } from './providers/index.mjs';
 import { ensureStateDirectory, stateDirectoryPrivacyWarning, stateDirectoryWarning } from './state-directory.mjs';
@@ -56,15 +57,15 @@ const codexHint = env => !env.CLAUDE_CODE_MESSAGING_SOCKET && Boolean(env.CODEX_
 const ambientAntigravityHint = env => !env.CLAUDE_CODE_MESSAGING_SOCKET && Boolean(
   env.ANTIGRAVITY_CONVERSATION_ID || (env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN),
 );
-function hasExplicitAntigravityCaller(meta, env, context = {}) {
+function hasExplicitAntigravityCaller(meta, env, context = {}, platform = context?.platform ?? process.platform) {
   let hasAgMeta = false;
   try { hasAgMeta = hasAntigravityCallerMetadata(meta); } catch { hasAgMeta = true; }
-  return hasAgMeta || Boolean(context.antigravityClient) || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity';
+  return hasAgMeta || Boolean(context.antigravityClient) || readEnv(env, 'MULTI_AGENT_BRIDGE_CLIENT', platform) === 'antigravity';
 }
-function hasExplicitOpenCodeCaller(meta, env, context = {}) {
+function hasExplicitOpenCodeCaller(meta, env, context = {}, platform = context?.platform ?? process.platform) {
   let hasOcMeta = false;
   try { hasOcMeta = hasOpenCodeCallerMetadata(meta); } catch { hasOcMeta = true; }
-  return hasOcMeta || Boolean(context.opencodeClient) || env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode';
+  return hasOcMeta || Boolean(context.opencodeClient) || readEnv(env, 'MULTI_AGENT_BRIDGE_CLIENT', platform) === 'opencode';
 }
 function hasRegisteredClaudeParent(context, config) {
   return context.claudeClient === true ||
@@ -72,27 +73,28 @@ function hasRegisteredClaudeParent(context, config) {
     context.callerSessionId != null ||
     callerSessionId({ registryDir: config.registryDir, parentPid: context.parentPid ?? process.ppid }) !== null;
 }
-function isExplicitClient(context, env, client) {
-  if (context.claudeClient === true) return false;
-  if (context.antigravityClient === true) return client === 'antigravity';
-  if (context.opencodeClient === true) return client === 'opencode';
-  return env.MULTI_AGENT_BRIDGE_CLIENT === client;
+function isExplicitClient(context, env, client, platform = context?.platform ?? process.platform) {
+  if (context?.claudeClient === true) return false;
+  if (context?.antigravityClient === true) return client === 'antigravity';
+  if (context?.opencodeClient === true) return client === 'opencode';
+  return readEnv(env, 'MULTI_AGENT_BRIDGE_CLIENT', platform) === client;
 }
 // A nested MCP client can inherit its launcher's Claude messaging socket.
 export function usesClaudeIdentity(context, env) {
+  const platform = context?.platform ?? process.platform;
   return context.claudeClient === true || Boolean(env.CLAUDE_CODE_MESSAGING_SOCKET &&
-    !isExplicitClient(context, env, 'antigravity') && !isExplicitClient(context, env, 'opencode'));
+    !isExplicitClient(context, env, 'antigravity', platform) && !isExplicitClient(context, env, 'opencode', platform));
 }
 function shouldUseAntigravityCaller(context, config, meta) {
   if (usesClaudeIdentity(context, config.env)) return false;
-  if (isExplicitClient(context, config.env, 'opencode')) return false;
-  if (hasExplicitAntigravityCaller(meta, config.env, context)) return true;
+  if (isExplicitClient(context, config.env, 'opencode', config.platform)) return false;
+  if (hasExplicitAntigravityCaller(meta, config.env, context, config.platform)) return true;
   return ambientAntigravityHint(config.env) && !codexHint(config.env) && !hasRegisteredClaudeParent(context, config);
 }
 function shouldUseOpenCodeCaller(context, config, meta) {
   if (usesClaudeIdentity(context, config.env)) return false;
-  if (isExplicitClient(context, config.env, 'antigravity')) return false;
-  return hasExplicitOpenCodeCaller(meta, config.env, context);
+  if (isExplicitClient(context, config.env, 'antigravity', config.platform)) return false;
+  return hasExplicitOpenCodeCaller(meta, config.env, context, config.platform);
 }
 
 const hasReason = reason => typeof reason === 'string' && Object.hasOwn(REASONS, reason);
@@ -497,8 +499,16 @@ const explicitRouteAdvice = 'Confirm with the user whether the session is open i
 function replay(record) {
   if (record.status === 'submitted') return { delivery: publicDelivery(record), outcome: outcome('already_submitted', { record }) };
   if (record.status === 'failed' && hasReason(record.reason) && REASONS[record.reason].delivered === false) {
+    const out = outcome(record.reason, { record });
+    if (REASONS[record.reason].retry === 'inspect') {
+      throw failure(
+        'No new send was made. Check the receiving conversation and list_deliveries before sending again, and do not reuse this message_id.',
+        record.reason,
+        { outcome: out },
+      );
+    }
     const repair = record.retry === 'new_id' ? explicitRouteAdvice : record.reason === 'queued_message_too_long' ? 'Shorten the message and use a new ID.' : 'To retry after fixing the cause, use retry_failed: true with the original ID, route and text.';
-    throw failure(`No new send was made. This ID has a recorded no-write failure. ${repair}`, record.reason, { outcome: outcome(record.reason, { record }) });
+    throw failure(`No new send was made. This ID has a recorded no-write failure. ${repair}`, record.reason, { outcome: out });
   }
   const [text, reason] = record.status === 'sending'
     ? ['No new send was made: the first attempt with this message_id is still in progress. Let it finish, then check list_deliveries.', 'in_flight']
@@ -540,21 +550,16 @@ async function listConversations(args, context, config) {
     }
   }
   if (isOcCaller) {
-    try {
-      await resolveOpenCodeCaller({
-        metadata: meta,
-        env: config.env,
-        platform: config.platform,
-        signal: context.signal,
-        opencode: config.opencode,
-        opencodeClient: Boolean(context.opencodeClient),
-        verify: false,
-        fallbackToOsHome: config.env === process.env,
-      });
-    } catch (error) {
-      throwIfStopped(context.signal);
-      if (error?.reason === 'access_denied' || isExplicitClient(context, config.env, 'opencode')) throw error;
-    }
+    await resolveOpenCodeCaller({
+      metadata: meta,
+      env: config.env,
+      platform: config.platform,
+      signal: context.signal,
+      opencode: config.opencode,
+      opencodeClient: Boolean(context.opencodeClient),
+      verify: false,
+      fallbackToOsHome: config.env === process.env,
+    });
   }
   const needsCodexCaller = provider.listRequiresCaller && notClaude && !isAgCaller && !isOcCaller && (allowCodexMeta || codexHint(config.env));
   const who = needsCodexCaller
@@ -608,7 +613,8 @@ async function sendMessage(args, context, config, who) {
     const prior = await repairSettlement(lookup.session, lookup.prior, signal);
     const retryFailed = args.retry_failed === true && typeof args.message_id === 'string';
     if (args.retry_failed === true && !prior) throw failure('Retry requires an existing explicit message_id with a recorded no-write failure on this route. No new send was made.', 'invalid_argument');
-    if (prior && retryFailed && prior.retryable && prior.requestedTransport !== draft.requestedTransport) {
+    const priorRetryable = Boolean(prior?.retryable && isRetryableFailedOutcome(prior.reason, prior.retry));
+    if (prior && retryFailed && priorRetryable && prior.requestedTransport !== draft.requestedTransport) {
       if (prior.requestedTransport === undefined) {
         throw failure(
           'No new send was made. This message_id was recorded without a bound transport. Retrying requires a fresh message_id without retry_failed.',
@@ -622,7 +628,7 @@ async function sendMessage(args, context, config, who) {
         { record: prior },
       );
     }
-    if (prior && !(retryFailed && prior.retryable && prior.requestedTransport === draft.requestedTransport)) {
+    if (prior && !(retryFailed && priorRetryable && prior.requestedTransport === draft.requestedTransport)) {
       span.annotate({ detail: 'replay' });
       if (prior.interrupted) {
         let current;
@@ -745,6 +751,8 @@ const PANEL_SCAN_ENV_KEYS = Object.freeze([
   'CODEX_HOME',
   'USERPROFILE',
   'HOME',
+  'NODE_DEBUG',
+  'NODE_DEBUG_NATIVE',
 ]);
 const panelAdapterIds = new WeakMap();
 let nextPanelAdapterId = 1;
@@ -762,13 +770,13 @@ function panelAdapterKey(value) {
 }
 
 function readPanelEnvValue(env, key, platform) {
-  if (!env || typeof env !== 'object') return '';
+  if (!env || typeof env !== 'object') return null;
   if (platform === 'win32') {
     const upper = key.toUpperCase();
     const matched = Object.keys(env).findLast(k => k.toUpperCase() === upper);
-    return matched !== undefined && env[matched] != null ? String(env[matched]) : '';
+    return matched !== undefined && env[matched] != null ? String(env[matched]) : null;
   }
-  return Object.hasOwn(env, key) && env[key] != null ? String(env[key]) : '';
+  return Object.hasOwn(env, key) && env[key] != null ? String(env[key]) : null;
 }
 
 function safeDiagStateDir(context) {
@@ -791,6 +799,7 @@ function panelScanKey({ config, context, ownerThreadId }) {
     normState,
     normRegistry,
     ownerThreadId,
+    config.env === process.env,
     ...PANEL_SCAN_ENV_KEYS.map(key => readPanelEnvValue(env, key, platform)),
     panelAdapterKey(config.antigravity),
     panelAdapterKey(config.opencode),
@@ -804,11 +813,7 @@ function runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan, a
   let entry = inFlightPanelScans.get(key);
   const joined = Boolean(entry);
   if (!entry) {
-    const callerRemaining = remainingMs(signal);
-    const deadlineMs = Number.isFinite(callerRemaining)
-      ? Math.min(CALL_DEADLINE_MS, Math.max(0, callerRemaining))
-      : CALL_DEADLINE_MS;
-    const upstream = startCall({ deadlineMs });
+    const upstream = startCall({ deadlineMs: CALL_DEADLINE_MS });
     setCallPhase(upstream.signal, 'route');
     const created = { upstream, waiters: 0, promise: null };
     inFlightPanelScans.set(key, created);
@@ -858,11 +863,10 @@ function runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan, a
         entry.waiters--;
         try {
           throwIfStopped(signal);
-        } catch (stoppedError) {
-          reject(stoppedError);
-          return;
+          resolve(structuredClone(result));
+        } catch (err) {
+          reject(err);
         }
-        resolve(structuredClone(result));
       },
       error => {
         if (settled) return;
@@ -871,15 +875,15 @@ function runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan, a
         entry.waiters--;
         try {
           throwIfStopped(signal);
-        } catch (stoppedError) {
-          reject(stoppedError);
-          return;
-        }
-        const upstreamExpired = (entry.upstream.signal.aborted && entry.upstream.signal.reason?.code === 'BRIDGE_DEADLINE') ||
-          (!entry.upstream.signal.aborted && remainingMs(entry.upstream.signal) <= 0);
-        if (joined && allowRetry && error?.code === 'BRIDGE_DEADLINE' && upstreamExpired) {
-          runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan, allowRetry: false })
-            .then(resolve, reject);
+          const upstreamExpired = (entry.upstream.signal.aborted && entry.upstream.signal.reason?.code === 'BRIDGE_DEADLINE') ||
+            (!entry.upstream.signal.aborted && remainingMs(entry.upstream.signal) <= 0);
+          if (joined && allowRetry && error?.code === 'BRIDGE_DEADLINE' && upstreamExpired) {
+            runCoalescedPanelScan({ config, context, ownerThreadId, signal, scan, allowRetry: false })
+              .then(resolve, reject);
+            return;
+          }
+        } catch (err) {
+          reject(err);
           return;
         }
         reject(error);

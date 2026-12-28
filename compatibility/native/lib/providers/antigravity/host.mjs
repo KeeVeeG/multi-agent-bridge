@@ -34,6 +34,7 @@ const VERSION_TOKEN_RE = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/;
 const validVersion = value => (typeof value === 'string' && VERSION_TOKEN_RE.test(value) ? value : null);
 const hostRuntimeVersion = validVersion(runtimeVersion.split('+')[0]) ?? runtimeVersion;
 const MAX_BG_BATCHES_PER_CYCLE = 40;
+const CALLER_GET_TIMEOUT_MS = 6_000;
 const HOST_FILE = 'antigravity-host.json';
 const LS_EXITED_FILE = 'ls-exited.json';
 const MAX_LS_EXITED_BYTES = 512;
@@ -967,6 +968,7 @@ export async function startAntigravityHostServer({
           csrfToken,
           conversationId: body.conversationId,
           signal: reqController.signal,
+          ...(body.forCaller === true ? { timeoutMs: CALLER_GET_TIMEOUT_MS } : {}),
         });
         if (!record.isSubagent) listState.recordKnownRoot(record.conversation_id);
         const { isSubagent, ...publicRecord } = record;
@@ -1008,6 +1010,13 @@ export async function startAntigravityHostServer({
             conversationId: body.conversationId,
             signal: reqController.signal,
           }));
+          if (target?.isSubagent) {
+            throw failure(
+              'Cannot message an Antigravity subagent conversation; address its main conversation instead.',
+              'target_unavailable',
+              { deliveryUnknown: false },
+            );
+          }
           const sent = await sendAntigravityMessageDirect({
             lsAddress: parsedAddr.address,
             csrfToken,
@@ -1574,7 +1583,12 @@ async function getFromHostGroups(groups, conversationId, signal, forCaller = fal
     let unknownRole = false;
     for (const host of group) {
       try {
-        const { result } = await requestAntigravityHost(host, '/get', body, { signal });
+        const { result } = await requestAntigravityHost(
+          host,
+          '/get',
+          body,
+          { signal, ...(forCaller ? { timeoutMs: CALLER_GET_TIMEOUT_MS } : {}) },
+        );
         // Legacy sidecars omit isSubagent even for children. An explicit answer
         // from another sidecar on this same LS can resolve the uncertainty.
         if (forCaller && (result?.conversation_id !== conversationId || typeof result.isSubagent !== 'boolean')) {
@@ -1624,7 +1638,13 @@ async function resolveWithDirectLs({ stateDir, env, conversationId, signal, forC
   let direct;
   let directError;
   try {
-    direct = await getAntigravityConversationDirect({ lsAddress, csrfToken, conversationId, signal });
+    direct = await getAntigravityConversationDirect({
+      lsAddress,
+      csrfToken,
+      conversationId,
+      signal,
+      ...(forCaller ? { timeoutMs: CALLER_GET_TIMEOUT_MS } : {}),
+    });
     if (forCaller || preferredDirect) return { target: direct, host: null };
   } catch (error) {
     throwIfStopped(signal);
@@ -1729,6 +1749,13 @@ export async function sendToAntigravity({
     const { target, host } = await resolveWithDirectLs({
       stateDir, env, conversationId, signal, preferredDirect, preferredHost, failedPreferredError,
     });
+    if (target?.isSubagent) {
+      throw failure(
+        'Cannot message an Antigravity subagent conversation; address its main conversation instead.',
+        'target_unavailable',
+        { deliveryUnknown: false },
+      );
+    }
     if (host) {
       const response = await requestAntigravityHost(
         host,
@@ -1771,6 +1798,13 @@ export async function sendToAntigravity({
     const found = await getFromHostGroups(groupHostsByLsKey(candidates), conversationId, signal);
     if (!found.host) {
       throw found.archivedError ?? found.lastError ?? failedPreferredError ?? found.targetMissingError ?? failure('No registered Antigravity host could verify the selected conversation.', 'route_unavailable');
+    }
+    if (found.result?.isSubagent) {
+      throw failure(
+        'Cannot message an Antigravity subagent conversation; address its main conversation instead.',
+        'target_unavailable',
+        { deliveryUnknown: false },
+      );
     }
     chosen = found.host;
     resolvedTargetStatus = found.result?.status ?? resolvedTargetStatus;

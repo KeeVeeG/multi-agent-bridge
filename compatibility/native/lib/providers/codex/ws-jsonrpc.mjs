@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 
 export const MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
 const WEBSOCKET_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const protocolError = message => Object.assign(new Error(message), { reason: 'protocol_incompatible' });
 
 export function upgradeRequest(path = '/') {
   const key = randomBytes(16).toString('base64');
@@ -47,7 +48,7 @@ export function readFrameLength(buffer, tooLarge) {
   if (short === 126) return buffer.length < 4 ? null : { length: buffer.readUInt16BE(2), offset: 4 };
   if (buffer.length < 10) return null;
   const wide = buffer.readBigUInt64BE(2);
-  if (wide > BigInt(MAX_MESSAGE_BYTES)) throw new Error(tooLarge);
+  if (wide > BigInt(MAX_MESSAGE_BYTES)) throw protocolError(tooLarge);
   return { length: Number(wide), offset: 10 };
 }
 
@@ -101,23 +102,23 @@ export class FrameDecoder {
     if (!this.#upgraded) {
       const end = this.#buffer.indexOf('\r\n\r\n', Math.max(0, previous - 3));
       if (end < 0) {
-        if (this.#buffer.length > 16384) throw new Error('Codex daemon upgrade response is too large.');
+        if (this.#buffer.length > 16384) throw protocolError('Codex daemon upgrade response is too large.');
         return;
       }
-      if (end + 4 > 16384) throw new Error('Codex daemon upgrade response is too large.');
+      if (end + 4 > 16384) throw protocolError('Codex daemon upgrade response is too large.');
       const head = this.#buffer.subarray(0, end).toString('latin1');
       if (/^HTTP\/1\.1 (401|403)\b/.test(head)) throw Object.assign(new Error('Access to the Codex daemon was denied. Check authorization.'), { reason: 'access_denied' });
-      if (!/^HTTP\/1\.1 101\b/.test(head)) throw new Error('Codex daemon refused the WebSocket upgrade.');
+      if (!/^HTTP\/1\.1 101\b/.test(head)) throw protocolError('Codex daemon refused the WebSocket upgrade.');
       const received = /^sec-websocket-accept:\s*(.+)$/im.exec(head)?.[1]?.trim();
-      if (received !== this.#accept) throw new Error('Codex daemon returned an invalid WebSocket accept key.');
+      if (received !== this.#accept) throw protocolError('Codex daemon returned an invalid WebSocket accept key.');
       const headers = new Map();
       for (const line of head.split('\r\n').slice(1)) {
         const colon = line.indexOf(':'); const name = line.slice(0, colon).toLowerCase();
-        if (colon < 1 || headers.has(name)) throw new Error('Invalid Codex daemon upgrade headers.');
+        if (colon < 1 || headers.has(name)) throw protocolError('Invalid Codex daemon upgrade headers.');
         headers.set(name, line.slice(colon + 1).trim().toLowerCase());
       }
       if (headers.get('upgrade') !== 'websocket' || !headers.get('connection')?.split(/\s*,\s*/).includes('upgrade') ||
-          headers.has('sec-websocket-extensions') || headers.has('sec-websocket-protocol')) throw new Error('Invalid Codex daemon upgrade headers.');
+          headers.has('sec-websocket-extensions') || headers.has('sec-websocket-protocol')) throw protocolError('Invalid Codex daemon upgrade headers.');
       this.#buffer = this.#buffer.subarray(end + 4);
       this.#upgraded = true;
       events.push({ type: 'open' });
@@ -129,12 +130,22 @@ export class FrameDecoder {
       const fin = (first & 0x80) !== 0;
       const opcode = first & 0x0f;
       // No extension was negotiated, so every reserved bit must be clear.
-      if (first & 0x70) throw new Error('Codex daemon sent a frame with reserved bits set.');
+      if (first & 0x70) throw protocolError('Codex daemon sent a frame with reserved bits set.');
       const masked = (second & 0x80) !== 0;
-      if (masked !== this.#clientFrames) throw new Error('Invalid Codex daemon frame masking.');
+      if (masked !== this.#clientFrames) throw protocolError('Invalid Codex daemon frame masking.');
       const header = readFrameLength(this.#buffer, 'Codex daemon frame exceeds 8 MiB.');
       if (!header) return;
       const { length, offset } = header;
+      if (opcode >= 0x8) {
+        if (!fin || length > 125 || (opcode === 0x8 && length === 1)) throw protocolError('Codex daemon sent an invalid control frame.');
+        if (opcode !== 0x8 && opcode !== 0x9 && opcode !== 0xa) throw protocolError('Codex daemon sent an unsupported frame type.');
+      } else {
+        if (opcode === 0x2) throw protocolError('Codex daemon sent an unsupported binary frame.');
+        if (opcode !== 0x1 && opcode !== 0x0) throw protocolError('Codex daemon sent an unsupported frame type.');
+        if (opcode === 0x0 && this.#parts.length === 0) throw protocolError('Codex daemon sent an unexpected continuation frame.');
+        if (opcode === 0x1 && this.#parts.length > 0) throw protocolError('Codex daemon started a new message before finishing the previous one.');
+        if (this.#partBytes + length > MAX_MESSAGE_BYTES) throw protocolError('Codex daemon message exceeds 8 MiB.');
+      }
       const maskLength = masked ? 4 : 0;
       if (this.#buffer.length < offset + maskLength + length) return;
       const payload = Buffer.from(this.#buffer.subarray(offset + maskLength, offset + maskLength + length));
@@ -144,23 +155,16 @@ export class FrameDecoder {
       }
       this.#buffer = this.#buffer.subarray(offset + maskLength + length);
       if (opcode >= 0x8) {
-        if (!fin || length > 125 || (opcode === 0x8 && length === 1)) throw new Error('Codex daemon sent an invalid control frame.');
         if (opcode === 0x8) events.push({ type: 'close', ...(length >= 2 ? { code: payload.readUInt16BE(0) } : {}) });
         else if (opcode === 0x9) events.push({ type: 'ping', payload });
-        else if (opcode !== 0xa) throw new Error('Codex daemon sent an unsupported frame type.');
         continue;
       }
-      if (opcode === 0x2) throw new Error('Codex daemon sent an unsupported binary frame.');
-      if (opcode !== 0x1 && opcode !== 0x0) throw new Error('Codex daemon sent an unsupported frame type.');
-      if (opcode === 0x0 && this.#parts.length === 0) throw new Error('Codex daemon sent an unexpected continuation frame.');
-      if (opcode === 0x1 && this.#parts.length > 0) throw new Error('Codex daemon started a new message before finishing the previous one.');
       this.#parts.push(payload);
       this.#partBytes += payload.length;
-      if (this.#partBytes > MAX_MESSAGE_BYTES) throw new Error('Codex daemon message exceeds 8 MiB.');
       if (fin) {
         let text;
         try { text = new TextDecoder('utf-8', { fatal: true }).decode(this.#parts.length === 1 ? this.#parts[0] : Buffer.concat(this.#parts)); }
-        catch { throw new Error('Invalid UTF-8 in a Codex daemon frame.'); }
+        catch { throw protocolError('Invalid UTF-8 in a Codex daemon frame.'); }
         events.push({ type: 'text', text });
         this.#parts = []; this.#partBytes = 0;
       }

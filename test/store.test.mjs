@@ -6,11 +6,12 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import {
   defaultStateDir, createSession, getSession, loadSession, readSession, updateSession,
-  recordMessage, finishMessage, getMessages, withStateLock, allocateOrder,
+  recordMessage, finishMessage, getMessages, withStateLock, allocateOrder, retryableFailure,
 } from '../lib/store.mjs';
 import { readBoundedJson, replaceTextSync } from '../lib/state-files.mjs';
-import { pinnedPowerShellPath } from '../lib/child-env.mjs';
-import { hasUnsafeNodeDebug } from '../lib/node-debug.mjs';
+import { isLocalAbsolutePath, pinnedPowerShellPath, scrubChildEnv } from '../lib/child-env.mjs';
+import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.mjs';
+import { formatSenderLabel, truncateEscaped } from '../lib/peer-framing.mjs';
 import { defaultStatePath, ensureStateDirectory, stateDirectoryWarning } from '../lib/state-directory.mjs';
 import { nativeFixture as fixture } from './native-helpers.mjs';
 
@@ -659,21 +660,71 @@ test('C4-P2#7: allocateOrder retries transient Windows sharing errors and concur
   }
 });
 
-test('C4-P2#10: hasUnsafeNodeDebug parses custom env NODE_DEBUG and NODE_DEBUG_NATIVE with case-insensitive keys and wildcards', () => {
+test('C4-P2#10: hasUnsafeNodeDebug parses custom env NODE_DEBUG and NODE_DEBUG_NATIVE with win32 case-insensitive keys, POSIX exact-case keys, wildcards, and TLS flags', async () => {
   assert.equal(hasUnsafeNodeDebug({}), false);
   assert.equal(hasUnsafeNodeDebug(null), false);
   assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: '' }), false);
   assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: 'fs,cluster,module' }), false);
   assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: 'http?' }), false);
   assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: 'http' }), true);
-  assert.equal(hasUnsafeNodeDebug({ node_debug: 'HTTP*' }), true);
-  assert.equal(hasUnsafeNodeDebug({ Node_Debug: 'foo, *_process ,bar' }), true);
+  assert.equal(hasUnsafeNodeDebug({ node_debug: 'HTTP*' }, { platform: 'win32' }), true);
+  assert.equal(hasUnsafeNodeDebug({ Node_Debug: 'foo, *_process ,bar' }, { platform: 'win32' }), true);
   assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: '*' }), true);
-  assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: 'http', node_debug: '' }), false, 'last-key override clears earlier key');
-  assert.equal(hasUnsafeNodeDebug({ node_debug: '', NODE_DEBUG: 'tls' }), true, 'last-key override enables later key');
-  assert.equal(hasUnsafeNodeDebug({ node_debug_native: 'tls' }), true);
+  assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: 'http', node_debug: '' }, { platform: 'win32' }), false, 'win32 last-key override clears earlier key');
+  assert.equal(hasUnsafeNodeDebug({ node_debug: '', NODE_DEBUG: 'tls' }, { platform: 'win32' }), true, 'win32 last-key override enables later key');
+  assert.equal(hasUnsafeNodeDebug({ node_debug_native: 'tls' }, { platform: 'win32' }), true);
   assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG_NATIVE: '   ' }), false);
   assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG_NATIVE: '1' }), true);
+
+  // R7-9: On POSIX, exact uppercase lookup prevents lowercase keys from shadowing active NODE_DEBUG / NODE_DEBUG_NATIVE / NODE_OPTIONS.
+  for (const platform of ['darwin', 'linux']) {
+    assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG_NATIVE: '1', node_debug_native: '' }, { platform }), true);
+    assert.equal(hasUnsafeNodeDebug({ NODE_DEBUG: 'http', node_debug: '' }, { platform }), true);
+    assert.equal(hasUnsafeNodeDebug({ NODE_OPTIONS: '--trace-tls', node_options: '' }, { platform }), true);
+    assert.equal(hasUnsafeNodeDebug({ node_debug_native: 'tls' }, { platform }), false);
+    assert.equal(hasUnsafeNodeDebug({ node_debug: 'http' }, { platform }), false);
+  }
+
+  // R7-9: NODE_OPTIONS and process.execArgv detect --trace-tls and --tls-keylog (including underscore aliases).
+  for (const opts of [
+    '--trace-tls',
+    '--trace_tls',
+    '--tls-keylog',
+    '--tls_keylog',
+    '--tls-keylog=/tmp/keys.log',
+    '--tls-keylog="/tmp/my keys.log"',
+    '--tls_keylog=/tmp/keys.log',
+    '--require=/a.js --trace-tls --max-old-space-size=4096',
+    '--max-old-space-size=4096 --tls-keylog /tmp/keys.log',
+  ]) {
+    assert.equal(hasUnsafeNodeDebug({ NODE_OPTIONS: opts }), true, `expected unsafe for NODE_OPTIONS=${opts}`);
+  }
+  for (const opts of [
+    '',
+    '   ',
+    '--max-old-space-size=4096',
+    '--require=/tmp/trace-tls.js',
+    '--require="/tmp/my --tls-keylog.js"',
+  ]) {
+    assert.equal(hasUnsafeNodeDebug({ NODE_OPTIONS: opts }), false, `expected safe for NODE_OPTIONS=${opts}`);
+  }
+  assert.equal(hasUnsafeNodeDebug({ node_options: '--tls-keylog=/tmp/k' }, { platform: 'win32' }), true);
+  assert.match(UNSAFE_NODE_DEBUG_ADVICE, /--trace-tls/);
+  assert.match(UNSAFE_NODE_DEBUG_ADVICE, /--tls-keylog/);
+
+  // Real subprocess with process.execArgv carrying --trace-tls and --tls-keylog=...
+  const nodeDebugUrl = new URL('../lib/node-debug.mjs', import.meta.url).href;
+  const probeScript = `import { hasUnsafeNodeDebug } from ${JSON.stringify(nodeDebugUrl)}; process.stdout.write(String(hasUnsafeNodeDebug()));`;
+  const keylogSink = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  for (const flag of ['--trace-tls', `--tls-keylog=${keylogSink}`]) {
+    const res = spawnSync(process.execPath, [flag, '--input-type=module', '-e', probeScript], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
+    });
+    assert.equal(res.status, 0, `${flag} probe exited ${res.status}: ${res.stderr}`);
+    assert.equal(res.stdout, 'true', `process.execArgv ${flag} must trigger hasUnsafeNodeDebug()`);
+  }
 });
 
 test('R2-C4-P2#9: createSession fails closed with state_unavailable on dangling symlink state.json without overwriting it', async t => {
@@ -743,4 +794,141 @@ test('R2-C4-P2#10a: pinnedPowerShellPath honors last-key-wins case-insensitive S
     () => pinnedPowerShellPath({ SystemRoot: 'C:\\Windows', systemroot: '\\\\server\\share' }),
     /local Windows drive path/,
   );
+});
+
+test('R7-2: createSession uses realpathSync.native and compares state.cwd case-insensitively on win32', async t => {
+  const setup = await fixture(t);
+  const canonicalCwd = fs.realpathSync.native(setup.cwd);
+  if (process.platform === 'win32') {
+    const flipDrive = p => (/^[A-Z]:/.test(p) ? p[0].toLowerCase() : p[0].toUpperCase()) + p.slice(1);
+    const created = createSession({ stateDir: setup.stateDir, threadId: 'win-case-cwd', cwd: flipDrive(setup.cwd) });
+    assert.equal(created.cwd, canonicalCwd, 'new session must persist canonical fs.realpathSync.native cwd');
+
+    // Simulate a v1.0.6 ledger that recorded lowercase drive/path spelling.
+    updateSession(created, state => { state.cwd = canonicalCwd.toLowerCase(); });
+    const reopened = createSession({ stateDir: setup.stateDir, threadId: 'win-case-cwd', cwd: canonicalCwd });
+    assert.equal(reopened.key, created.key);
+  } else {
+    const aliasCwd = path.join(setup.root, 'cwd-alias');
+    fs.symlinkSync(setup.cwd, aliasCwd, 'dir');
+    const created = createSession({ stateDir: setup.stateDir, threadId: 'posix-real-cwd', cwd: aliasCwd });
+    assert.equal(created.cwd, canonicalCwd);
+  }
+  const otherDir = path.join(setup.root, 'other-dir-r7-2');
+  fs.mkdirSync(otherDir);
+  const boundId = process.platform === 'win32' ? 'win-case-cwd' : 'posix-real-cwd';
+  assert.throws(
+    () => createSession({ stateDir: setup.stateDir, threadId: boundId, cwd: otherDir }),
+    { reason: 'state_unavailable' },
+  );
+});
+
+test('R7-3: recordMessage expectedAttempt mismatch projects interruptedSend without mutating state.json', async t => {
+  const setup = await fixture(t);
+  const session = createSession({ ...setup, threadId: 'r7-3-attempt-mismatch' });
+  const input = { id: 'msg-r7-3', direction: 'to_claude', message: 'Attempt body' };
+  const attempt1 = recordMessage(session, input);
+  finishMessage(session, input.id, { status: 'failed', reason: 'target_unavailable' });
+  const attempt2 = recordMessage(session, { ...input, retryFailed: true });
+  assert.notEqual(attempt2.message.attemptId, attempt1.message.attemptId);
+
+  // Mark Attempt 2 as interrupted (dead PID + expired startedTick).
+  updateSession(session, state => {
+    state.messages[input.id].senderPid = 2_147_483_647;
+    state.messages[input.id].startedTick -= 61_000;
+  });
+
+  for (const flags of [{ reconcileOnly: true }, { retryFailed: true }]) {
+    const res = recordMessage(
+      session,
+      { ...input, ...flags, expectedAttempt: attempt1.message.attemptId },
+      { peek: false },
+    );
+    assert.equal(res.created, false);
+    assert.equal(res.message.attemptId, attempt2.message.attemptId);
+    assert.equal(res.message.status, 'uncertain');
+    assert.equal(res.message.error, 'The sending process ended or did not record an outcome; delivery is uncertain.');
+    // Must be a non-mutating projection (disk record stays raw 'sending').
+    assert.equal(readSession(session).messages[input.id].status, 'sending');
+  }
+});
+
+test('R7-4: retryableFailure refuses id_conflict, queued_message_too_long, new_id, and non-retryable outcomes', async t => {
+  assert.equal(retryableFailure({ status: 'failed', reason: 'id_conflict' }), false);
+  assert.equal(retryableFailure({ status: 'failed', reason: 'queued_message_too_long' }), false);
+  assert.equal(retryableFailure({ status: 'failed', reason: 'target_unavailable', retry: 'new_id' }), false);
+  assert.equal(retryableFailure({ status: 'failed', reason: 'prior_uncertain' }), false);
+  assert.equal(retryableFailure({ status: 'failed', reason: 'submitted' }), false);
+  assert.equal(retryableFailure({ status: 'failed', reason: 'target_unavailable' }), true);
+  assert.equal(retryableFailure({ status: 'failed', reason: 'target_busy' }), true);
+
+  const setup = await fixture(t);
+  const session = createSession({ ...setup, threadId: 'r7-4-id-conflict' });
+  const input = { id: 'msg-r7-4', direction: 'to_claude', message: 'Conflict test' };
+  recordMessage(session, input);
+  finishMessage(session, input.id, { status: 'failed', reason: 'id_conflict' });
+  const retried = recordMessage(session, { ...input, retryFailed: true });
+  assert.equal(retried.created, false);
+  assert.equal(retried.message.status, 'failed');
+  assert.equal(retried.message.reason, 'id_conflict');
+});
+
+test('R7-10: scrubChildEnv strips API/proxy/debug vars and unsafe NODE_OPTIONS TLS flags; path helpers reject control chars', () => {
+  const scrubbed = scrubChildEnv({
+    CLAUDE_CODE_OAUTH_REFRESH_TOKEN: 'rt',
+    ANTHROPIC_API_KEY: 'ak',
+    ANTHROPIC_AUTH_TOKEN: 'at',
+    OPENAI_API_KEY: 'ok',
+    CODEX_API_KEY: 'ck',
+    GEMINI_API_KEY: 'gk',
+    GOOGLE_API_KEY: 'gok',
+    NODE_DEBUG: 'http',
+    NODE_DEBUG_NATIVE: 'tls',
+    NODE_EXTRA_CA_CERTS: '/tmp/ca.pem',
+    NODE_USE_ENV_PROXY: '1',
+    HTTP_PROXY: 'http://127.0.0.1:8080',
+    https_proxy: 'http://127.0.0.1:8443',
+    ALL_PROXY: 'socks5://127.0.0.1:1080',
+    no_proxy: 'localhost',
+    NODE_OPTIONS: '--require="C:/dir with space/cli.cjs" --trace-tls --tls-keylog "/tmp/my keys.log" --tls_keylog=/tmp/k2 --max-old-space-size=4096',
+    SAFE_KEEP: 'ok',
+  });
+  assert.deepEqual(scrubbed, {
+    NODE_OPTIONS: '--require="C:/dir with space/cli.cjs" --max-old-space-size=4096',
+    SAFE_KEEP: 'ok',
+  });
+
+  const onlyUnsafeOpts = scrubChildEnv({ NODE_OPTIONS: '--trace_tls --tls-keylog /tmp/keys.log', KEEP: '1' });
+  assert.deepEqual(onlyUnsafeOpts, { KEEP: '1' });
+  assert.equal(Object.hasOwn(onlyUnsafeOpts, 'NODE_OPTIONS'), false);
+
+  const strippedAllOpts = scrubChildEnv({ NODE_OPTIONS: '--require=/a.js', KEEP: '1' }, { stripNodeOptions: true });
+  assert.deepEqual(strippedAllOpts, { KEEP: '1' });
+
+  for (const bad of ['C:\\Tools\\bin.exe\n', 'C:\\Tools\\bin.exe\r', 'C:\\Tools\\bin.exe\0']) {
+    assert.equal(isLocalAbsolutePath(bad, 'win32'), false);
+  }
+  for (const bad of ['/usr/bin/agy\n', '/usr/bin/agy\r', '/usr/bin/agy\0']) {
+    assert.equal(isLocalAbsolutePath(bad, 'darwin'), false);
+    assert.equal(isLocalAbsolutePath(bad, 'linux'), false);
+  }
+  for (const badRoot of ['C:\\Windows\n', 'C:\\Windows\r', 'C:\\Windows\0']) {
+    assert.throws(() => pinnedPowerShellPath({ SystemRoot: badRoot }), /local Windows drive path/);
+  }
+});
+
+test('R7-11: truncateEscaped keeps escaped UTF-16 surrogate pairs whole and formatSenderLabel respects maxUnits without trailing space', () => {
+  const pair = '\\udb40\\udc01';
+  assert.equal(truncateEscaped(`${pair}abc`, 6), '');
+  assert.equal(truncateEscaped(`${pair}abc`, 11), '');
+  assert.equal(truncateEscaped(`${pair}abc`, 12), pair);
+  assert.equal(truncateEscaped(`x${pair}`, 12), 'x');
+  assert.equal(truncateEscaped(`x${pair}`, 13), `x${pair}`);
+
+  assert.equal(formatSenderLabel('Codex task', 'abc', 10), 'Codex task');
+  assert.equal(formatSenderLabel('Codex task', 'abc', 5), 'Codex');
+  assert.equal(formatSenderLabel('Codex task', 'abc', 11), 'Codex task');
+  assert.equal(formatSenderLabel('Codex task', '\u{E0001}', 18), 'Codex task');
+  assert.equal(formatSenderLabel('Codex task', '', 200), 'Codex task');
+  assert.equal(formatSenderLabel('Codex task', 'abc', 200), 'Codex task abc');
 });

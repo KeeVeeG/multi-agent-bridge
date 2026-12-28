@@ -58,8 +58,10 @@ test('decoder rejects a refused upgrade and types an authorization refusal as ac
     assert.throws(() => new FrameDecoder({ accept: upgradeRequest().accept }).push(Buffer.from(`HTTP/1.1 ${status}\r\n\r\n`)),
       error => error.reason === 'access_denied' && /denied/.test(error.message));
   }
-  assert.throws(() => new FrameDecoder({ accept: upgradeRequest().accept }).push(Buffer.from('HTTP/1.1 400 Bad Request\r\n\r\n')),
-    error => /refused the WebSocket upgrade/.test(error.message) && error.reason === undefined);
+  for (const status of ['400 Bad Request', '502 Bad Gateway']) {
+    assert.throws(() => new FrameDecoder({ accept: upgradeRequest().accept }).push(Buffer.from(`HTTP/1.1 ${status}\r\n\r\n`)),
+      error => /refused the WebSocket upgrade/.test(error.message) && error.reason === 'protocol_incompatible', status);
+  }
 });
 
 test('a decoder that reads the upgrade cannot be built without the expected accept key', () => {
@@ -119,4 +121,54 @@ test('pong and close frames are masked control frames', () => {
   assert.equal(encodePong(Buffer.from('p'))[0], 0x8a);
   assert.equal(encodeClose()[0], 0x88);
   assert.equal(encodeClose()[1] & 0x80, 0x80);
+});
+
+test('R7-2: upgrade/framing/UTF-8 errors carry protocol_incompatible and reject bad headers before payload bytes arrive', () => {
+  const isProto = pattern => err => err.reason === 'protocol_incompatible' && pattern.test(err.message);
+  const accept = upgradeRequest().accept;
+
+  // 1. Upgrade errors (other than 401/403 access_denied) are tagged protocol_incompatible.
+  assert.throws(() => new FrameDecoder({ accept }).push(Buffer.from('HTTP/1.1 502 Bad Gateway\r\n\r\n')), isProto(/refused the WebSocket upgrade/));
+  assert.throws(() => new FrameDecoder({ accept }).push(Buffer.alloc(16385, 0x41)), isProto(/too large/));
+  assert.throws(() => new FrameDecoder({ accept }).push(Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: wrong\r\n\r\n`)), isProto(/accept key/));
+  assert.throws(() => new FrameDecoder({ accept }).push(Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nsec-websocket-accept: ${accept}\r\n\r\n`)), isProto(/upgrade headers/));
+
+  // 2. Invalid UTF-8 carries protocol_incompatible.
+  assert.throws(() => new FrameDecoder({ upgraded: true }).push(serverFrame(1, Buffer.from([0xff, 0xfe]))), isProto(/Invalid UTF-8/));
+
+  // 3. Header-only invalid frames reject immediately without waiting for payload bytes.
+  const fresh = () => new FrameDecoder({ upgraded: true });
+  // Fragmented control frame header declaring 10 payload bytes (0 payload bytes sent)
+  assert.throws(() => fresh().push(Buffer.from([0x09, 10])), isProto(/invalid control frame/));
+  // Oversize control frame header declaring 126 payload bytes (0 payload bytes sent)
+  assert.throws(() => fresh().push(Buffer.from([0x89, 126, 0, 126])), isProto(/invalid control frame/));
+  // 1-byte close frame header (0 payload bytes sent)
+  assert.throws(() => fresh().push(Buffer.from([0x88, 1])), isProto(/invalid control frame/));
+  // Reserved control opcode header declaring 10 payload bytes (0 payload bytes sent)
+  assert.throws(() => fresh().push(Buffer.from([0x8b, 10])), isProto(/unsupported frame type/));
+  // Binary frame header declaring 4096 payload bytes (0 payload bytes sent)
+  assert.throws(() => fresh().push(Buffer.from([0x82, 126, 0x10, 0x00])), isProto(/unsupported binary frame/));
+  // Reserved non-control opcode header declaring 100 payload bytes (0 payload bytes sent)
+  assert.throws(() => fresh().push(Buffer.from([0x83, 100])), isProto(/unsupported frame type/));
+  // Orphan continuation header declaring 100 payload bytes (0 payload bytes sent)
+  assert.throws(() => fresh().push(Buffer.from([0x80, 100])), isProto(/unexpected continuation frame/));
+
+  // New text frame header while fragmenting (0 payload bytes for second frame)
+  const midFrag = fresh();
+  assert.deepEqual(midFrag.push(serverFrame(1, 'part', { fin: false })), []);
+  assert.throws(() => midFrag.push(Buffer.from([0x81, 100])), isProto(/new message before finishing/));
+
+  // Oversize fragmented message rejected from the second fragment's 10-byte header alone (0 payload bytes for second frame)
+  const bigFrag = fresh();
+  const half = Math.floor(MAX_MESSAGE_BYTES / 2) + 1;
+  const firstHdr = Buffer.alloc(10);
+  firstHdr[0] = 0x01; // fin=0, opcode=1
+  firstHdr[1] = 127;
+  firstHdr.writeBigUInt64BE(BigInt(half), 2);
+  assert.deepEqual(bigFrag.push(Buffer.concat([firstHdr, Buffer.alloc(half, 0x61)])), []);
+  const secondHdr = Buffer.alloc(10);
+  secondHdr[0] = 0x80; // fin=1, opcode=0 (continuation)
+  secondHdr[1] = 127;
+  secondHdr.writeBigUInt64BE(BigInt(half), 2);
+  assert.throws(() => bigFrag.push(secondHdr), isProto(/exceeds 8 MiB/));
 });

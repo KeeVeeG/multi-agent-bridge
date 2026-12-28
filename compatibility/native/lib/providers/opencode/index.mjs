@@ -240,9 +240,9 @@ export async function deliver({ route, messageId, message, who, context, config,
     throw failure('The selected OpenCode session is archived.', 'target_unavailable');
   }
 
-  const remote = !isManual && config.platform === 'darwin' && who.kind === 'codex';
+  const remote = !isManual && platform === 'darwin' && who.kind === 'codex';
   const replyHint = !isManual
-    ? (who.replyHint || (!remote && who.kind === 'codex' && who.transport === 'terminal' && config.platform === 'win32'
+    ? (who.replyHint || (!remote && who.kind === 'codex' && who.transport === 'terminal' && platform === 'win32'
         ? 'Return transport to the sender’s Codex terminal not verified.'
         : ''))
     : '';

@@ -53,23 +53,29 @@ class WindowsProcessHelper {
   }
 
   settle(job, error, value) {
+    if (job.settled) return;
+    job.settled = true;
     job.signal?.removeEventListener('abort', job.onAbort);
     if (error) job.reject(error);
     else job.resolve(value);
   }
 
   abandon(job) {
+    if (job.settled) return;
     const queued = this.queue.indexOf(job);
     if (queued >= 0) this.queue.splice(queued, 1);
     // Only a PID already written to the helper can leave a late answer for the next job.
+    let killedActive = false;
     if (this.active === job) {
       this.active = null;
       const helper = this.child;
       this.child = null;
       helper?.child.kill();
+      killedActive = true;
     }
     this.settle(job, transient('The process check was interrupted.'));
-    this.pump();
+    if (killedActive) queueMicrotask(() => this.pump());
+    else this.pump();
   }
 
   start() {
@@ -145,6 +151,18 @@ class WindowsProcessHelper {
 
   pump() {
     if (this.active) return;
+    if (this.queue.length) {
+      const remaining = [];
+      const aborted = [];
+      for (const job of this.queue) {
+        if (job.signal?.aborted) aborted.push(job);
+        else remaining.push(job);
+      }
+      if (aborted.length) {
+        this.queue = remaining;
+        for (const job of aborted) this.settle(job, transient('The process check was interrupted.'));
+      }
+    }
     if (!this.queue.length) {
       clearTimeout(this.idleTimer);
       if (this.child) {
@@ -190,11 +208,13 @@ function macProcessStart(pid, signal) {
   return new Promise((resolve, reject) => {
     execFile('/bin/ps', ['-o', 'lstart=', '-p', String(pid)],
       { encoding: 'utf8', maxBuffer: 16_384, signal, env: { ...scrubChildEnv(process.env), LC_ALL: 'C', TZ: 'UTC' } },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         if (!error) { resolve({ start: String(stdout).trim() }); return; }
         if (error.code === 'ENOENT') reject(permanent('/bin/ps is unavailable.'));
         // ps exits with 1 and prints nothing when no process has the PID.
-        else if (error.code === 1 && !String(stdout).trim()) resolve({ missing: true });
+        else if (error.code === 1 && !error.killed && !error.signal && !String(stdout).trim() && !String(stderr ?? '').trim()) {
+          resolve({ missing: true });
+        }
         else reject(transient('ps did not answer.'));
       });
   });

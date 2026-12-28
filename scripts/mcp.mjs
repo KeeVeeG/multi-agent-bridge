@@ -466,7 +466,7 @@ function* rejectBatch(messages) {
   }
 }
 
-function publishHostOnInitialize(env, { claudeClient = false, antigravityClient = false, opencodeClient = false } = {}) {
+function publishHostOnInitialize(env, { claudeClient = false, antigravityClient = false, opencodeClient = false, signal } = {}) {
   try {
     if (!env.CODEX_APP_TOOLS_PIPE_PATH ||
       claudeClient ||
@@ -478,10 +478,10 @@ function publishHostOnInitialize(env, { claudeClient = false, antigravityClient 
       fs.existsSync(path.join(registryOf(env), `${process.ppid}.json`))) return;
     const stateDir = defaultStateDir({ env });
     // Optional registration never blocks control input, even if an older writer owns the registry.
-    const signal = AbortSignal.timeout(5000);
+    const opSignal = signal ?? AbortSignal.timeout(5000);
     return (async () => {
-      const threadId = env.CODEX_THREAD_ID || (await getCodexHosts({ stateDir, signal }))[0]?.threadId;
-      if (threadId) await publishCodexHost({ stateDir, pipePath: env.CODEX_APP_TOOLS_PIPE_PATH, threadId, signal });
+      const threadId = env.CODEX_THREAD_ID || (await getCodexHosts({ stateDir, signal: opSignal }))[0]?.threadId;
+      if (threadId) await publishCodexHost({ stateDir, pipePath: env.CODEX_APP_TOOLS_PIPE_PATH, threadId, signal: opSignal });
     })().catch(() => {});
   } catch { /* Registration is best effort here; bridge_doctor verifies and reports it. */ }
 }
@@ -494,25 +494,26 @@ function safeStateDir(env) {
   }
 }
 
-function startAntigravityHostOnInitialize(env, { claudeClient = false, antigravityClient = false, opencodeClient = false } = {}) {
+function startAntigravityHostOnInitialize(env, { claudeClient = false, antigravityClient = false, opencodeClient = false, signal } = {}) {
   try {
     if (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN ||
       env.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST === 'off' ||
       usesClaudeIdentity({ claudeClient, antigravityClient, opencodeClient }, env) ||
       opencodeClient ||
-      (!antigravityClient && (env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode' || env.CODEX_APP_TOOLS_PIPE_PATH))) return null;
+      (!antigravityClient && env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode')) return null;
     if (!antigravityClient && env.MULTI_AGENT_BRIDGE_CLIENT !== 'antigravity') {
-      if (env.CODEX_THREAD_ID || callerSessionId({ registryDir: registryOf(env), parentPid: process.ppid }) !== null) return null;
+      if (env.CODEX_APP_TOOLS_PIPE_PATH || env.CODEX_THREAD_ID || callerSessionId({ registryDir: registryOf(env), parentPid: process.ppid }) !== null) return null;
     }
     const stateDir = defaultStateDir({ env });
-    const signal = AbortSignal.timeout(5000);
+    const opSignal = signal ?? AbortSignal.timeout(5000);
     return startAntigravityHostServer({
       stateDir,
       lsAddress: env.ANTIGRAVITY_LS_ADDRESS,
       csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
       env,
-      signal,
+      signal: opSignal,
     }).catch(error => {
+      if (opSignal.aborted && opSignal.reason?.code === 'ABORT_ERR') return null;
       diagEvent({
         comp: 'mcp',
         lvl: 'warn',
@@ -548,7 +549,9 @@ export async function runMcpServer({ input = process.stdin, output = process.std
   let claudeClient = false;
   let antigravityClient = false;
   let opencodeClient = false;
+  let publishHostPromise = null;
   let antigravityHostPromise = null;
+  const shutdown = new AbortController();
   const receiver = claudeModReceiver({
     resolve: signal => resolveClaudeCaller({ registryDir: registryOf(env), socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET, signal }),
     open: endpoint => createClaudeModInbox(defaultStateDir({ env }), endpoint),
@@ -583,6 +586,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     if (stopped) return;
     stopped = true;
     const closed = cancelledError('Bridge connection closed.');
+    shutdown.abort(closed);
     for (const request of requests.values()) {
       request.controller.abort(closed);
       request.call?.dispose();
@@ -607,10 +611,11 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     if (output.writableLength > 0 || output.errored) output.once('error', () => {});
     process.off('SIGINT', stop);
     process.off('SIGTERM', stop);
+    const closePublishHost = publishHostPromise ? publishHostPromise.catch(() => {}) : Promise.resolve();
     const closeAntigravityHost = antigravityHostPromise
       ? antigravityHostPromise.then(host => host?.close()).catch(() => {})
       : Promise.resolve();
-    Promise.all([Promise.resolve(receiver.close()).catch(() => {}), closeAntigravityHost]).finally(() => {
+    Promise.all([Promise.resolve(receiver.close()).catch(() => {}), closePublishHost, closeAntigravityHost]).finally(() => {
       stopProcessProbe();
       resolveDone();
     });
@@ -656,8 +661,10 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       claudeClient = params.clientInfo?.name === 'claude-code';
       antigravityClient = params.clientInfo?.name === 'antigravity-client';
       opencodeClient = params.clientInfo?.name === 'opencode';
-      const publishing = publishHostOnInitialize(env, { claudeClient, antigravityClient, opencodeClient });
-      const startingAgHost = startAntigravityHostOnInitialize(env, { claudeClient, antigravityClient, opencodeClient });
+      const initSignal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(5000)]);
+      const publishing = publishHostOnInitialize(env, { claudeClient, antigravityClient, opencodeClient, signal: initSignal });
+      if (publishing) publishHostPromise = publishing;
+      const startingAgHost = startAntigravityHostOnInitialize(env, { claudeClient, antigravityClient, opencodeClient, signal: initSignal });
       if (startingAgHost) {
         antigravityHostPromise = startingAgHost.then(host => {
           if (stopped && host) return host.close().then(() => null);

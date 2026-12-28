@@ -6,11 +6,12 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
 import { createClaudeModInbox, sendToClaudeMod } from '../lib/providers/claude/mod-inbox.mjs';
 import { claudeModReceiver } from '../lib/providers/claude/mod-receiver.mjs';
 
 function fixture(t) {
-  const stateDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-mod-')));
+  const stateDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-mod-')));
   const endpoint = { pid: process.pid, sessionId: randomUUID(), procStart: '12345', pidDomain: 'local',
     token: randomBytes(16).toString('hex') };
   const listeners = [];
@@ -663,5 +664,176 @@ test('R2-C5#2 & #3: mod-inbox statSnapshot uses bigint lstat and publish() skips
     fstatMock.mock.restore();
     openTrackMock.mock.restore();
     fs.writeFileSync(f.registration, fullText);
+  }
+});
+
+test('R7#2: 400-rejected legacy and queued slots are removed immediately and reply() guards writableEnded during close({ forward })', async t => {
+  // 1. Legacy sender sends invalid UTF-8 while a 202-acknowledged follower is queued; calling close({ forward })
+  //    immediately after res.end() (before socket close) must not crash with ERR_HTTP_HEADERS_SENT and must forward the follower.
+  {
+    const f = fixture(t), inbox = f.open();
+    await inbox.ready();
+    const record = JSON.parse(fs.readFileSync(f.registration, 'utf8'));
+    const key = Buffer.from(f.endpoint.token, 'hex');
+    const windowHeader = record.window;
+
+    let releaseContinue;
+    const gotContinue = new Promise(resolve => { releaseContinue = resolve; });
+    const legacyReq = https.request({
+      minVersion: 'TLSv1.2',
+      maxVersion: 'TLSv1.2',
+      ciphers: 'PSK-AES128-GCM-SHA256',
+      agent: false,
+      host: '127.0.0.1',
+      port: record.port,
+      method: 'POST',
+      path: '/',
+      pskCallback: () => ({ identity: record.generation, psk: key }),
+      checkServerIdentity: () => undefined,
+      headers: {
+        Expect: '100-continue',
+        'Content-Length': 2,
+        'X-Bridge-Window': windowHeader,
+      },
+    });
+    const legacyStatus = new Promise((resolve, reject) => {
+      legacyReq.once('error', reject);
+      legacyReq.once('response', res => { res.resume(); resolve(res.statusCode); });
+    });
+    legacyReq.once('continue', releaseContinue);
+    legacyReq.flushHeaders();
+    await gotContinue;
+
+    // Queue a 202-acknowledged follower behind the in-flight legacy upload.
+    assert.deepEqual(await f.send({ message: 'queued follower after 400' }), {
+      status: 'queued',
+      method: 'claude_mod',
+      acknowledged: true,
+    });
+
+    const forwarded = [];
+    let closing;
+    const origEnd = ServerResponse.prototype.end;
+    const endMock = t.mock.method(ServerResponse.prototype, 'end', function (...args) {
+      const result = origEnd.apply(this, args);
+      if (this.statusCode === 400 && !closing) {
+        assert.equal(this.writableEnded, true);
+        closing = inbox.close({ forward: async item => { forwarded.push(item.text); } });
+      }
+      return result;
+    });
+    try {
+      legacyReq.end(Buffer.from([0xff, 0xfe]));
+      assert.equal(await legacyStatus, 400);
+      assert.ok(closing, 'expected 400 response end hook to trigger close({ forward })');
+      await closing;
+      assert.deepEqual(forwarded, ['queued follower after 400']);
+      assert.equal(inbox.hasPending(), false);
+    } finally {
+      endMock.mock.restore();
+    }
+  }
+
+  // 2. Queued sender sending invalid UTF-8 while drain() is waiting on slot.wake removes the slot and forwards followers.
+  {
+    const f = fixture(t), inbox = f.open();
+    await inbox.ready();
+    const record = JSON.parse(fs.readFileSync(f.registration, 'utf8'));
+    const key = Buffer.from(f.endpoint.token, 'hex');
+
+    let releaseContinue;
+    const gotContinue = new Promise(resolve => { releaseContinue = resolve; });
+    const badQueuedReq = https.request({
+      minVersion: 'TLSv1.2',
+      maxVersion: 'TLSv1.2',
+      ciphers: 'PSK-AES128-GCM-SHA256',
+      agent: false,
+      host: '127.0.0.1',
+      port: record.port,
+      method: 'POST',
+      path: '/',
+      pskCallback: () => ({ identity: record.generation, psk: key }),
+      checkServerIdentity: () => undefined,
+      headers: {
+        Expect: '100-continue',
+        'Content-Length': 2,
+        'X-Bridge-Window': record.window,
+        'X-Bridge-Receipt': 'queued',
+      },
+    });
+    const badStatus = new Promise((resolve, reject) => {
+      badQueuedReq.once('error', reject);
+      badQueuedReq.once('response', res => { res.resume(); resolve(res.statusCode); });
+    });
+    badQueuedReq.once('continue', releaseContinue);
+    badQueuedReq.flushHeaders();
+    await gotContinue;
+
+    assert.equal((await f.send({ message: 'follower after queued 400' })).status, 'queued');
+    const forwarded = [];
+    const closing = inbox.close({ forward: async item => { forwarded.push(item.text); } });
+    await new Promise(setImmediate);
+    badQueuedReq.end(Buffer.from([0xff, 0xfe]));
+    assert.equal(await badStatus, 400);
+    await closing;
+    assert.deepEqual(forwarded, ['follower after queued 400']);
+  }
+});
+
+test('R7#5: sendToClaudeMod timer honors signal deadlines and reports verify() timeouts distinctly from TLS-PSK auth failures', async t => {
+  const f = fixture(t), inbox = f.open();
+  await inbox.ready();
+
+  // 1. Pre-write verify() timeout reports target_unverified with a verification message, NOT TLS-PSK auth failure.
+  {
+    let verifyEntered = false;
+    await assert.rejects(
+      f.send({ timeoutMs: 400, verify: () => { verifyEntered = true; return new Promise(() => {}); } }),
+      error => error.reason === 'target_unverified' &&
+        !error.deliveryUnknown &&
+        !/Could not authenticate/i.test(error.message) &&
+        /verify/i.test(error.message),
+    );
+    assert.equal(verifyEntered, true, 'verify() must have started before timeoutMs fired');
+  }
+
+  // 2. Active call deadline signal aborts with CallDeadlineError (BRIDGE_DEADLINE), not target_unverified/target_busy.
+  {
+    let verifyEntered = false;
+    const call = startCall({ deadlineMs: 400 });
+    try {
+      await assert.rejects(
+        f.send({ signal: call.signal, timeoutMs: 50_000, verify: () => { verifyEntered = true; return new Promise(() => {}); } }),
+        error => error instanceof CallDeadlineError && error.code === 'BRIDGE_DEADLINE' && error.reason === 'deadline',
+      );
+      assert.equal(verifyEntered, true, 'verify() must have started before call deadline fired');
+    } finally { call.dispose(); }
+  }
+
+  // 3. Even when sendToClaudeMod's own timer fires before signal.aborted flips (remainingMs(signal) <= 0), it reports CallDeadlineError.
+  {
+    let now = performance.now();
+    let verifyEntered = false;
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const call = startCall({ deadlineMs: 5000, startedAt: now });
+    try {
+      const sending = f.send({
+        signal: call.signal,
+        timeoutMs: 400,
+        verify: async () => {
+          verifyEntered = true;
+          now += 6000; // Deadline elapsed monotonically while call.signal.aborted is still false.
+          await new Promise(() => {});
+        },
+      });
+      await assert.rejects(
+        sending,
+        error => error instanceof CallDeadlineError && error.code === 'BRIDGE_DEADLINE' && error.reason === 'deadline',
+      );
+      assert.equal(verifyEntered, true, 'verify() must have started before timer fired');
+    } finally {
+      call.dispose();
+      nowMock.mock.restore();
+    }
   }
 });

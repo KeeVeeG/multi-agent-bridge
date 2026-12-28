@@ -191,7 +191,7 @@ function memoryMcp(t, executor) {
       waiting.get(response.id)?.(response);
     }
   });
-  const done = runMcpServer({ input, output, executor, env: { CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), randomUUID()) } });
+  const done = runMcpServer({ input, output, executor, env: { MULTI_AGENT_BRIDGE_LOG: 'off', CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), randomUUID()) } });
   t.after(async () => {
     input.end();
     const timer = setTimeout(() => input.emit('error', new Error('Test teardown')), 2000);
@@ -1569,4 +1569,45 @@ test('C4-P2#8: abortQueued classifies notifications/cancelled as cancelled and s
 
   const afterShutdown = readDiagnosticEvents({ stateDir: fixture.stateDir }).filter(e => e.detail === 'queued_send_aborted');
   assert.equal(afterShutdown.length, 1, 'clean shutdown must not emit queued_send_aborted error logs');
+});
+
+test('R7-12: MULTI_AGENT_BRIDGE_CLIENT=antigravity auto-starts Antigravity host even with inherited CODEX_APP_TOOLS_PIPE_PATH', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true });
+  const inheritedPipe = process.platform === 'win32'
+    ? `\\\\.\\pipe\\inherited-codex-shell-${randomUUID()}`
+    : path.join(fixture.root, 'inherited-codex.sock');
+  const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+
+  // 1. Explicit MULTI_AGENT_BRIDGE_CLIENT=antigravity (even with generic clientInfo & inherited CODEX_APP_TOOLS_PIPE_PATH) auto-starts host.
+  {
+    const client = startMcp(t, {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      MULTI_AGENT_BRIDGE_CLIENT: 'antigravity',
+      MULTI_AGENT_BRIDGE_LOG: 'off',
+      CODEX_APP_TOOLS_PIPE_PATH: inheritedPipe,
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42123',
+      ANTIGRAVITY_CSRF_TOKEN: 'r7-12-csrf-token',
+    });
+    await initialize(client);
+    assert.equal(fs.existsSync(hostFile), true, 'explicit MULTI_AGENT_BRIDGE_CLIENT=antigravity must auto-start Antigravity host despite inherited CODEX_APP_TOOLS_PIPE_PATH');
+    const registered = JSON.parse(fs.readFileSync(hostFile, 'utf8'));
+    assert.equal(registered.pid, client.child.pid);
+    await client.close();
+    assert.equal(fs.existsSync(hostFile), false, 'closing the MCP server must clean up antigravity-host.json');
+  }
+
+  // 2. Control: non-Antigravity client with CODEX_APP_TOOLS_PIPE_PATH and inherited Antigravity vars must NOT auto-start Antigravity host.
+  {
+    const client = startMcp(t, {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+      MULTI_AGENT_BRIDGE_LOG: 'off',
+      CODEX_APP_TOOLS_PIPE_PATH: inheritedPipe,
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42123',
+      ANTIGRAVITY_CSRF_TOKEN: 'r7-12-csrf-token',
+    });
+    await initialize(client);
+    assert.equal(fs.existsSync(hostFile), false, 'Codex client with inherited Antigravity vars must not auto-start Antigravity host');
+    await client.close();
+  }
 });

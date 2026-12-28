@@ -5,8 +5,9 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
-import { manualLedgerPaths, updateManualEntry } from '../lib/manual-ledger.mjs';
-import { readManualPage, readManualRecords } from '../lib/manual-service.mjs';
+import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
+import { manualLedgerPaths, updateManualEntry, visitManualRecords } from '../lib/manual-ledger.mjs';
+import { readManualCatalog, readManualPage, readManualRecords } from '../lib/manual-service.mjs';
 import { createSession, recordMessage, finishMessage } from '../lib/store.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
@@ -750,5 +751,146 @@ test('R5-P2#2: visitManualPage retries STATE_CHANGED on state, overflow index/me
     const second = f.read({ sessionId: f.sessionId });
     assert.equal(second.length, 3);
     assert.deepEqual(secondOpens, [], 'SnapshotCache must store verified post-retry stats');
+  }
+});
+
+test('R7-6: readersForSnapshot uses a lazy retry budget after slow cold I/O > 1 s, and async visitManualRecords/readManualRecords is bounded, cancellable, and non-blocking', async t => {
+  // 1. Lazy retry budget: cold I/O > 1 s before the first STATE_CHANGED / sharing fault still retries cleanly.
+  {
+    const f = await setup(t);
+    const rows = [f.row('lazy-1', 'First slow file'), f.row('lazy-2', 'Second contended file')];
+    const files = rows.map(r => {
+      const file = f.overflow(keyFor(r));
+      fs.writeFileSync(file, asJson({ schemaVersion: 1, owner_thread_id: f.paths.threadId, record: r }));
+      return file;
+    });
+    const staleSecond = `${files[1]}.stale`;
+    fs.writeFileSync(staleSecond, fs.readFileSync(files[1], 'utf8') + '   \n');
+
+    let fakeNow = 0;
+    t.mock.method(performance, 'now', () => fakeNow);
+    const origOpen = fs.openSync;
+    const origLstat = fs.lstatSync;
+    let firstOpened = false;
+    let injectedMismatch = false;
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      const fd = origOpen(target, ...args);
+      if (target === files[0] && !firstOpened) {
+        firstOpened = true;
+        // Simulate > 1 s of healthy cold I/O before any contention occurs.
+        fakeNow = 1500;
+      }
+      return fd;
+    });
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      // On the second file, inject one pre-open stat mismatch AFTER fakeNow >= 1500.
+      if (target === files[1] && firstOpened && !injectedMismatch) {
+        injectedMismatch = true;
+        return origLstat(staleSecond, opts);
+      }
+      return origLstat(target, opts);
+    });
+    t.mock.method(Atomics, 'wait', () => {
+      fakeNow += 5;
+      return 'timed-out';
+    });
+
+    const result = f.read({ includeMessage: false });
+    assert.equal(firstOpened, true);
+    assert.equal(injectedMismatch, true);
+    assert.deepEqual(result.map(r => r.message_id).sort(), ['lazy-1', 'lazy-2']);
+    t.mock.restoreAll();
+    if (fs.existsSync(staleSecond)) fs.unlinkSync(staleSecond);
+  }
+
+  // 2. Async visitManualRecords / readManualRecords({ ..., signal }) uses fs.promises.opendir, retries asynchronously without Atomics.wait,
+  // enforces maxFiles/maxBytes caps, and honors AbortController and CallDeadlineError cancellation.
+  {
+    const f = await setup(t);
+    const rows = Array.from({ length: 5 }, (_, i) => f.row(`async-${i}`, `Async payload ${i}`));
+    const ovFiles = rows.map(r => {
+      const file = f.overflow(keyFor(r));
+      fs.writeFileSync(file, asJson({ schemaVersion: 1, owner_thread_id: f.paths.threadId, record: r }));
+      return file;
+    });
+
+    // 2a. Non-blocking async STATE_CHANGED retry with zero Atomics.wait and fs.promises.opendir usage.
+    const stale = `${ovFiles[0]}.stale`;
+    fs.writeFileSync(stale, fs.readFileSync(ovFiles[0], 'utf8') + '   \n');
+    const origLstat = fs.lstatSync;
+    const origOpendir = fs.promises.opendir;
+    let blocking = 0;
+    let opendirCalls = 0;
+    let injectedSwap = false;
+    t.mock.method(Atomics, 'wait', () => { blocking++; throw new Error('Unexpected blocking Atomics.wait'); });
+    t.mock.method(fs.promises, 'opendir', (...args) => { opendirCalls++; return origOpendir(...args); });
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      if (target === ovFiles[0] && !injectedSwap) {
+        injectedSwap = true;
+        return origLstat(stale, opts);
+      }
+      return origLstat(target, opts);
+    });
+
+    const ac = new AbortController();
+    const allAsync = await readManualRecords({ stateDir: f.paths.state, threadId: f.paths.threadId, includeMessage: false, signal: ac.signal });
+    assert.equal(blocking, 0);
+    assert.equal(opendirCalls, 1);
+    assert.equal(injectedSwap, true);
+    assert.equal(allAsync.length, 5);
+    t.mock.restoreAll();
+    if (fs.existsSync(stale)) fs.unlinkSync(stale);
+
+    // 2b. File limit cap reports incomplete: true and visits only maxFiles overflow entries.
+    const cappedFiles = await readManualCatalog({
+      stateDir: f.paths.state,
+      threadId: f.paths.threadId,
+      includeMessage: false,
+      maxFiles: 2,
+    });
+    assert.equal(cappedFiles.incomplete, true);
+    assert.equal(cappedFiles.records.length, 2);
+
+    // 2c. Byte limit cap reports incomplete: true on cold overflow entries.
+    const fBytes = await setup(t);
+    let singleSize = 0;
+    for (let i = 0; i < 4; i++) {
+      const r = fBytes.row(`byte-${i}`, `Byte payload ${i}`);
+      const payload = asJson({ schemaVersion: 1, owner_thread_id: fBytes.paths.threadId, record: r });
+      fs.writeFileSync(fBytes.overflow(keyFor(r)), payload);
+      singleSize = Buffer.byteLength(payload);
+    }
+    const visitedBytes = [];
+    const byteScan = await visitManualRecords(
+      fBytes.paths,
+      { maxBytes: Math.floor(singleSize * 2.5) },
+      entry => { visitedBytes.push(entry[1].message_id); },
+    );
+    assert.equal(byteScan.incomplete, true);
+    assert.equal(visitedBytes.length, 2);
+
+    // 2d. Mid-scan AbortController and CallDeadlineError cancellation stop promptly.
+    const abortCtrl = new AbortController();
+    const visitedAbort = [];
+    await assert.rejects(
+      visitManualRecords(f.paths, { signal: abortCtrl.signal }, entry => {
+        visitedAbort.push(entry[1].message_id);
+        if (visitedAbort.length === 2) abortCtrl.abort();
+      }),
+      { code: 'ABORT_ERR' },
+    );
+    assert.equal(visitedAbort.length, 2);
+
+    const deadlineCall = startCall({ deadlineMs: 60_000 });
+    t.after(() => deadlineCall.dispose());
+    const visitedDeadline = [];
+    await assert.rejects(
+      visitManualRecords(f.paths, { signal: deadlineCall.signal }, entry => {
+        visitedDeadline.push(entry[1].message_id);
+        if (visitedDeadline.length === 2) deadlineCall.cancel(new CallDeadlineError(deadlineCall.signal));
+      }),
+      err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE',
+    );
+    assert.equal(visitedDeadline.length, 2);
   }
 });

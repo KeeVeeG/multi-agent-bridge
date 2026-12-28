@@ -237,7 +237,7 @@ for (const config of [{ dropTurn: true }, { rpcError: true }, { malformedTurn: t
   test(`SSH uncertainty remains visible in the MCP tools/call response: ${JSON.stringify(config)}`, async t => {
     const fixture = sshFixture(config);
     const input = new PassThrough(), output = new PassThrough();
-    const done = runMcpServer({ input, output, env: {},
+    const done = runMcpServer({ input, output, env: { MULTI_AGENT_BRIDGE_LOG: 'off' },
       executor: (_name, _args, context) => sendToCodex({ ...options(fixture), signal: context.signal }) });
     t.after(async () => { input.end(); await done; });
     const reply = async message => {
@@ -612,5 +612,72 @@ test('R6-P2-1: SSH catalog protocol errors are tagged protocol_incompatible whil
       err => err.reason === 'invalid_argument',
     );
     assert.equal(fixture.launches.length, 0);
+  }
+});
+
+test('R7-2: SSH rejects invalid header-only control, binary, fragmentation, and oversize-fragment frames without waiting for payload bytes', async () => {
+  function headerOnlySpawn(buildBytes) {
+    return () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => { child.stdin.destroy(); return true; };
+      let pending = Buffer.alloc(0);
+      let sent = false;
+      child.stdin.on('data', chunk => {
+        if (sent) return;
+        pending = Buffer.concat([pending, chunk]);
+        const end = pending.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        sent = true;
+        const headers = pending.subarray(0, end).toString();
+        const key = /Sec-WebSocket-Key: ([^\r]+)/i.exec(headers)[1];
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+        child.stdout.write(buildBytes());
+      });
+      return child;
+    };
+  }
+
+  const half = 4 * 1024 * 1024 + 1;
+  const firstFragHdr = Buffer.alloc(10);
+  firstFragHdr[0] = 0x01;
+  firstFragHdr[1] = 127;
+  firstFragHdr.writeBigUInt64BE(BigInt(half), 2);
+  const secondFragHdr = Buffer.alloc(10);
+  secondFragHdr[0] = 0x80;
+  secondFragHdr[1] = 127;
+  secondFragHdr.writeBigUInt64BE(BigInt(half), 2);
+
+  const cases = [
+    ['fragmented control header', () => Buffer.from([0x09, 10]), /frame length/],
+    ['1-byte close header', () => Buffer.from([0x88, 1]), /frame length/],
+    ['reserved control opcode header', () => Buffer.from([0x8b, 10]), /Unsupported/],
+    ['binary frame header without payload', () => Buffer.from([0x82, 126, 0x10, 0x00]), /Unsupported/],
+    ['stray continuation header without payload', () => Buffer.from([0x80, 100]), /Unsupported/],
+    ['nested text frame header while fragmenting', () => Buffer.concat([Buffer.from([0x01, 4, 0x7b, 0x22, 0x61, 0x22]), Buffer.from([0x81, 100])]), /fragmented message/],
+    ['oversize fragment continuation header without payload', () => Buffer.concat([firstFragHdr, Buffer.alloc(half, 0x61), secondFragHdr]), /exceeds the transport limit/],
+  ];
+
+  for (const [label, buildBytes, pattern] of cases) {
+    const started = performance.now();
+    await assert.rejects(
+      sendToCodex({
+        sshHostAlias: 'codex-test-host',
+        threadId: 'target-thread',
+        messageId: `hdr-${label}`,
+        message: 'hello',
+        spawnImpl: headerOnlySpawn(buildBytes),
+        timeoutMs: 3000,
+      }),
+      err => {
+        assert.equal(err.reason, 'protocol_incompatible', `${label}: got ${err.reason} (${err.message})`);
+        assert.match(err.message, pattern, label);
+        return true;
+      },
+    );
+    assert.ok(performance.now() - started < 1500, `${label}: must reject immediately without waiting for timeout`);
   }
 });

@@ -1209,12 +1209,13 @@ test('R3-C4-P2#2: retry_failed: true surfaces lock, storage, deadline, and cance
       assert.equal(userFrames(f.claude).length, 0);
     }
 
-    // 3. Uncertain (abandoned sending) replays even with retry_failed: true when storage is read-only.
+    // 3. Uncertain (legacy abandoned sending without writer_id) replays even with retry_failed: true when storage is read-only.
     {
       const { f } = await failedRetryFixture(sub);
       const ledger = JSON.parse(fs.readFileSync(f.ledgerFile, 'utf8'));
       Object.assign(ledger.records[recordKey(f.args)], { send_status: 'sending', sender_pid: 2_147_483_647 });
       delete ledger.records[recordKey(f.args)].send_reason;
+      delete ledger.records[recordKey(f.args)].writer_id;
       fs.writeFileSync(f.ledgerFile, JSON.stringify(ledger, null, 2) + '\n');
       const mock = blockLockWithErofs(sub, f);
       const replay = await manualSend({ ...f.args, retry_failed: true }, f.context);
@@ -1330,6 +1331,215 @@ test('R5-P1-2: panel_send and panel_retry_notice classify pre-write DESKTOP_TIME
     assert.equal(sent.notice_retryable, false);
     assert.deepEqual(sent.notice_outcome, { delivered: 'unknown', retry: 'inspect', reason: 'delivery_unconfirmed' });
     assert.equal(readShadow(f).notice_reason, 'delivery_unconfirmed');
+    assert.equal(f.notices.length, 1);
+  });
+});
+
+test('R7-5: doManualSend claim failures preserve unclaimed notice_retryable, queued_message_too_long/id_conflict never re-arm, and pre-primary interrupted shadows surface retry errors', windowsOnly, async t => {
+  // 1. Notice claim failure BEFORE claim (lock busy) returns notice_retryable: true on win32 (false on darwin) and allows panel_retry_notice.
+  await t.test('notice claim failure before claim computes notice_retryable accurately', async sub => {
+    for (const platform of ['win32', 'darwin']) {
+      const f = await setup(sub);
+      const origRename = fs.renameSync;
+      let locked = false;
+      let lockFile;
+      sub.mock.method(fs, 'renameSync', (src, dst) => {
+        const res = origRename(src, dst);
+        // Right after primary send settlement saves send_status === 'submitted', hold state.lock so notice claim fails before setting claim.
+        if (!locked && dst === f.ledgerFile) {
+          const rec = JSON.parse(fs.readFileSync(f.ledgerFile, 'utf8')).records[recordKey(f.args)];
+          if (rec?.send_status === 'submitted' && !rec.notice_attempted) {
+            locked = true;
+            lockFile = path.join(path.dirname(f.ledgerFile), 'state.lock');
+            fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, token: randomUUID(), createdAt: Date.now() }));
+          }
+        }
+        return res;
+      });
+      // Advance monotonic clock past the 5s lock timeout once contended so state_busy triggers promptly.
+      const normal = performance.now.bind(performance);
+      let shift = 0;
+      sub.mock.method(performance, 'now', () => normal() + shift);
+      const origLink = fs.linkSync;
+      sub.mock.method(fs, 'linkSync', (src, dst) => {
+        if (locked && dst === lockFile) shift = 6_000;
+        return origLink(src, dst);
+      });
+
+      const res = await manualSend(f.args, { ...f.context, platform });
+      if (lockFile && fs.existsSync(lockFile)) fs.unlinkSync(lockFile);
+      sub.mock.restoreAll();
+
+      assert.equal(locked, true);
+      assert.equal(res.delivery.status, 'submitted');
+      assert.equal(res.notice_status, 'pending');
+      assert.equal(res.notice_outcome.reason, 'state_busy');
+      assert.equal(res.notice_retryable, platform !== 'darwin');
+      assert.equal(res.notice_retry_action, platform !== 'darwin' ? 'panel_retry_notice' : undefined);
+      assert.equal(userFrames(f.claude).length, 1);
+      assert.equal(f.notices.length, 0);
+
+      if (platform === 'win32') {
+        const retried = await retryManualNotice({ session_id: f.args.session_id, message_id: f.args.message_id }, f.context);
+        assert.equal(retried.notice_status, 'submitted');
+        assert.equal(retried.notice_retryable, false);
+        assert.equal(f.notices.length, 1);
+        assert.equal(userFrames(f.claude).length, 1);
+      }
+    }
+  });
+
+  // 2. Notice claim rename failure AFTER claim was prepared in callback detects unpublished claim on disk without calling submitNotice or leaking receipts.
+  await t.test('notice claim rename failure after callback preserves unclaimed disk state without submitNotice', async sub => {
+    const f = await setup(sub);
+    const beforeReceipts = manualTesting.receipts.size;
+    const origRename = fs.renameSync;
+    let blockedClaim = false;
+    sub.mock.method(fs, 'renameSync', (src, dst) => {
+      if (dst === f.ledgerFile) {
+        const candidate = JSON.parse(fs.readFileSync(src, 'utf8')).records[recordKey(f.args)];
+        if (candidate?.send_status === 'submitted' && candidate?.notice_attempted === true) {
+          blockedClaim = true;
+          throw fault('ENOSPC');
+        }
+      }
+      return origRename(src, dst);
+    });
+
+    const res = await manualSend(f.args, f.context);
+    sub.mock.restoreAll();
+
+    assert.equal(blockedClaim, true);
+    assert.equal(res.delivery.status, 'submitted');
+    assert.equal(res.notice_status, 'pending');
+    assert.equal(res.notice_retryable, true);
+    assert.equal(res.notice_retry_action, 'panel_retry_notice');
+    assert.equal(res.notice_outcome.reason, 'state_unavailable');
+    assert.equal(res.notice_outcome.retry, 'after_fix');
+    assert.equal(readShadow(f).notice_status, 'pending');
+    assert.equal(readShadow(f).notice_attempted, false);
+    assert.equal(manualTesting.receipts.size, beforeReceipts, 'unpublished claim must not leak deferred receipt');
+    assert.equal(userFrames(f.claude).length, 1);
+    assert.equal(f.notices.length, 0);
+
+    const retried = await retryManualNotice({ session_id: f.args.session_id, message_id: f.args.message_id }, f.context);
+    assert.equal(retried.notice_status, 'submitted');
+    assert.equal(retried.notice_retryable, false);
+    assert.equal(f.notices.length, 1);
+    assert.equal(userFrames(f.claude).length, 1);
+  });
+
+  // 3. reconcile and retryableVisible never re-arm queued_message_too_long or id_conflict via retry_failed: true.
+  await t.test('reconcile and retryableVisible refuse to re-arm queued_message_too_long and id_conflict', async sub => {
+    for (const reason of ['queued_message_too_long', 'id_conflict']) {
+      const f = await setup(sub);
+      const route = { from: { kind: 'codex', id: f.owner }, to: { kind: 'claude', id: f.args.session_id } };
+      const record = {
+        message_id: f.args.message_id,
+        session_id: f.args.session_id,
+        fingerprint: hash(JSON.stringify({ direction: 'to_claude', message: f.args.message, route })),
+        manual: true,
+        send_status: 'failed',
+        send_reason: reason,
+        notice_status: 'pending',
+        notice_attempted: false,
+        notice_retryable: false,
+        sender_pid: process.pid,
+        writer_id: randomUUID(),
+        attempt_id: randomUUID(),
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      fs.mkdirSync(path.dirname(f.ledgerFile), { recursive: true });
+      fs.writeFileSync(f.ledgerFile, JSON.stringify({
+        schemaVersion: 1,
+        owner_thread_id: f.owner,
+        records: { [recordKey(f.args)]: record },
+      }, null, 2) + '\n');
+
+      // Writable retry_failed: true must NOT re-arm or send.
+      const writable = await manualSend({ ...f.args, retry_failed: true }, f.context);
+      assert.equal(writable.delivery.status, 'failed');
+      assert.equal(writable.outcome.reason, reason);
+      assert.equal(writable.outcome.retry, reason === 'queued_message_too_long' ? 'new_id' : 'inspect');
+      assert.equal(userFrames(f.claude).length, 0);
+
+      // Read-only storage replay with retry_failed: true also returns the recorded failure (never treated as retryableVisible).
+      const lockDir = path.dirname(f.ledgerFile);
+      const origLink = fs.linkSync;
+      sub.mock.method(fs, 'linkSync', (src, dst) => {
+        if (path.dirname(dst) === lockDir) throw fault('EROFS');
+        return origLink(src, dst);
+      });
+      const readonly = await manualSend({ ...f.args, retry_failed: true }, f.context);
+      sub.mock.restoreAll();
+      assert.equal(readonly.delivery.status, 'failed');
+      assert.equal(readonly.outcome.reason, reason);
+      assert.equal(userFrames(f.claude).length, 0);
+    }
+  });
+
+  // 4. Pre-primary interrupted shadow (writer_id set, no primary record) surfaces storage/lock/cancel errors on retry_failed: true instead of swallowing as prior_uncertain.
+  await t.test('pre-primary interrupted shadow surfaces reserve errors on retry_failed: true', async sub => {
+    const f = await setup(sub);
+    const route = { from: { kind: 'codex', id: f.owner }, to: { kind: 'claude', id: f.args.session_id } };
+    const record = {
+      message_id: f.args.message_id,
+      session_id: f.args.session_id,
+      fingerprint: hash(JSON.stringify({ direction: 'to_claude', message: f.args.message, route })),
+      manual: true,
+      send_status: 'sending',
+      notice_status: 'pending',
+      notice_attempted: false,
+      notice_retryable: false,
+      sender_pid: 2_147_483_647,
+      writer_id: randomUUID(),
+      attempt_id: randomUUID(),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    fs.mkdirSync(path.dirname(f.ledgerFile), { recursive: true });
+    fs.writeFileSync(f.ledgerFile, JSON.stringify({
+      schemaVersion: 1,
+      owner_thread_id: f.owner,
+      records: { [recordKey(f.args)]: record },
+    }, null, 2) + '\n');
+
+    // Read-only storage on retry_failed: true must throw state_unavailable (not return prior_uncertain).
+    const lockDir = path.dirname(f.ledgerFile);
+    const origLink = fs.linkSync;
+    sub.mock.method(fs, 'linkSync', (src, dst) => {
+      if (path.dirname(dst) === lockDir) throw fault('EROFS');
+      return origLink(src, dst);
+    });
+    await assert.rejects(
+      manualSend({ ...f.args, retry_failed: true }, f.context),
+      { reason: 'state_unavailable' },
+    );
+    // Without retry_failed: true, D04 read-only replay still returns prior_uncertain.
+    const replay = await manualSend(f.args, f.context);
+    assert.equal(replay.delivery.status, 'uncertain');
+    assert.equal(replay.outcome.reason, 'prior_uncertain');
+    sub.mock.restoreAll();
+
+    // Lock contention cancellation on retry_failed: true throws ABORT_ERR.
+    const held = blockManualLock(sub, f);
+    const ac = new AbortController();
+    const pending = assert.rejects(
+      manualSend({ ...f.args, retry_failed: true }, { ...f.context, signal: ac.signal }),
+      { code: 'ABORT_ERR' },
+    );
+    await held.contended;
+    await turn();
+    ac.abort();
+    await pending;
+    held.release();
+
+    // Once writable, retry_failed: true cleanly re-arms and delivers.
+    const sent = await manualSend({ ...f.args, retry_failed: true }, f.context);
+    assert.equal(sent.delivery.status, 'submitted');
+    assert.equal(sent.notice_status, 'submitted');
+    assert.equal(userFrames(f.claude).length, 1);
     assert.equal(f.notices.length, 1);
   });
 });

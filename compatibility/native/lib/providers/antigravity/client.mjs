@@ -1,7 +1,9 @@
 // Direct Connect HTTP+JSON client and agentapi CLI sender for Antigravity.
 // CSRF tokens are only sent to validated loopback addresses and never written to disk.
+import dns from 'node:dns';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
@@ -92,6 +94,41 @@ function classifySpawnError(error) {
     return failure(`Antigravity executable could not be started${code ? ` (${code})` : ''}.`, 'route_unavailable', { deliveryUnknown: false });
   }
   return null;
+}
+
+function isStrictLoopbackIp(address) {
+  if (typeof address !== 'string') return false;
+  const family = net.isIP(address);
+  if (family === 4) return address === '127.0.0.1';
+  if (family === 6) return address === '::1';
+  return false;
+}
+
+function verifiedLoopbackLookup(lookupImpl) {
+  return (hostname, options, callback) => {
+    const opts = typeof options === 'function' ? {} : (options || {});
+    const cb = typeof options === 'function' ? options : callback;
+    const rejectNonLoopback = () => {
+      const err = failure('Antigravity Language Server localhost resolved to a non-loopback address.', 'route_unverified', { deliveryUnknown: false });
+      err.code = 'ANTIGRAVITY_NON_LOOPBACK';
+      return cb(err);
+    };
+    const check = (err, address, family) => {
+      if (err) return cb(err);
+      if (opts.all) {
+        if (!Array.isArray(address) || address.length === 0 || !address.every(entry => entry && isStrictLoopbackIp(entry.address))) {
+          return rejectNonLoopback();
+        }
+        return cb(null, address);
+      }
+      if (!isStrictLoopbackIp(address)) {
+        return rejectNonLoopback();
+      }
+      return cb(null, address, family);
+    };
+    const runLookup = lookupImpl ?? dns.lookup;
+    runLookup(hostname, opts, check);
+  };
 }
 
 export function validateLoopbackAddress(lsAddress) {
@@ -413,7 +450,7 @@ async function isSafeConversationsDirAsync(dir, platform) {
   return true;
 }
 
-async function scanDirCandidateIdsAsync(dir, platform, { shouldSkipId, signal, waitForIdle, chunkSize = ASYNC_SCAN_CHUNK_SIZE } = {}) {
+async function scanDirCandidateIdsAsync(dir, platform, { shouldSkipId, signal, waitForIdle, chunkSize = ASYNC_SCAN_CHUNK_SIZE, stopAfterFirst = false } = {}) {
   throwIfStopped(signal);
   if (waitForIdle) await waitForIdle(signal);
   throwIfStopped(signal);
@@ -442,6 +479,27 @@ async function scanDirCandidateIdsAsync(dir, platform, { shouldSkipId, signal, w
       continue;
     }
     toStat.push({ id, filePath: pathMod.join(dir, entry.name) });
+  }
+  if (stopAfterFirst) {
+    for (let i = 0; i < toStat.length; i++) {
+      throwIfStopped(signal);
+      if (i > 0 && i % batchSize === 0) {
+        await new Promise(resolve => setImmediate(resolve));
+        throwIfStopped(signal);
+        if (waitForIdle) await waitForIdle(signal);
+        throwIfStopped(signal);
+      }
+      const item = toStat[i];
+      try {
+        const stat = await fs.promises.lstat(item.filePath);
+        if (stat.isFile() && !stat.isSymbolicLink()) {
+          return { candidates: [{ id: item.id, mtimeMs: stat.mtimeMs }], skippedCount: skippedIds ? skippedIds.size : 0 };
+        }
+      } catch {
+        continue;
+      }
+    }
+    return { candidates: [], skippedCount: skippedIds ? skippedIds.size : 0 };
   }
   for (let offset = 0; offset < toStat.length; offset += batchSize) {
     throwIfStopped(signal);
@@ -546,31 +604,48 @@ function readRecentCallerConversationIds({
     .map(([id]) => id);
 }
 
-function hasAnyDiskCandidate({ env, platform = process.platform } = {}) {
+async function hasAnyDiskCandidateAsync({ env, platform = process.platform, signal, waitForIdle, chunkSize } = {}) {
   const { dirs } = candidateConversationDirs({ env, platform });
-  const pathMod = platform === 'win32' ? path.win32 : path.posix;
   for (const dir of dirs) {
-    if (!isSafeConversationsDir(dir, platform)) continue;
-    let dirents;
-    try {
-      dirents = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    const limit = Math.min(dirents.length, MAX_DIR_ENTRIES);
-    for (let i = 0; i < limit; i++) {
-      const entry = dirents[i];
-      if (!entry || entry.isSymbolicLink() || !entry.isFile()) continue;
-      if (!UUID_FILE_RE.test(entry.name)) continue;
-      try {
-        const stat = fs.lstatSync(pathMod.join(dir, entry.name));
-        if (stat.isFile() && !stat.isSymbolicLink()) return true;
-      } catch {
-        continue;
+    const { candidates } = await scanDirCandidateIdsAsync(dir, platform, {
+      signal,
+      waitForIdle,
+      chunkSize,
+      stopAfterFirst: true,
+    });
+    if (candidates.length > 0) return true;
+  }
+  return false;
+}
+
+async function discoverDiskCandidateIdsAsync({ env, platform = process.platform, shouldSkipId, signal, waitForIdle, chunkSize } = {}) {
+  const { explicitAppData, dirs } = candidateConversationDirs({ env, platform });
+  const surfaces = [];
+  const combined = new Map();
+  let totalSkipped = 0;
+  for (const dir of dirs) {
+    const { candidates, skippedCount } = await scanDirCandidateIdsAsync(dir, platform, {
+      shouldSkipId,
+      signal,
+      waitForIdle,
+      chunkSize,
+    });
+    if (candidates.length === 0 && skippedCount === 0) continue;
+    surfaces.push({ dir, candidates, ...(skippedCount > 0 ? { skippedCount } : {}) });
+    totalSkipped += skippedCount;
+    for (const item of candidates) {
+      const prev = combined.get(item.id);
+      if (prev === undefined || item.mtimeMs > prev) {
+        combined.set(item.id, item.mtimeMs);
       }
     }
   }
-  return false;
+  const candidates = surfaces.length === 1
+    ? surfaces[0].candidates
+    : [...combined.entries()]
+        .map(([id, mtimeMs]) => ({ id, mtimeMs }))
+        .sort((left, right) => (right.mtimeMs - left.mtimeMs) || left.id.localeCompare(right.id));
+  return { explicitAppData, surfaces, candidates, ...(totalSkipped > 0 ? { skippedCount: totalSkipped } : {}) };
 }
 
 export function discoverDiskCandidateIds({ env, platform = process.platform, skipIdsByDir } = {}) {
@@ -677,6 +752,7 @@ async function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeo
       port,
       method: 'POST',
       path: `/product.v1.ConversationService/${method}`,
+      lookup: verifiedLoopbackLookup(),
       headers: {
         'Content-Type': 'application/json',
         'Connect-Protocol-Version': '1',
@@ -684,6 +760,12 @@ async function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeo
         'Content-Length': body.length,
       },
     }, res => {
+      if (res.socket?.remoteAddress && !isStrictLoopbackIp(res.socket.remoteAddress)) {
+        span.annotate({ err_code: 'ANTIGRAVITY_NON_LOOPBACK', detail: 'ls_non_loopback' });
+        const err = failure(`Antigravity Language Server connection for ${method} resolved to a non-loopback address.`, 'route_unverified', { deliveryUnknown: false });
+        err.code = 'ANTIGRAVITY_NON_LOOPBACK';
+        return finish(err);
+      }
       const chunks = [];
       let totalBytes = 0;
       const statusCode = res.statusCode ?? 0;
@@ -712,10 +794,19 @@ async function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeo
           span.annotate({ detail: 'ls_access_denied' });
           return finish(failure(`Antigravity Language Server denied access for ${method} (HTTP ${statusCode}).`, 'access_denied'));
         }
+        const isGatewayUnavailable = statusCode === 502 || statusCode === 503 || statusCode === 504;
         let text;
         try {
           text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, totalBytes));
         } catch {
+          if (isGatewayUnavailable) {
+            span.annotate({ detail: 'ls_http_error' });
+            return finish(failure(`Antigravity Language Server is unavailable for ${method} (HTTP ${statusCode}, ${formatElapsedSeconds(performance.now() - startedAt)}).`, 'route_unavailable'));
+          }
+          if (statusCode === 408) {
+            span.annotate({ detail: 'ls_rpc_timeout' });
+            return finish(failure(`Antigravity Language Server timed out for ${method} (HTTP 408, ${formatElapsedSeconds(performance.now() - startedAt)}).`, 'route_unverified'));
+          }
           span.annotate({ detail: 'ls_invalid_json' });
           return finish(failure(`Antigravity Language Server returned invalid UTF-8 for ${method} (HTTP ${statusCode}).`, 'protocol_incompatible'));
         }
@@ -731,10 +822,26 @@ async function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeo
             parsed = JSON.parse(text);
           }
         } catch {
+          if (isGatewayUnavailable) {
+            span.annotate({ detail: 'ls_http_error' });
+            return finish(failure(`Antigravity Language Server is unavailable for ${method} (HTTP ${statusCode}, ${formatElapsedSeconds(performance.now() - startedAt)}).`, 'route_unavailable'));
+          }
+          if (statusCode === 408) {
+            span.annotate({ detail: 'ls_rpc_timeout' });
+            return finish(failure(`Antigravity Language Server timed out for ${method} (HTTP 408, ${formatElapsedSeconds(performance.now() - startedAt)}).`, 'route_unverified'));
+          }
           span.annotate({ detail: 'ls_invalid_json' });
           return finish(failure(`Antigravity Language Server returned invalid JSON for ${method} (HTTP ${statusCode}).`, 'protocol_incompatible'));
         }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          if (isGatewayUnavailable) {
+            span.annotate({ detail: 'ls_http_error' });
+            return finish(failure(`Antigravity Language Server is unavailable for ${method} (HTTP ${statusCode}, ${formatElapsedSeconds(performance.now() - startedAt)}).`, 'route_unavailable'));
+          }
+          if (statusCode === 408) {
+            span.annotate({ detail: 'ls_rpc_timeout' });
+            return finish(failure(`Antigravity Language Server timed out for ${method} (HTTP 408, ${formatElapsedSeconds(performance.now() - startedAt)}).`, 'route_unverified'));
+          }
           span.annotate({ detail: 'ls_invalid_json' });
           return finish(failure(`Antigravity Language Server returned an unexpected response shape for ${method} (HTTP ${statusCode}).`, 'protocol_incompatible'));
         }
@@ -755,6 +862,18 @@ async function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeo
           span.annotate({ detail: 'ls_access_denied' });
           return finish(failure(`Antigravity Language Server denied access for ${method} (HTTP ${statusCode}).`, 'access_denied', { rpcCode: parsed.code }));
         }
+        if (parsed.code === 'deadline_exceeded' || statusCode === 408) {
+          span.annotate({ detail: 'ls_rpc_timeout' });
+          return finish(failure(`Antigravity Language Server timed out for ${method} (HTTP ${statusCode}, ${formatElapsedSeconds(performance.now() - startedAt)}).`, 'route_unverified', {
+            ...(validatedRpcCode ? { rpcCode: validatedRpcCode } : {}),
+          }));
+        }
+        if (parsed.code === 'unavailable') {
+          span.annotate({ detail: 'ls_http_error' });
+          return finish(failure(`Antigravity Language Server is unavailable for ${method} (HTTP ${statusCode}, ${formatElapsedSeconds(performance.now() - startedAt)}).`, 'route_unavailable', {
+            rpcCode: 'unavailable',
+          }));
+        }
         if (statusCode === 404) {
           span.annotate({ detail: 'ls_unimplemented' });
           return finish(failure(`Antigravity Language Server does not support ${method} (HTTP 404).`, 'protocol_incompatible', {
@@ -763,7 +882,7 @@ async function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeo
         }
         if (statusCode < 200 || statusCode >= 300) {
           span.annotate({ detail: 'ls_http_error' });
-          const reason = statusCode === 502 || statusCode === 503 || statusCode === 504
+          const reason = isGatewayUnavailable
             ? 'route_unavailable'
             : 'request_rejected';
           return finish(failure(`Antigravity Language Server rejected ${method} (HTTP ${statusCode}, ${formatElapsedSeconds(performance.now() - startedAt)}).`, reason, {
@@ -788,6 +907,10 @@ async function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeo
 
     req.on('error', err => {
       if (signal?.aborted) return finish(stopError(signal));
+      if (err?.code === 'ANTIGRAVITY_NON_LOOPBACK') {
+        span.annotate({ err_code: 'ANTIGRAVITY_NON_LOOPBACK', detail: 'ls_non_loopback' });
+        return finish(err);
+      }
       const errCode = safeErrCode(err);
       span.annotate({
         ...(errCode ? { err_code: errCode } : {}),
@@ -798,7 +921,22 @@ async function connectRpc({ lsAddress, csrfToken, method, payload, signal, timeo
 
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) return onAbort();
-    req.end(body);
+    const onSocket = socket => {
+      const verifyAndSend = () => {
+        if (settled) return;
+        if (socket.remoteAddress && !isStrictLoopbackIp(socket.remoteAddress)) {
+          span.annotate({ err_code: 'ANTIGRAVITY_NON_LOOPBACK', detail: 'ls_non_loopback' });
+          const err = failure(`Antigravity Language Server connection for ${method} resolved to a non-loopback address.`, 'route_unverified', { deliveryUnknown: false });
+          err.code = 'ANTIGRAVITY_NON_LOOPBACK';
+          return finish(err);
+        }
+        req.end(body);
+      };
+      if (socket.connecting === false) verifyAndSend();
+      else socket.once('connect', verifyAndSend);
+    };
+    if (req.socket) onSocket(req.socket);
+    else req.on('socket', onSocket);
   }));
   if (result === NOT_FOUND_SENTINEL) {
     throw failure('The selected Antigravity conversation was not found.', 'target_unavailable', { notFound: true, rpcCode: 'not_found' });
@@ -1407,6 +1545,7 @@ export async function listAntigravityConversationsDirect({
   waitForIdle,
   concurrency = DEFAULT_DISK_SCAN_CONCURRENCY,
   foregroundCapMs = FOREGROUND_DISCOVERY_CAP_MS,
+  scanChunkSize = ASYNC_SCAN_CHUNK_SIZE,
   onMetrics,
   platform = process.platform,
 } = {}) {
@@ -1461,6 +1600,33 @@ export async function listAntigravityConversationsDirect({
   const startTime = performance.now();
   const effectiveBudgetMs = Math.max(1, Math.min(timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS, remainingMs(signal)));
   const hardDeadline = startTime + effectiveBudgetMs;
+  const discoverySoftReserve = Math.min(SOFT_STOP_RESERVE_MS, Math.floor(effectiveBudgetMs * 0.25));
+  const discoverySoftStopAt = startTime + Math.max(1, effectiveBudgetMs - discoverySoftReserve);
+  const DISCOVERY_SOFT_STOP = Symbol('discovery_soft_stop');
+  const runDiscoveryWithDeadline = async (fn, deadlineMs = discoverySoftStopAt) => {
+    throwIfStopped(signal);
+    const delayMs = deadlineMs - performance.now();
+    if (delayMs <= 0) throw DISCOVERY_SOFT_STOP;
+    const discController = new AbortController();
+    let softStopped = false;
+    const onParentAbort = () => discController.abort(signal.reason);
+    signal?.addEventListener('abort', onParentAbort, { once: true });
+    if (signal?.aborted) onParentAbort();
+    const timer = setTimeout(() => {
+      softStopped = true;
+      discController.abort(DISCOVERY_SOFT_STOP);
+    }, Math.min(2_147_483_647, Math.max(1, Math.ceil(delayMs))));
+    timer.unref?.();
+    try {
+      return await fn(discController.signal);
+    } catch (error) {
+      if (softStopped && !signal?.aborted) throw DISCOVERY_SOFT_STOP;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onParentAbort);
+    }
+  };
   const preferDisk = state.preferDiskIndexUntil > performance.now();
   const matchesLs = envMatchesTargetLs(env, lsAddress, platform);
   const discoveryEnv = matchesLs ? env : stripAppDataDir(env, platform);
@@ -1469,11 +1635,15 @@ export async function listAntigravityConversationsDirect({
 
   let discovery = null;
   let hasDiskCandidates = false;
-  const discoverForState = () => {
+  const shouldSkipKnownSubagent = id => state.subagentIds.has(id);
+  const discoverForState = async discSignal => {
     if (state.boundConversationsDir) {
-      if (isSafeConversationsDir(state.boundConversationsDir, platform)) {
-        const { candidates, skippedCount } = scanDirCandidateIds(state.boundConversationsDir, platform, {
-          skipIds: state.subagentIds.size > 0 ? state.subagentIds : undefined,
+      if (await isSafeConversationsDirAsync(state.boundConversationsDir, platform)) {
+        const { candidates, skippedCount } = await scanDirCandidateIdsAsync(state.boundConversationsDir, platform, {
+          shouldSkipId: shouldSkipKnownSubagent,
+          signal: discSignal,
+          waitForIdle,
+          chunkSize: scanChunkSize,
         });
         const surfaces = (candidates.length > 0 || skippedCount > 0)
           ? [{ dir: state.boundConversationsDir, candidates, ...(skippedCount > 0 ? { skippedCount } : {}) }]
@@ -1487,7 +1657,14 @@ export async function listAntigravityConversationsDirect({
       }
       state.boundConversationsDir = null;
     }
-    return discoverDiskCandidateIds({ env: discoveryEnv, platform });
+    return discoverDiskCandidateIdsAsync({
+      env: discoveryEnv,
+      platform,
+      shouldSkipId: shouldSkipKnownSubagent,
+      signal: discSignal,
+      waitForIdle,
+      chunkSize: scanChunkSize,
+    });
   };
   let cachedSeedIds = null;
   const getSeedIds = () => {
@@ -1498,7 +1675,21 @@ export async function listAntigravityConversationsDirect({
   };
 
   if (hasExplicitAppData || preferDisk || Boolean(state.boundConversationsDir)) {
-    discovery = discoverForState();
+    try {
+      discovery = await runDiscoveryWithDeadline(discoverForState);
+    } catch (error) {
+      if (error === DISCOVERY_SOFT_STOP) {
+        const stale = state.snapshotIfFresh(SNAPSHOT_TTL_MS);
+        if (stale) {
+          return annotateListCounts(
+            { conversations: stale.slice(0, limit), warnings: [ANTIGRAVITY_STALE_LIST_WARNING] },
+            { scanned: 0, skipped: 0, cacheHit: true, partial: true },
+          );
+        }
+        throw failure('Antigravity Language Server did not answer in time.', 'route_unverified');
+      }
+      throw error;
+    }
     hasDiskCandidates = discovery.surfaces.length > 0;
     const totalDiskCount = discovery.candidates.length + (discovery.skippedCount ?? 0);
     const boundSurface = state.boundConversationsDir
@@ -1552,7 +1743,27 @@ export async function listAntigravityConversationsDirect({
       }
     }
   } else {
-    hasDiskCandidates = hasAnyDiskCandidate({ env: discoveryEnv, platform });
+    try {
+      hasDiskCandidates = await runDiscoveryWithDeadline(discSignal => hasAnyDiskCandidateAsync({
+        env: discoveryEnv,
+        platform,
+        signal: discSignal,
+        waitForIdle,
+        chunkSize: scanChunkSize,
+      }));
+    } catch (error) {
+      if (error === DISCOVERY_SOFT_STOP) {
+        const stale = state.snapshotIfFresh(SNAPSHOT_TTL_MS);
+        if (stale) {
+          return annotateListCounts(
+            { conversations: stale.slice(0, limit), warnings: [ANTIGRAVITY_STALE_LIST_WARNING] },
+            { scanned: 0, skipped: 0, cacheHit: true, partial: true },
+          );
+        }
+        throw failure('Antigravity Language Server did not answer in time.', 'route_unverified');
+      }
+      throw error;
+    }
   }
 
   // Rule B: try ListConversations first; only fall back to disk-ID scan on route_unverified timeout.
@@ -1573,10 +1784,22 @@ export async function listAntigravityConversationsDirect({
     if (error?.reason === 'route_unverified') {
       if (hasDiskCandidates) {
         state.preferDiskIndexUntil = performance.now() + PREFER_DISK_TTL_MS;
-        discovery ??= discoverForState();
+        if (!discovery) {
+          const fallbackNow = performance.now();
+          const fallbackRemaining = Math.min(hardDeadline - fallbackNow, remainingMs(signal));
+          if (fallbackRemaining > 100) {
+            const fallbackReserve = Math.min(SOFT_STOP_RESERVE_MS, Math.floor(fallbackRemaining * 0.25));
+            const fallbackDeadline = fallbackNow + Math.max(1, fallbackRemaining - fallbackReserve);
+            try {
+              discovery = await runDiscoveryWithDeadline(discoverForState, fallbackDeadline);
+            } catch (discError) {
+              if (discError !== DISCOVERY_SOFT_STOP) throw discError;
+            }
+          }
+        }
         const scanStart = performance.now();
         const remaining = Math.min(hardDeadline - scanStart, remainingMs(signal));
-        if (discovery.surfaces.length > 0 && remaining > 100) {
+        if (discovery && discovery.surfaces.length > 0 && remaining > 100) {
           const scanned = await scanDiskBackedConversations({
             lsAddress,
             csrfToken,
@@ -1813,6 +2036,7 @@ async function sendViaConnectRpc({
       port,
       method: 'POST',
       path: '/exa.language_server_pb.LanguageServerService/SendAgentMessage',
+      lookup: verifiedLoopbackLookup(),
       headers: {
         'Content-Type': 'application/json',
         'Connect-Protocol-Version': '1',
@@ -1821,6 +2045,16 @@ async function sendViaConnectRpc({
         'Content-Length': body.length,
       },
     }, res => {
+      if (res.socket?.remoteAddress && !isStrictLoopbackIp(res.socket.remoteAddress)) {
+        span.annotate({ err_code: 'ANTIGRAVITY_NON_LOOPBACK', detail: 'ls_non_loopback' });
+        const err = failure(
+          `Antigravity Language Server connection for SendAgentMessage resolved to a non-loopback address${statusNote}.`,
+          'route_unverified',
+          { deliveryUnknown: wrote },
+        );
+        err.code = 'ANTIGRAVITY_NON_LOOPBACK';
+        return finish(err);
+      }
       responseReceived = true;
       const chunks = [];
       let totalBytes = 0;
@@ -2002,6 +2236,10 @@ async function sendViaConnectRpc({
       if (settled) return;
       if (responseReceived && (err?.code === 'EPIPE' || err?.code === 'ECONNRESET')) return;
       if (signal?.aborted) return onAbort();
+      if (err?.code === 'ANTIGRAVITY_NON_LOOPBACK') {
+        span.annotate({ err_code: 'ANTIGRAVITY_NON_LOOPBACK', detail: 'ls_non_loopback' });
+        return finish(err);
+      }
       const errCode = safeErrCode(err);
       if (wrote) {
         const meta = [errCode, formatElapsedSeconds(performance.now() - startedAt)].filter(Boolean).join(', ');
@@ -2015,9 +2253,19 @@ async function sendViaConnectRpc({
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) return onAbort();
 
-    req.on('socket', socket => {
+    const onSocket = socket => {
       const writeBody = () => {
         if (settled || responseReceived) return;
+        if (socket.remoteAddress && !isStrictLoopbackIp(socket.remoteAddress)) {
+          span.annotate({ err_code: 'ANTIGRAVITY_NON_LOOPBACK', detail: 'ls_non_loopback' });
+          const err = failure(
+            `Antigravity Language Server connection for SendAgentMessage resolved to a non-loopback address${statusNote}.`,
+            'route_unverified',
+            { deliveryUnknown: false },
+          );
+          err.code = 'ANTIGRAVITY_NON_LOOPBACK';
+          return finish(err);
+        }
         try {
           beforeWrite(signal);
         } catch (error) {
@@ -2028,7 +2276,9 @@ async function sendViaConnectRpc({
       };
       if (socket.connecting === false) writeBody();
       else socket.once('connect', writeBody);
-    });
+    };
+    if (req.socket) onSocket(req.socket);
+    else req.on('socket', onSocket);
   }));
 }
 
@@ -2047,7 +2297,7 @@ export async function sendAntigravityMessageDirect({
   targetStatus,
 } = {}) {
   throwIfStopped(signal);
-  if (hasUnsafeNodeDebug()) {
+  if (hasUnsafeNodeDebug(process.env) || hasUnsafeNodeDebug(env)) {
     throw failure(
       `Node debug tracing can expose Antigravity credentials and message text. ${UNSAFE_NODE_DEBUG_ADVICE}`,
       'access_denied',

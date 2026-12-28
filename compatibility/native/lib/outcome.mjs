@@ -75,6 +75,18 @@ export const OUTCOME_SCHEMA = Object.freeze({
   },
 });
 
+/** Whether a recorded no-write failed outcome may be re-armed via retry_failed: true. */
+export function isRetryableFailedOutcome(reason, retry) {
+  const known = typeof reason === 'string' && Object.hasOwn(REASONS, reason) ? REASONS[reason] : undefined;
+  return Boolean(
+    known &&
+    known.delivered === false &&
+    reason !== 'queued_message_too_long' &&
+    retry !== 'new_id' &&
+    (known.retry === 'same_id' || known.retry === 'after_fix'),
+  );
+}
+
 /** Build an outcome; `retry` and `delivered` override the reason's defaults only where a caller knows more. */
 export function outcome(reason, { record, retry, delivered } = {}) {
   const known = typeof reason === 'string' && Object.hasOwn(REASONS, reason) ? REASONS[reason] : undefined;

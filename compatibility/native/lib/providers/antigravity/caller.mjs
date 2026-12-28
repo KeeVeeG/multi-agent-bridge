@@ -42,13 +42,10 @@ export const BRIDGE_TOOL_NAMES = new Set([
 ]);
 
 const ALLOWED_TOOL_PREFIXES = [
-  'multi-agent-bridge__',
-  'plugin_multi-agent-bridge_multi-agent-bridge__',
-  'mcp__multi-agent-bridge__',
-  'mcp__plugin_multi-agent-bridge_multi-agent-bridge__',
+  ...[...BRIDGE_SERVER_NAMES].flatMap(server => [`mcp__${server}__`, `${server}__`]),
   'multi-agent-bridge:',
   'multi-agent-bridge_',
-];
+].sort((left, right) => right.length - left.length);
 
 const SESSION_FALLBACK_DISALLOWED_TOOLS = new Set(['send', 'list_deliveries']);
 
@@ -794,7 +791,7 @@ function findMatchingPtuByToolArgs(ptuEntries, { requestedToolCallId, toolName, 
     .sort((left, right) => left.recordedAt - right.recordedAt || left.filename.localeCompare(right.filename));
 }
 
-function findMatchingDenialsByToolArgs(denials, { requestedToolCallId, toolName, argsHash, toolArgsNow }) {
+function findMatchingDenialsByToolArgs(denials, { toolName, argsHash, toolArgsNow }) {
   if (typeof toolName !== 'string' || !toolName.trim() || typeof argsHash !== 'string' || !argsHash) return [];
   const normalizedTool = normalizeBridgeToolName(toolName);
   if (!normalizedTool) return [];
@@ -802,8 +799,7 @@ function findMatchingDenialsByToolArgs(denials, { requestedToolCallId, toolName,
     .filter(entry =>
       isFresh(entry, toolArgsNow, TOOL_ARGS_TTL_MS) &&
       matchesToolName(entry.toolName, normalizedTool) &&
-      entry.argsHash === argsHash &&
-      (!requestedToolCallId || !entry.toolCallId || entry.toolCallId === requestedToolCallId),
+      entry.argsHash === argsHash,
     )
     .sort((left, right) => left.recordedAt - right.recordedAt || left.filename.localeCompare(right.filename));
 }
@@ -869,7 +865,6 @@ export function lookupAntigravityCaller({
     });
     const denials = callerEntriesAtReceipt(stateDir, signal, now, receivedAt, true);
     const matchingDenials = findMatchingDenialsByToolArgs(denials, {
-      requestedToolCallId,
       toolName,
       argsHash,
       toolArgsNow,
@@ -940,6 +935,44 @@ function metaToolCallId(metadata, { stateDir, signal, now, receivedAt } = {}) {
   return [...ids][0];
 }
 
+function verifyMetaExactToolCall({
+  stateDir,
+  conversationId,
+  toolCallId,
+  toolName,
+  now = Date.now(),
+  receivedAt,
+  signal,
+} = {}) {
+  throwIfStopped(signal);
+  const requestedToolCallId = normalizeToolCallId(toolCallId);
+  if (!requestedToolCallId) return { verified: false, consumedByRace: false };
+  let entries;
+  try {
+    entries = callerEntriesAtReceipt(stateDir, signal, now, receivedAt);
+  } catch {
+    throwIfStopped(signal);
+    return { verified: false, consumedByRace: false };
+  }
+  const ptuEntries = entries.filter(entry => entry.kind === 'ptu');
+  if (ptuEntries.length === 0) return { verified: false, consumedByRace: false };
+  const matches = exactToolMatches(ptuEntries, requestedToolCallId, toolName);
+  if (matches.length === 0) return { verified: false, consumedByRace: false };
+  if (matches.some(entry => entry.conversationId !== conversationId)) {
+    throw failure(
+      'The Antigravity caller hook conflicts with MCP caller metadata; caller identity cannot be uniquely verified.',
+      'caller_unverified',
+      { application: 'antigravity' },
+    );
+  }
+  for (const candidate of matches) {
+    if (claimPtuFile(candidate.filePath)) {
+      return { verified: true, consumedByRace: false };
+    }
+  }
+  return { verified: false, consumedByRace: true };
+}
+
 function reconcileMetaHookEntry({
   stateDir,
   conversationId,
@@ -964,29 +997,8 @@ function reconcileMetaHookEntry({
   const requestedToolCallId = normalizeToolCallId(toolCallId);
   const toolArgsNow = Number.isFinite(receivedAt) && receivedAt > 0 ? Math.min(receivedAt, now) : now;
 
-  // 1. Exact toolCallId conflict check & single-use consumption.
-  if (requestedToolCallId) {
-    const matches = exactToolMatches(ptuEntries, requestedToolCallId, toolName);
-    if (matches.length > 0) {
-      if (matches.some(entry => entry.conversationId !== conversationId)) {
-        throw failure(
-          'The Antigravity caller hook conflicts with MCP caller metadata; caller identity cannot be uniquely verified.',
-          'caller_unverified',
-          { application: 'antigravity' },
-        );
-      }
-      for (const candidate of matches) {
-        try {
-          if (claimPtuFile(candidate.filePath)) return;
-        } catch {
-          return;
-        }
-      }
-      return;
-    }
-  }
-
-  // 2. Best-effort consumption of a matching PreToolUse entry belonging to conversationId.
+  // Step 2: Best-effort consumption of a matching PreToolUse entry belonging to conversationId
+  // (exact toolCallId verification and denial matching have already run).
   if (typeof toolName === 'string' && toolName.trim() && typeof argsHash === 'string' && argsHash) {
     const matches = ptuEntries
       .filter(entry =>
@@ -1017,7 +1029,6 @@ function consumeMatchingDeniedCall({ stateDir, toolCallId, toolName, argsHash, n
   const denials = callerEntriesAtReceipt(stateDir, signal, now, receivedAt, true);
   if (denials.length === 0) return false;
   const matchingDenials = findMatchingDenialsByToolArgs(denials, {
-    requestedToolCallId,
     toolName: normalizedTool,
     argsHash,
     toolArgsNow,
@@ -1089,8 +1100,21 @@ export async function resolveAntigravityCaller({
   // before falling back to (toolName, argsHash) denial matching, so an unrelated subagent denied-*.json
   // lacking toolCallId cannot falsely deny a main call whose own toolCallId matches its ptu-*.json.
   let exactToolCallConsumedByRace = false;
+  let exactMetaToolCallVerified = false;
   let exactToolCallVerifiedForEnv = false;
-  if (!conversationId && toolCallId && (allowHookStore || env.ANTIGRAVITY_CONVERSATION_ID)) {
+  if (source === 'meta') {
+    const metaExact = verifyMetaExactToolCall({
+      stateDir,
+      conversationId,
+      toolCallId,
+      toolName,
+      now,
+      receivedAt,
+      signal,
+    });
+    exactMetaToolCallVerified = metaExact.verified;
+    exactToolCallConsumedByRace = metaExact.consumedByRace;
+  } else if (!conversationId && toolCallId && (allowHookStore || env.ANTIGRAVITY_CONVERSATION_ID)) {
     const ptuEntries = callerEntriesAtReceipt(stateDir, signal, now, receivedAt, false)
       .filter(entry => entry.kind === 'ptu');
     const exactResult = matchExactToolCallId(ptuEntries, toolCallId, toolName, true);
@@ -1107,7 +1131,8 @@ export async function resolveAntigravityCaller({
     }
   }
 
-  if (!conversationId && !exactToolCallVerifiedForEnv && consumeMatchingDeniedCall({
+  const exactToolCallVerified = exactMetaToolCallVerified || exactToolCallVerifiedForEnv || source === 'hook';
+  if (!exactToolCallVerified && consumeMatchingDeniedCall({
     stateDir,
     toolCallId,
     toolName,
@@ -1127,7 +1152,7 @@ export async function resolveAntigravityCaller({
     );
   }
 
-  if (source === 'meta' && allowHookStore) {
+  if (source === 'meta' && allowHookStore && !exactMetaToolCallVerified) {
     reconcileMetaHookEntry({
       stateDir,
       conversationId,

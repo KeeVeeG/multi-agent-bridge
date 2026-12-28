@@ -153,7 +153,20 @@ function scheduleDrain(ms = 1000) {
     } finally { draining = false; scheduleDrain(); }
   }, ms); drainTimer.unref();
 }
-const pendingKey = (session, route, id) => JSON.stringify([session.stateFile, route, id]);
+function canonicalStateFile(file) {
+  const resolved = path.resolve(file);
+  const dir = path.dirname(resolved);
+  let canonicalDir;
+  try { canonicalDir = fs.realpathSync.native(dir); }
+  catch { canonicalDir = dir; }
+  const normalized = path.join(canonicalDir, path.basename(resolved));
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+const pendingKey = (session, route, id) => JSON.stringify([
+  canonicalStateFile(session.stateFile || path.join(session.dir, 'state.json')),
+  route,
+  id,
+]);
 export function retainSettlement(session, record, terminal) {
   deferred.set(pendingKey(session, record.route, record.id), { session, record, terminal: { ...terminal, attemptId: record.attemptId } });
   scheduleDrain();

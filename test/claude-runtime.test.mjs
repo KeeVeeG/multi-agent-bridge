@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import childProcess, { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
@@ -987,4 +987,259 @@ test('R5-P2-5: verifiedClaudeSessions, resolveClaudeSession, and resolveClaudeCa
     );
   }
   assert.equal(diskOps, 0, 'entry throwIfStopped must avoid all synchronous disk I/O');
+});
+
+test('R7#6: listClaudeConversations rewinds next_cursor when a project directory changes mid-scan in scanNative or final verification', async t => {
+  const fixture = await nativeFixture(t);
+  const projectsDir = path.join(fixture.root, 'projects');
+  const projectDir = path.join(projectsDir, 'proj-rewind');
+  const registryDir = path.join(fixture.root, 'empty-reg');
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.mkdirSync(registryDir, { recursive: true });
+
+  const id1 = '00000000-0000-4000-8000-000000000001';
+  const id2 = '00000000-0000-4000-8000-000000000002';
+  const id3 = '00000000-0000-4000-8000-000000000003';
+  const file1 = path.join(projectDir, `${id1}.jsonl`);
+  const file2 = path.join(projectDir, `${id2}.jsonl`);
+  const file3 = path.join(projectDir, `${id3}.jsonl`);
+  for (const [id, file, label] of [[id1, file1, 'One'], [id2, file2, 'Two'], [id3, file3, 'Three']]) {
+    fs.writeFileSync(file, `${JSON.stringify({ type: 'custom-title', sessionId: id, customTitle: label, cwd: fixture.cwd })}\n`);
+  }
+
+  const baseArgs = {
+    projectsDir,
+    registryDir,
+    stateDir: fixture.stateDir,
+    ownerThreadId: 'owner-rewind',
+    exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+  };
+  const decodeCursor = token => JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
+  const expectedProjectKey = createHash('sha256').update('proj-rewind').digest('hex');
+
+  // 1. Mid-scan project directory change during scanNative's post-loop verifyDirectory rewinds next_cursor to file: ''
+  //    so the discarded first file is NOT skipped on the next page.
+  {
+    let now = performance.now();
+    let file1Opened = false;
+    let failPostLoopLstat = false;
+    const nowMock = t.mock.method(performance, 'now', () => {
+      if (file1Opened) failPostLoopLstat = true; // Next performance.now() after file1 opens is scanNative's stopAt check before file2.
+      return now;
+    });
+    const origOpen = fsPromises.open;
+    const origLstat = fsPromises.lstat;
+    const openMock = t.mock.method(fsPromises, 'open', async (target, ...rest) => {
+      const handle = await origOpen.call(fsPromises, target, ...rest);
+      if (String(target) === file1) {
+        now += 30_000; // Exceed scanNative's stopAt after reading file1 so next stops at file2.
+        file1Opened = true;
+      }
+      return handle;
+    });
+    const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...rest) => {
+      if (failPostLoopLstat && String(target) === projectDir) {
+        throw Object.assign(new Error('project dir moved mid-scan'), { code: 'ENOENT' });
+      }
+      return origLstat.call(fsPromises, target, ...rest);
+    });
+    try {
+      const page1 = await listClaudeConversations(baseArgs);
+      assert.deepEqual(page1.conversations, [], 'changed project values must be discarded');
+      assert.ok(page1.warnings.some(w => /project metadata directories changed/.test(w)));
+      assert.ok(page1.next_cursor, 'must emit rewound next_cursor');
+      assert.deepEqual(
+        { project: decodeCursor(page1.next_cursor).project, file: decodeCursor(page1.next_cursor).file },
+        { project: expectedProjectKey, file: '' },
+      );
+
+      // Resuming from the rewound cursor returns all 3 files without skipping id1.
+      openMock.mock.restore();
+      lstatMock.mock.restore();
+      nowMock.mock.restore();
+      const resumed = await listClaudeConversations({ ...baseArgs, cursor: page1.next_cursor });
+      assert.deepEqual(resumed.conversations.map(c => c.session_id).sort(), [id1, id2, id3]);
+      assert.equal(resumed.next_cursor, null);
+    } finally {
+      openMock.mock.restore();
+      lstatMock.mock.restore();
+      nowMock.mock.restore();
+    }
+  }
+
+  // 2. Project directory change in listClaudeConversations' final verifyDirectory while resuming mid-project (before.file = id2.jsonl)
+  //    rewinds next_cursor back to before.file (id2.jsonl), neither skipping id2 nor duplicating id1.
+  {
+    const projectsDir2 = path.join(fixture.root, 'projects-2');
+    const projectDir2 = path.join(projectsDir2, 'proj-rewind-2');
+    fs.mkdirSync(projectDir2, { recursive: true });
+    const f1 = path.join(projectDir2, `${id1}.jsonl`);
+    const f2 = path.join(projectDir2, `${id2}.jsonl`);
+    const f3 = path.join(projectDir2, `${id3}.jsonl`);
+    for (const [id, file, label] of [[id1, f1, 'One'], [id2, f2, 'Two'], [id3, f3, 'Three']]) {
+      fs.writeFileSync(file, `${JSON.stringify({ type: 'custom-title', sessionId: id, customTitle: label, cwd: fixture.cwd })}\n`);
+    }
+    const baseArgs2 = { ...baseArgs, projectsDir: projectsDir2 };
+    const expectedKey2 = createHash('sha256').update('proj-rewind-2').digest('hex');
+
+    let now = performance.now();
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const origOpen = fsPromises.open;
+    const origLstat = fsPromises.lstat;
+    const origReaddirSync = fs.readdirSync;
+
+    // First obtain a clean cursor pointing at f2 (after reading f1).
+    let stopAfter = f1;
+    const openMock = t.mock.method(fsPromises, 'open', async (target, ...rest) => {
+      const handle = await origOpen.call(fsPromises, target, ...rest);
+      if (String(target) === stopAfter) now += 30_000;
+      return handle;
+    });
+    let page1;
+    try {
+      page1 = await listClaudeConversations(baseArgs2);
+      assert.deepEqual(page1.conversations.map(c => c.session_id), [id1]);
+      assert.ok(page1.next_cursor);
+      assert.equal(decodeCursor(page1.next_cursor).file, `${id2}.jsonl`);
+
+      // On page 2, scanNative reads id2 cleanly and stops before id3; then after scanNative finishes
+      // (signaled when verifiedClaudeSessions reads registryDir), projectDir2 changes before final verifyDirectory.
+      stopAfter = f2;
+      let failFinalVerify = false;
+      const readdirMock = t.mock.method(fs, 'readdirSync', (target, ...rest) => {
+        if (String(target) === registryDir) failFinalVerify = true;
+        return origReaddirSync.call(fs, target, ...rest);
+      });
+      const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...rest) => {
+        if (failFinalVerify && String(target) === projectDir2) {
+          throw Object.assign(new Error('project dir changed before final verify'), { code: 'ENOENT' });
+        }
+        return origLstat.call(fsPromises, target, ...rest);
+      });
+      try {
+        const page2 = await listClaudeConversations({ ...baseArgs2, cursor: page1.next_cursor });
+        assert.deepEqual(page2.conversations, [], 'changed project values must be discarded on final verify');
+        assert.ok(page2.warnings.some(w => /project metadata directories changed/.test(w)));
+        assert.ok(page2.next_cursor);
+        assert.deepEqual(
+          { project: decodeCursor(page2.next_cursor).project, file: decodeCursor(page2.next_cursor).file },
+          { project: expectedKey2, file: `${id2}.jsonl` },
+        );
+
+        lstatMock.mock.restore();
+        readdirMock.mock.restore();
+        openMock.mock.restore();
+        nowMock.mock.restore();
+
+        const page3 = await listClaudeConversations({ ...baseArgs2, cursor: page2.next_cursor });
+        assert.deepEqual(page3.conversations.map(c => c.session_id).sort(), [id2, id3]);
+        assert.equal(page3.next_cursor, null);
+      } finally {
+        lstatMock.mock.restore();
+        readdirMock.mock.restore();
+      }
+    } finally {
+      openMock.mock.restore();
+      nowMock.mock.restore();
+    }
+  }
+});
+
+test('R7#7: WindowsProcessHelper does not spawn an orphaned cold helper on shared or parent-derived AbortSignal aborts', async () => {
+  // 1. Direct shared AbortSignal across active + queued jobs.
+  {
+    const { spawned, helper } = fakeHelper(() => null);
+    try {
+      const controller = new AbortController();
+      const first = helper.query(101, controller.signal);
+      const second = helper.query(102, controller.signal);
+      await new Promise(setImmediate); // Let helper emit 'R' and start first.
+      assert.equal(spawned.length, 1);
+      controller.abort();
+      await assert.rejects(first, { transient: true });
+      await assert.rejects(second, { transient: true });
+      await new Promise(setImmediate);
+      assert.equal(spawned[0].child.killed, true);
+      assert.equal(spawned.length, 1, 'shared AbortSignal abort must not spawn an orphaned second PowerShell helper');
+    } finally { helper.stop(); }
+  }
+
+  // 2. Sibling child AbortControllers driven by one parent AbortSignal (e.g. concurrent inquire() calls).
+  {
+    const { spawned, helper } = fakeHelper(() => null);
+    try {
+      const parent = new AbortController();
+      const child1 = new AbortController();
+      const child2 = new AbortController();
+      parent.signal.addEventListener('abort', () => child1.abort(parent.signal.reason), { once: true });
+      parent.signal.addEventListener('abort', () => child2.abort(parent.signal.reason), { once: true });
+      const first = helper.query(201, child1.signal);
+      const second = helper.query(202, child2.signal);
+      await new Promise(setImmediate);
+      assert.equal(spawned.length, 1);
+      parent.abort();
+      await assert.rejects(first, { transient: true });
+      await assert.rejects(second, { transient: true });
+      await new Promise(setImmediate);
+      assert.equal(spawned[0].child.killed, true);
+      assert.equal(spawned.length, 1, 'sibling abort listeners must drain before pump() decides whether to respawn');
+    } finally { helper.stop(); }
+  }
+
+  // 3. A surviving unrelated queued job still gets a fresh helper after the aborted group drains.
+  {
+    let silent = true;
+    const { spawned, helper } = fakeHelper(pid => silent ? null : `S:${pid}000`);
+    try {
+      const aborted = new AbortController();
+      const survivor = new AbortController();
+      const first = helper.query(301, aborted.signal);
+      const second = helper.query(302, aborted.signal);
+      const third = helper.query(303, survivor.signal);
+      await new Promise(setImmediate);
+      silent = false;
+      aborted.abort();
+      await assert.rejects(first, { transient: true });
+      await assert.rejects(second, { transient: true });
+      assert.deepEqual(await third, { start: '303000' });
+      assert.equal(spawned.length, 2);
+    } finally { helper.stop(); }
+  }
+});
+
+test('R7#8: macProcessStart requires exit code 1 with !killed, !signal, empty stdout, and empty stderr before reporting missing', async t => {
+  let nextResult;
+  const mock = t.mock.method(childProcess, 'execFile', (_file, _args, _opts, cb) => {
+    const { error, stdout, stderr } = nextResult;
+    queueMicrotask(() => cb(error, stdout, stderr));
+  });
+  syncBuiltinESMExports();
+  try {
+    // Definite missing: exit code 1, not killed, no signal, empty stdout & stderr.
+    for (const stderr of ['', '  \n', undefined]) {
+      nextResult = { error: Object.assign(new Error('no process'), { code: 1, killed: false, signal: null }), stdout: ' \n', stderr };
+      assert.deepEqual(await readProcessStart(999, { platform: 'darwin' }), { missing: true });
+    }
+
+    // Non-empty stderr on exit code 1 must be treated as transient, never missing.
+    nextResult = { error: Object.assign(new Error('ps failed'), { code: 1, killed: false, signal: null }), stdout: '', stderr: 'ps: operation not permitted\n' };
+    await assert.rejects(readProcessStart(999, { platform: 'darwin' }), error => error.transient === true);
+
+    // killed === true or signal set on exit code 1 must be treated as transient, never missing.
+    nextResult = { error: Object.assign(new Error('ps killed'), { code: 1, killed: true, signal: null }), stdout: '', stderr: '' };
+    await assert.rejects(readProcessStart(999, { platform: 'darwin' }), error => error.transient === true);
+
+    nextResult = { error: Object.assign(new Error('ps signaled'), { code: 1, killed: false, signal: 'SIGTERM' }), stdout: '', stderr: '' };
+    await assert.rejects(readProcessStart(999, { platform: 'darwin' }), error => error.transient === true);
+
+    // ENOENT remains permanent and success returns trimmed start time.
+    nextResult = { error: Object.assign(new Error('missing ps'), { code: 'ENOENT' }), stdout: '', stderr: '' };
+    await assert.rejects(readProcessStart(999, { platform: 'darwin' }), error => error.permanent === true);
+
+    nextResult = { error: null, stdout: '  Thu Oct  8 02:03:04 2026 \n', stderr: '' };
+    assert.deepEqual(await readProcessStart(999, { platform: 'darwin' }), { start: 'Thu Oct  8 02:03:04 2026' });
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
 });

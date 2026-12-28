@@ -1,14 +1,23 @@
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { randomUUID } from 'node:crypto';
-import { DaemonUnavailableError, NOT_RUNNING_MESSAGE, TerminalNotLoadedError, openDaemon, queueTargetRefusal, queueToTerminalThread, readDaemonVersions } from '../lib/providers/codex/daemon.mjs';
+import { createHash, randomUUID } from 'node:crypto';
+import { ABNORMAL_CLOSE, DaemonUnavailableError, NOT_RUNNING_MESSAGE, TerminalNotLoadedError, openDaemon, queueTargetRefusal, queueToTerminalThread, readDaemonVersions } from '../lib/providers/codex/daemon.mjs';
 import { CallDeadlineError, inquire, startCall } from '../lib/call-time.mjs';
-import { codexProvider } from '../lib/providers/codex/index.mjs';
+import { codexProvider, codexThreadId } from '../lib/providers/codex/index.mjs';
+import { codexHome } from '../lib/providers/codex/settings.mjs';
+import { resolveCodexExecutable } from '../lib/providers/codex/binary.mjs';
+import { FrameDecoder } from '../lib/providers/codex/ws-jsonrpc.mjs';
+import { publishCodexHost } from '../lib/providers/codex/host.mjs';
 import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import { fakeDaemon, fakeQueue } from './codex-daemon-helpers.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { nativeFixture } from './native-helpers.mjs';
+import { performance } from 'node:perf_hooks';
+import { encodeFrame, messageTool, mockPipe, nativeFixture } from './native-helpers.mjs';
 
 test('openDaemon completes the WebSocket upgrade, initializes, and answers requests', async t => {
   const setup = await fakeDaemon(t, { threads: [{ id: 'a', originator: 'codex-tui' }] });
@@ -791,4 +800,506 @@ test('R5-P2-4: listTerminalThreads deduplicates thread IDs across paginated thre
   // Duplicates must not consume limit slots before unique entries on later pages.
   const limited = await listTerminalThreads(connection, { limit: 3 });
   assert.deepEqual(limited.map(chat => chat.thread_id), [uuidLower, 'opaque-1', 'opaque-2']);
+});
+
+test('R7-1: child.stdout half-close after initialize rejects promptly as route_unavailable instead of hanging for 15 s', async t => {
+  function wsTextFrame(obj) {
+    const b = Buffer.from(JSON.stringify(obj));
+    const h = b.length < 126 ? Buffer.from([0x81, b.length]) : Buffer.from([0x81, 126, b.length >> 8, b.length & 255]);
+    return Buffer.concat([h, b]);
+  }
+
+  function mockSpawn(t, createChild) {
+    const original = childProcess.spawn;
+    const mock = t.mock.method(childProcess, 'spawn', (cmd, args, opts) =>
+      cmd === 'mock-half-close-proxy' ? createChild(args, opts) : original(cmd, args, opts));
+    syncBuiltinESMExports();
+    t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  }
+
+  function makeWsChild({ onThreadRead, endAfterInit = false, preOpenStderr = null, exitOnStdinEnd = null } = {}) {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.killed = false;
+    child.stdinEnded = false;
+    child.kill = () => {
+      if (!child.killed) {
+        child.killed = true;
+        child.stdout.end();
+        child.stdin.destroy();
+        queueMicrotask(() => child.emit('close', null, 'SIGTERM'));
+      }
+      return true;
+    };
+    child.stdin.on('end', () => {
+      child.stdinEnded = true;
+      if (exitOnStdinEnd !== null && !child.killed) {
+        child.killed = true;
+        queueMicrotask(() => child.emit('close', exitOnStdinEnd, null));
+      }
+    });
+    if (preOpenStderr !== null) {
+      queueMicrotask(() => {
+        child.stderr.end(preOpenStderr);
+        child.stdout.end();
+        // Wait longer than the 250 ms post-open grace timer to verify pre-open stdout end does not trigger it.
+        setTimeout(() => { if (!child.killed) child.emit('close', 1, null); }, 320);
+      });
+      return child;
+    }
+    const decoder = new FrameDecoder({ upgraded: true, clientFrames: true });
+    let buf = Buffer.alloc(0);
+    let upgraded = false;
+    child.stdin.on('data', chunk => {
+      let data = chunk;
+      if (!upgraded) {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        upgraded = true;
+        const key = /Sec-WebSocket-Key: (.+)\r\n/i.exec(buf.subarray(0, end).toString('latin1'))[1].trim();
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+        child.stdout.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+        data = buf.subarray(end + 4);
+        if (!data.length) return;
+      }
+      for (const ev of decoder.push(data)) {
+        if (ev.type !== 'text') continue;
+        const req = JSON.parse(ev.text);
+        if (req.method === 'initialize') {
+          child.stdout.write(wsTextFrame({ id: req.id, result: { userAgent: 'half-close-test' } }));
+          if (endAfterInit) child.stdout.end();
+        } else if (req.method === 'thread/read') {
+          onThreadRead?.(child);
+        }
+      }
+    });
+    return child;
+  }
+
+  let nextChild;
+  mockSpawn(t, () => nextChild());
+
+  // 1. Proxy half-closes stdout after initialize and never exits on stdin end -> 250 ms grace timer rejects with route_unavailable + ABNORMAL_CLOSE.
+  let stuckChild;
+  nextChild = () => (stuckChild = makeWsChild({ onThreadRead: c => c.stdout.end() }));
+  const stuckConn = await openDaemon({ command: 'mock-half-close-proxy', args: [] });
+  t.after(() => stuckConn.close());
+  const tStuck = performance.now();
+  await assert.rejects(
+    () => stuckConn.request('thread/read', { threadId: 't1' }, { timeoutMs: 15_000 }),
+    err => err.reason === 'route_unavailable' && err.code === ABNORMAL_CLOSE,
+  );
+  assert.ok(performance.now() - tStuck < 2_000, `half-closed stdout must reject promptly, not wait 15 s (took ${Math.round(performance.now() - tStuck)} ms)`);
+  assert.equal(stuckChild.stdinEnded, true, 'stdout end must end child.stdin');
+
+  // 2. Stdin-blocked proxy exits promptly with its real exit code (0 vs non-zero) when daemon ends child.stdin.
+  nextChild = () => makeWsChild({ onThreadRead: c => c.stdout.end(), exitOnStdinEnd: 0 });
+  const conn0 = await openDaemon({ command: 'mock-half-close-proxy', args: [] });
+  t.after(() => conn0.close());
+  const tZero = performance.now();
+  await assert.rejects(
+    () => conn0.request('thread/read', { threadId: 't1' }, { timeoutMs: 15_000 }),
+    err => err instanceof DaemonUnavailableError && /disconnected/.test(err.message),
+  );
+  assert.ok(performance.now() - tZero < 200, `exit code 0 should deliver immediately via child.stdin.end() (took ${Math.round(performance.now() - tZero)} ms)`);
+
+  nextChild = () => makeWsChild({ onThreadRead: c => c.stdout.end(), exitOnStdinEnd: 2 });
+  const conn2 = await openDaemon({ command: 'mock-half-close-proxy', args: [] });
+  t.after(() => conn2.close());
+  const tTwo = performance.now();
+  await assert.rejects(
+    () => conn2.request('thread/read', { threadId: 't1' }, { timeoutMs: 15_000 }),
+    err => err.reason === 'route_unavailable' && err.code === ABNORMAL_CLOSE,
+  );
+  assert.ok(performance.now() - tTwo < 200, `exit code 2 should deliver immediately via child.stdin.end() (took ${Math.round(performance.now() - tTwo)} ms)`);
+
+  // 3. Same-tick stdout.end() immediately after writing initialize reply still arms post-open half-close handling.
+  nextChild = () => makeWsChild({ endAfterInit: true });
+  const raceConn = await openDaemon({ command: 'mock-half-close-proxy', args: [] });
+  t.after(() => raceConn.close());
+  const tRace = performance.now();
+  await assert.rejects(
+    () => raceConn.request('thread/read', { threadId: 't1' }, { timeoutMs: 15_000 }),
+    err => err.reason === 'route_unavailable' && err.code === ABNORMAL_CLOSE,
+  );
+  assert.ok(performance.now() - tRace < 2_000);
+
+  // 4. Pre-open stdout end does not trigger the post-open grace timer and preserves stderr classification in child.on('close').
+  nextChild = () => makeWsChild({ preOpenStderr: 'failed to connect to socket (os error 10061)\n' });
+  await assert.rejects(
+    () => openDaemon({ command: 'mock-half-close-proxy', args: [], timeoutMs: 5_000 }),
+    err => err instanceof DaemonUnavailableError && err.message === NOT_RUNNING_MESSAGE,
+  );
+});
+
+test('R7-2: openDaemon tags HTTP 502 upgrade refusal as protocol_incompatible and annotates daemon_open span', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+
+  for (const [status, expectedReason] of [['502 Bad Gateway', 'protocol_incompatible'], ['403 Forbidden', 'access_denied']]) {
+    const script = path.join(fixture.root, `upgrade-${status.slice(0, 3)}.mjs`);
+    fs.writeFileSync(script, `
+process.stdin.once('data', () => {
+  process.stdout.write('HTTP/1.1 ${status}\\r\\n\\r\\n', () => process.exit(0));
+});
+`);
+    let trace;
+    await assert.rejects(
+      runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'list_conversations', app: 'codex' }, () => {
+        trace = currentTraceId();
+        return openDaemon({ command: process.execPath, args: [script], timeoutMs: 2_000 });
+      }),
+      err => err.reason === expectedReason,
+      status,
+    );
+    const events = readDiagnosticEvents({ stateDir: fixture.stateDir, trace, limit: 50 });
+    const openSpan = events.find(e => e.comp === 'codex' && e.phase === 'daemon_open');
+    assert.ok(openSpan, `${status}: expected daemon_open span`);
+    assert.equal(openSpan.reason, expectedReason, status);
+    assert.equal(openSpan.detail, 'daemon_invalid_response', status);
+  }
+});
+
+test('R7-3: optional daemon probes are bounded (auto route 6s/12s, list 6s/8s) while preserving fail-closed route_unverified', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  const hang = await fakeDaemon(t, { silent: 'initialize' });
+
+  // Register a live Desktop pipe so we prove auto route still fails closed instead of falling back on timeout.
+  const sentDesktop = [];
+  const pipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, result: { tools: [messageTool, { name: 'list_threads', namespace: 'codex_app' }] } }));
+      } else if (message.params?.tool === 'list_threads') {
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, result: { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'desk-1', kind: 'codex' }] }) }] } }));
+      } else {
+        sentDesktop.push(message.params);
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, result: { success: true, contentItems: [] } }));
+      }
+    },
+  });
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: pipe.pipePath, threadId: 'ctx-1' });
+
+  let now = 1_000;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  async function driveToSettlement(promise, stepMs, maxSteps) {
+    let settled = false;
+    let outcome;
+    promise.then(
+      value => { settled = true; outcome = { ok: true, value }; },
+      error => { settled = true; outcome = { ok: false, error }; },
+    );
+    const drain = async () => {
+      for (let i = 0; i < 4 && !settled; i++) await new Promise(resolve => setImmediate(resolve));
+    };
+    await drain();
+    for (let step = 0; step < maxSteps && !settled; step++) {
+      now += stepMs;
+      t.mock.timers.tick(stepMs);
+      await drain();
+    }
+    assert.equal(settled, true, 'operation must settle within bounded virtual steps');
+    return outcome;
+  }
+
+  // 1. resolveTerminalTarget with transport: 'auto' (optional: true) caps at 6 s attempt / 12 s budget and fails closed.
+  const routeStart = now;
+  let routeTrace;
+  const routeOutcome = await driveToSettlement(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug' }, comp: 'service', op: 'send', app: 'codex' }, () => {
+      routeTrace = currentTraceId();
+      return codexProvider.deliver({
+        target: { transport: 'auto' },
+        route: { from: { kind: 'opencode', id: 'sender' }, to: { id: 'thr-1' } },
+        who: { kind: 'opencode' },
+        messageId: 'm-r7-3',
+        message: 'hello',
+        config: { stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_DAEMON: '' }, daemon: hang.daemon },
+      });
+    }),
+    2_000,
+    10,
+  );
+  const routeElapsed = now - routeStart;
+  assert.equal(routeOutcome.ok, false);
+  assert.equal(routeOutcome.error.reason, 'route_unverified');
+  assert.equal(routeElapsed, 12_000, `auto route optional daemon must stop at 12 s budget, not 45 s (elapsed ${routeElapsed} ms)`);
+  assert.deepEqual(sentDesktop, [], 'timed-out daemon must fail closed and never fall back to Desktop');
+  const routeOpenSpans = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: routeTrace, limit: 50 })
+    .filter(e => e.comp === 'codex' && e.phase === 'daemon_open');
+  assert.equal(routeOpenSpans.length, 2, `expected 2 attempts of 6 s (got ${routeOpenSpans.length})`);
+  assert.deepEqual(routeOpenSpans.map(s => s.budget_ms), [6_000, 6_000]);
+
+  // 2. list() optional daemon probe caps at 6 s attempt / 8 s budget (not 45 s) and still returns Desktop chats.
+  const listStart = now;
+  let listTrace;
+  const listOutcome = await driveToSettlement(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug' }, comp: 'service', op: 'list_conversations', app: 'codex' }, () => {
+      listTrace = currentTraceId();
+      return codexProvider.list({}, {}, { stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_DAEMON: '' }, daemon: hang.daemon });
+    }),
+    2_000,
+    10,
+  );
+  const listElapsed = now - listStart;
+  assert.equal(listOutcome.ok, true);
+  assert.deepEqual(listOutcome.value.conversations.map(c => c.id), ['desk-1']);
+  assert.equal(listElapsed, 8_000, `list optional daemon must stop at 8 s budget, not 45 s (elapsed ${listElapsed} ms)`);
+  const listOpenSpans = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: listTrace, limit: 50 })
+    .filter(e => e.comp === 'codex' && e.phase === 'daemon_open');
+  assert.equal(listOpenSpans.length, 2, `expected 2 attempts (6 s + 2 s) within 8 s budget (got ${listOpenSpans.length})`);
+  assert.deepEqual(listOpenSpans.map(s => s.budget_ms), [6_000, 2_000]);
+});
+
+test('R7-4: hasUnsafeNodeDebug checks supplied custom env in addition to process.env', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+  const setup = await fakeDaemon(t, { threads: [] });
+  const queueSetup = await fakeQueue(t, { mode: 'ok' });
+
+  let trace;
+  await assert.rejects(
+    runWithDiagContext({ stateDir: fixture.stateDir, env: {}, comp: 'service', op: 'list_conversations', app: 'codex' }, () => {
+      trace = currentTraceId();
+      return openDaemon({ ...setup.daemon, env: { NODE_DEBUG: 'child_process' }, optional: true });
+    }),
+    err => err instanceof DaemonUnavailableError && err.terminalUnavailable === true && /Node debug tracing/.test(err.message),
+  );
+  const openSpan = readDiagnosticEvents({ stateDir: fixture.stateDir, trace, limit: 50 })
+    .find(e => e.comp === 'codex' && e.phase === 'daemon_open');
+  assert.ok(openSpan, 'unsafe custom env must still record daemon_open error span even when optional: true');
+  assert.equal(openSpan.detail, 'daemon_unsafe_debug');
+
+  await assert.rejects(
+    () => openDaemon({ ...setup.daemon, env: { NODE_DEBUG_NATIVE: '1' } }),
+    err => err instanceof DaemonUnavailableError && err.terminalUnavailable === true && /Node debug tracing/.test(err.message),
+  );
+  await assert.rejects(
+    () => queueToTerminalThread({ threadId: QUEUE_TARGET_ID, text: 'hi', ...queueSetup.queue, env: { NODE_DEBUG: 'http' } }),
+    err => err instanceof DaemonUnavailableError && err.terminalUnavailable === true && /Node debug tracing/.test(err.message),
+  );
+  assert.equal(await readDaemonVersions({ command: process.execPath, args: ['-e', 'console.log("{}")'], env: { NODE_DEBUG: 'tls' } }), null);
+  assert.deepEqual(setup.requests(), []);
+  assert.deepEqual(queueSetup.queueCalls(), []);
+});
+
+test('R7-5: post-open ATTEMPT_TIMEOUT does not clobber with DaemonUnavailableError and initialize uses remaining open timeout', async t => {
+  const fixture = await nativeFixture(t);
+  fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+
+  // 1. Post-open ATTEMPT_TIMEOUT on openDaemon's signal rejects pending RPC with plain Error DAEMON_TIMEOUT (NOT DaemonUnavailableError).
+  const slowRead = await fakeDaemon(t, { threads: [], silent: 'thread/read' });
+  const ac = new AbortController();
+  let initTrace;
+  const conn = await runWithDiagContext({ stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug' }, comp: 'service', op: 'send', app: 'codex' }, () => {
+    initTrace = currentTraceId();
+    return openDaemon({ ...slowRead.daemon, signal: ac.signal, timeoutMs: 2_500 });
+  });
+  t.after(() => conn.close());
+
+  // Verify afterUpgrade passed remaining open timeout (<= 2500 ms, NOT default 15000 ms) to initialize.
+  const initSpan = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: initTrace, limit: 50 })
+    .find(e => e.comp === 'codex' && e.phase === 'daemon_rpc' && e.detail === 'daemon_initialize');
+  assert.ok(initSpan, 'expected daemon_initialize rpc span');
+  assert.ok(initSpan.budget_ms > 0 && initSpan.budget_ms <= 2_500, `expected initialize budget_ms <= 2500, got ${initSpan.budget_ms}`);
+
+  const pending = conn.request('thread/read', { threadId: 't1' }, { signal: ac.signal, timeoutMs: 60_000 });
+  setTimeout(() => ac.abort(Object.assign(new Error('attempt timed out'), { code: 'ATTEMPT_TIMEOUT' })), 50);
+  await assert.rejects(
+    () => pending,
+    err => !(err instanceof DaemonUnavailableError) && err.code === 'DAEMON_TIMEOUT' && /local request timeout/.test(err.message),
+  );
+
+  // 2. Pre-open ATTEMPT_TIMEOUT still rejects openDaemon with DaemonUnavailableError + DAEMON_TIMEOUT.
+  const silentInit = await fakeDaemon(t, { silent: 'initialize' });
+  const preAc = new AbortController();
+  setTimeout(() => preAc.abort(Object.assign(new Error('attempt timed out'), { code: 'ATTEMPT_TIMEOUT' })), 50);
+  await assert.rejects(
+    () => openDaemon({ ...silentInit.daemon, signal: preAc.signal, timeoutMs: 5_000 }),
+    err => err instanceof DaemonUnavailableError && err.code === 'DAEMON_TIMEOUT',
+  );
+});
+
+test('R7-7: resolveTerminalTarget abort race closes proxy instead of leaking an unclosed child', async t => {
+  const fixture = await nativeFixture(t);
+  const pidFile = path.join(fixture.root, 'proxy.pid');
+  const script = path.join(fixture.root, 'race-proxy.mjs');
+  const threadId = randomUUID();
+  fs.writeFileSync(script, `
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { FrameDecoder } from ${JSON.stringify(new URL('../lib/providers/codex/ws-jsonrpc.mjs', import.meta.url).href)};
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+function frame(obj) {
+  const b = Buffer.from(JSON.stringify(obj));
+  const h = b.length < 126 ? Buffer.from([0x81, b.length]) : Buffer.from([0x81, 126, b.length >> 8, b.length & 255]);
+  return Buffer.concat([h, b]);
+}
+const decoder = new FrameDecoder({ upgraded: true, clientFrames: true });
+let buf = Buffer.alloc(0), upgraded = false;
+setInterval(() => {}, 1000);
+process.stdin.on('data', chunk => {
+  let data = chunk;
+  if (!upgraded) {
+    buf = Buffer.concat([buf, chunk]);
+    const end = buf.indexOf('\\r\\n\\r\\n');
+    if (end < 0) return;
+    upgraded = true;
+    const key = /Sec-WebSocket-Key: (.+)\\r\\n/i.exec(buf.subarray(0, end).toString('latin1'))[1].trim();
+    const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    process.stdout.write('HTTP/1.1 101 Switching Protocols\\r\\nupgrade: websocket\\r\\nconnection: Upgrade\\r\\nsec-websocket-accept: ' + accept + '\\r\\n\\r\\n');
+    data = buf.subarray(end + 4);
+    if (!data.length) return;
+  }
+  for (const ev of decoder.push(data)) {
+    if (ev.type === 'close') process.exit(0);
+    if (ev.type !== 'text') continue;
+    const req = JSON.parse(ev.text);
+    if (req.method === 'initialize') process.stdout.write(frame({ id: req.id, result: { userAgent: 'race-test' } }));
+    else if (req.method === 'thread/read') process.stdout.write(frame({ id: req.id, result: { thread: { id: ${JSON.stringify(threadId)}, status: { type: 'idle' } } } }));
+  }
+});
+`);
+
+  const ac = new AbortController();
+  const origPush = FrameDecoder.prototype.push;
+  t.mock.method(FrameDecoder.prototype, 'push', function (chunk) {
+    const events = origPush.call(this, chunk);
+    if (events.some(e => e.type === 'text' && e.text.includes(threadId))) {
+      // Abort in the exact tick thread/read resolves so deliver()'s finally runs before withDaemon's keep().
+      ac.abort();
+    }
+    return events;
+  });
+
+  t.after(() => {
+    try {
+      const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid);
+    } catch {}
+  });
+
+  await assert.rejects(
+    codexProvider.deliver({
+      target: { transport: 'auto' },
+      route: { from: { kind: 'opencode', id: 'sender' }, to: { id: threadId } },
+      who: { kind: 'opencode' },
+      messageId: 'm-race',
+      message: 'hi',
+      signal: ac.signal,
+      config: { stateDir: fixture.stateDir, env: { MULTI_AGENT_BRIDGE_DAEMON: '' }, daemon: { command: process.execPath, args: [script] } },
+    }),
+    err => err.name === 'AbortError' || err.code === 'ABORT_ERR',
+  );
+
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  assert.ok(Number.isInteger(pid) && pid > 0);
+  let alive = true;
+  for (let i = 0; i < 40 && alive; i++) {
+    try { process.kill(pid, 0); await new Promise(r => setTimeout(r, 50)); }
+    catch { alive = false; }
+  }
+  assert.equal(alive, false, `aborted resolveTerminalTarget leaked live proxy PID ${pid}`);
+});
+
+test('R7-8: codexThreadId rejects non-plain metadata.thread, control characters, >512-byte IDs, and trims before UUID normalization', () => {
+  const isCallerInvalid = err => err.reason === 'caller_invalid' && err.application === 'codex';
+
+  // Non-plain-object metadata.thread values are rejected.
+  for (const badThread of [null, 'thread-1', 42, [], new Date(), /re/]) {
+    assert.throws(() => codexThreadId({ thread: badThread }), isCallerInvalid, `thread=${String(badThread)}`);
+  }
+
+  // Plain objects (including null-prototype) and explicit undefined metadata.thread work cleanly.
+  assert.equal(codexThreadId({ thread: { id: 'plain-1' } }), 'plain-1');
+  assert.equal(codexThreadId({ thread: Object.assign(Object.create(null), { id: 'null-proto-1' }) }), 'null-proto-1');
+  assert.equal(codexThreadId({ thread: undefined, threadId: 'ok-1' }), 'ok-1');
+
+  // Control characters (\r, \n, \0) in any candidate are rejected even if leading/trailing.
+  for (const badId of ['id\nnext', 'id\rnext', 'id\0next', '\nleading', 'trailing\r']) {
+    assert.throws(() => codexThreadId({ threadId: badId }), isCallerInvalid, JSON.stringify(badId));
+  }
+
+  // Whitespace is trimmed before UUID normalization and deduplication.
+  const uuid = '01A13000-ABCD-7000-8000-000000000009';
+  assert.equal(codexThreadId({ threadId: `  ${uuid}  `, codexThreadId: uuid.toLowerCase() }), uuid.toLowerCase());
+  assert.equal(codexThreadId({ threadId: '  opaque-id  ', thread: { id: 'opaque-id' } }), 'opaque-id');
+
+  // Over-512-byte IDs and lone surrogates map to caller_invalid (not untagged internal_error).
+  assert.throws(() => codexThreadId({ threadId: 'a'.repeat(513) }), isCallerInvalid);
+  assert.throws(() => codexThreadId({ threadId: 'bad-\uD800-id' }), isCallerInvalid);
+});
+
+test('R7-9: codexHome uses last-key case-insensitive CODEX_HOME on win32 and trims whitespace-only to default', () => {
+  const homeDir = path.resolve('codex-home-fixture');
+  const fallback = path.resolve(path.join(homeDir, '.codex'));
+  const first = path.resolve('codex-first');
+  const second = path.resolve('codex-second');
+
+  // win32: case-insensitive, last-key wins, whitespace-only falls back to ~/.codex.
+  assert.equal(codexHome({ homeDir, env: { codex_home: first }, platform: 'win32' }), first);
+  assert.equal(codexHome({ homeDir, env: { codex_home: first, CODEX_HOME: second }, platform: 'win32' }), second);
+  assert.equal(codexHome({ homeDir, env: { codex_home: first, CODEX_HOME: '   ' }, platform: 'win32' }), fallback);
+  assert.equal(codexHome({ homeDir, env: { Codex_Home: `  ${second}  ` }, platform: 'win32' }), second);
+
+  // Non-win32: exact CODEX_HOME only, whitespace-only falls back to ~/.codex.
+  assert.equal(codexHome({ homeDir, env: { codex_home: first }, platform: 'darwin' }), fallback);
+  assert.equal(codexHome({ homeDir, env: { CODEX_HOME: '   ' }, platform: 'darwin' }), fallback);
+  assert.equal(codexHome({ homeDir, env: { CODEX_HOME: second }, platform: 'darwin' }), second);
+});
+
+test('R7-10: defaultFileProbe falls back to lstatSync + F_OK for Windows MSIX App Execution Aliases throwing EACCES', t => {
+  const aliasDir = 'C:\\Users\\Alice\\AppData\\Local\\Microsoft\\WindowsApps';
+  const aliasExe = path.win32.join(aliasDir, 'codex.exe');
+  const aliasCmd = path.win32.join(aliasDir, 'codex.cmd');
+  const eacces = () => Object.assign(new Error('EACCES'), { code: 'EACCES' });
+  const enoent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+
+  let mode = 'msix';
+  t.mock.method(fs, 'statSync', target => {
+    if (target === aliasExe || target === aliasCmd) {
+      if (mode === 'enoent') throw enoent();
+      throw eacces();
+    }
+    throw enoent();
+  });
+  t.mock.method(fs, 'lstatSync', target => {
+    if (target === aliasExe || target === aliasCmd) {
+      if (mode === 'msix' || mode === 'access-fail') return { isSymbolicLink: () => true, isDirectory: () => false };
+      if (mode === 'dir-symlink') return { isSymbolicLink: () => true, isDirectory: () => true };
+      if (mode === 'regular-eacces') return { isSymbolicLink: () => false, isDirectory: () => false };
+    }
+    throw enoent();
+  });
+  t.mock.method(fs, 'accessSync', (target, flag) => {
+    if (mode === 'msix' && target === aliasExe && flag === fs.constants.F_OK) return;
+    throw eacces();
+  });
+
+  // 1. MSIX .exe alias succeeds on win32.
+  mode = 'msix';
+  assert.equal(resolveCodexExecutable({ env: { PATH: aliasDir, LOCALAPPDATA: '', APPDATA: '' }, platform: 'win32' }), aliasExe);
+
+  // 2. Non-win32 does not apply the MSIX EACCES fallback.
+  assert.equal(resolveCodexExecutable({ env: { MULTI_AGENT_BRIDGE_CODEX_BIN: '/opt/codex.exe', PATH: '' }, platform: 'darwin' }), null);
+
+  // 3. Non-.exe (codex.cmd) with EACCES is not treated as an MSIX .exe alias.
+  assert.equal(resolveCodexExecutable({ env: { MULTI_AGENT_BRIDGE_CODEX_BIN: aliasCmd, PATH: '' }, platform: 'win32' }), null);
+
+  // 4. Directory symlink, regular file EACCES, failed accessSync, and ENOENT all return null.
+  for (const rejectMode of ['dir-symlink', 'regular-eacces', 'access-fail', 'enoent']) {
+    mode = rejectMode;
+    assert.equal(
+      resolveCodexExecutable({ env: { PATH: aliasDir, LOCALAPPDATA: '', APPDATA: '' }, platform: 'win32' }),
+      null,
+      `mode=${rejectMode}`,
+    );
+  }
 });

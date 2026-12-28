@@ -8,6 +8,7 @@ import test from 'node:test';
 import { getBridgeConversation, listAllBridgeContacts, listBridgeContacts } from '../lib/bridge-history.mjs';
 import { executeBridgeTool, PANEL_CATALOG } from '../lib/bridge-service.mjs';
 import { CALL_DEADLINE_MS, CallDeadlineError, startCall } from '../lib/call-time.mjs';
+import { manualLedgerPaths, testing as manualLedgerTesting } from '../lib/manual-ledger.mjs';
 import { reasonOf } from '../lib/outcome.mjs';
 import { listClaudeConversations } from '../lib/providers/claude/history.mjs';
 import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
@@ -601,7 +602,8 @@ test('R4-4: scanNative bounds stopAt without a call deadline and on initial brid
     });
   }
 
-  // 4b. Initial bridge_panel open (through runCoalescedPanelScan) gives scanNative a finite deadline (both default CALL_DEADLINE_MS and shorter caller deadline).
+  // 4b. Initial bridge_panel open (through runCoalescedPanelScan) gives scanNative a finite CALL_DEADLINE_MS budget
+  // without shrinking upstream to a leader's shorter deadline.
   for (const mode of ['default-deadline', 'shorter-deadline']) {
     await t.test(`bridge_panel initial scan yields (${mode})`, async sub => {
       const fixture = await nativeFixture(sub);
@@ -634,7 +636,7 @@ test('R4-4: scanNative bounds stopAt without a call deadline and on initial brid
       const now = performance.now.bind(performance);
       const open = fsp.opendir;
       let spent = 0;
-      const jumpMs = mode === 'shorter-deadline' ? 11_000 : Math.ceil(CALL_DEADLINE_MS / 3) + 500;
+      const jumpMs = Math.ceil(CALL_DEADLINE_MS / 3) + 500;
       sub.mock.method(performance, 'now', () => now() + spent);
       sub.mock.method(fsp, 'opendir', async (dir, ...rest) => {
         if (path.basename(dir) === projects[0]) spent = jumpMs;
@@ -654,8 +656,9 @@ test('R4-4: scanNative bounds stopAt without a call deadline and on initial brid
     });
   }
 
-  // 4c. Heterogeneous waiter coalescing: short-deadline waiter 1 expiring must not fail a concurrent longer-deadline waiter 2.
-  await t.test('short-deadline waiter 1 expiring lets concurrent longer-deadline waiter 2 succeed', async sub => {
+  // 4c. Heterogeneous waiter coalescing: short-deadline waiter 1 expiring must not poison upstream for concurrent longer-deadline waiter 2,
+  // while a solo short-deadline waiter expiring immediately cancels upstream.
+  await t.test('short-deadline waiter 1 expiring lets concurrent longer-deadline waiter 2 succeed without redundant scan', async sub => {
     const fixture = await nativeFixture(sub);
     const claudeConfigDir = path.join(fixture.root, 'claude-config');
     const registryDir = path.join(fixture.root, 'absent-registry');
@@ -663,24 +666,23 @@ test('R4-4: scanNative bounds stopAt without a call deadline and on initial brid
     fs.mkdirSync(registryDir, { recursive: true });
     let listAttempts = 0;
     let firstStartedResolve;
+    let releaseScan;
+    let upstreamAborted = false;
     const firstStarted = new Promise(resolve => { firstStartedResolve = resolve; });
     const antigravity = {
       async list({ signal }) {
         listAttempts++;
-        if (listAttempts === 1) {
-          firstStartedResolve();
-          return new Promise((_resolve, reject) => {
-            const keepAlive = setTimeout(() => reject(new Error('shortCall deadline did not fire')), 5_000);
-            signal.addEventListener('abort', () => {
-              clearTimeout(keepAlive);
-              reject(signal.reason ?? new Error('aborted'));
-            }, { once: true });
+        firstStartedResolve?.();
+        return new Promise((resolve, reject) => {
+          releaseScan = () => resolve({
+            conversations: [{ conversation_id: 'ag-r4-4-waiter2', title: 'Waiter 2 Survived', status: 'idle', updated_at: '2026-12-28T10:00:00Z' }],
+            warnings: [],
           });
-        }
-        return {
-          conversations: [{ conversation_id: 'ag-r4-4-waiter2', title: 'Waiter 2 Survived', status: 'idle', updated_at: '2026-12-28T10:00:00Z' }],
-          warnings: [],
-        };
+          signal.addEventListener('abort', () => {
+            upstreamAborted = true;
+            reject(signal.reason ?? new Error('aborted'));
+          }, { once: true });
+        });
       },
     };
     const panelCtx = {
@@ -696,16 +698,48 @@ test('R4-4: scanNative bounds stopAt without a call deadline and on initial brid
       },
       antigravity,
     };
-    const shortCall = startCall({ deadlineMs: 120 });
+    const shortCall = startCall({ deadlineMs: 5_000 });
     sub.after(() => shortCall.dispose());
     const p1 = executeBridgeTool('bridge_panel', {}, { ...panelCtx, signal: shortCall.signal });
     await firstStarted;
     const p2 = executeBridgeTool('bridge_panel', {}, panelCtx);
+    await new Promise(resolve => setImmediate(resolve));
+    shortCall.cancel(new CallDeadlineError(shortCall.signal));
 
     await assert.rejects(p1, err => err.code === 'BRIDGE_DEADLINE' && err.phase === 'route');
+    assert.equal(upstreamAborted, false, 'expiring leader must not abort upstream while waiter 2 is still waiting');
+    releaseScan();
     const r2 = await p2;
     assert.deepEqual(r2.sessions.map(s => s.session_id), ['ag-r4-4-waiter2']);
-    assert.equal(listAttempts, 2);
+    assert.equal(listAttempts, 1, 'waiter 2 reuses the single in-flight scan without a redundant retry');
+
+    // Solo short-deadline waiter expiring immediately cancels upstream when entry.waiters drops to 0.
+    let soloStartedResolve;
+    let soloAbortedResolve;
+    const soloStarted = new Promise(resolve => { soloStartedResolve = resolve; });
+    const soloAborted = new Promise(resolve => { soloAbortedResolve = resolve; });
+    const soloCtx = {
+      ...panelCtx,
+      metadata: { 'x-codex-turn-metadata': { thread_id: `panel-r4-4-solo-${randomUUID()}` } },
+      antigravity: {
+        async list({ signal }) {
+          soloStartedResolve();
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => {
+              soloAbortedResolve(true);
+              reject(signal.reason ?? new Error('aborted'));
+            }, { once: true });
+          });
+        },
+      },
+    };
+    const soloCall = startCall({ deadlineMs: 5_000 });
+    sub.after(() => soloCall.dispose());
+    const pSolo = executeBridgeTool('bridge_panel', {}, { ...soloCtx, signal: soloCall.signal });
+    await soloStarted;
+    soloCall.cancel(new CallDeadlineError(soloCall.signal));
+    await assert.rejects(pSolo, err => err.code === 'BRIDGE_DEADLINE' && err.phase === 'route');
+    assert.equal(await soloAborted, true, 'solo waiter expiry must immediately cancel upstream');
   });
 });
 
@@ -824,4 +858,109 @@ test('R5-P2-4: invalid Claude catalog cursor throws failure tagged with reason=i
       `cursor ${JSON.stringify(badCursor)} must fail with invalid_argument`,
     );
   }
+});
+
+test('R7-6: listAllBridgeContacts uses bounded async cancellable manual catalog scanning and never swallows deadline or cancellation', async t => {
+  const fixture = await nativeFixture(t);
+  const paths = manualLedgerPaths(fixture.stateDir, ownerThreadId, hash(ownerThreadId));
+  fs.mkdirSync(paths.directory, { recursive: true });
+  const peerIds = Array.from({ length: 6 }, () => randomUUID());
+  for (let i = 0; i < peerIds.length; i++) {
+    const sid = peerIds[i];
+    const message = `Manual overflow contact ${i}`;
+    const route = { from: { kind: 'codex', id: ownerThreadId }, to: { kind: 'claude', id: sid } };
+    const record = {
+      message_id: `ov-cat-${i}`,
+      session_id: sid,
+      fingerprint: hash(JSON.stringify({ direction: 'to_claude', message, route })),
+      manual: true,
+      send_status: 'submitted',
+      notice_status: 'submitted',
+      notice_attempted: true,
+      sender_pid: process.pid,
+      createdAt: 100 + i,
+      updatedAt: 101 + i,
+    };
+    const key = hash(JSON.stringify([sid, record.message_id]));
+    fs.writeFileSync(
+      path.join(paths.directory, `overflow-${key}.json`),
+      JSON.stringify({ schemaVersion: 1, owner_thread_id: ownerThreadId, record }, null, 2) + '\n',
+    );
+  }
+
+  // 1. File cap sets SCAN_LIMIT warning while keeping partial contacts discovered up to the limit.
+  const savedLimits = { ...manualLedgerTesting.catalogLimits };
+  t.after(() => Object.assign(manualLedgerTesting.catalogLimits, savedLimits));
+  manualLedgerTesting.catalogLimits.maxFiles = 2;
+  const fileLimited = await listAllBridgeContacts({ stateDir: fixture.stateDir, ownerThreadId });
+  assert.equal(fileLimited.byApp.get('claude').contacts.size, 2);
+  assert.ok(fileLimited.warnings.some(w => /scan limit/i.test(w)), `expected SCAN_LIMIT warning, got ${JSON.stringify(fileLimited.warnings)}`);
+
+  // 2. Byte cap sets SCAN_LIMIT warning on cold reads while preserving contacts within budget.
+  manualLedgerTesting.catalogLimits.maxFiles = savedLimits.maxFiles;
+  const freshOwner = `manual-byte-cap-${randomUUID()}`;
+  const freshPaths = manualLedgerPaths(fixture.stateDir, freshOwner, hash(freshOwner));
+  fs.mkdirSync(freshPaths.directory, { recursive: true });
+  let oneFileSize = 0;
+  for (let i = 0; i < 4; i++) {
+    const sid = randomUUID();
+    const message = `Byte capped ${i}`;
+    const route = { from: { kind: 'codex', id: freshOwner }, to: { kind: 'claude', id: sid } };
+    const record = {
+      message_id: `ov-bytes-${i}`,
+      session_id: sid,
+      fingerprint: hash(JSON.stringify({ direction: 'to_claude', message, route })),
+      manual: true,
+      send_status: 'submitted',
+      notice_status: 'submitted',
+      notice_attempted: true,
+      sender_pid: process.pid,
+      createdAt: 200 + i,
+      updatedAt: 201 + i,
+    };
+    const key = hash(JSON.stringify([sid, record.message_id]));
+    const filePath = path.join(freshPaths.directory, `overflow-${key}.json`);
+    const payload = JSON.stringify({ schemaVersion: 1, owner_thread_id: freshOwner, record }, null, 2) + '\n';
+    fs.writeFileSync(filePath, payload);
+    oneFileSize = Buffer.byteLength(payload);
+  }
+  manualLedgerTesting.catalogLimits.maxBytes = Math.floor(oneFileSize * 2.5);
+  const byteLimited = await listAllBridgeContacts({ stateDir: fixture.stateDir, ownerThreadId: freshOwner });
+  assert.equal(byteLimited.byApp.get('claude').contacts.size, 2);
+  assert.ok(byteLimited.warnings.some(w => /scan limit/i.test(w)));
+  Object.assign(manualLedgerTesting.catalogLimits, savedLimits);
+
+  // 3. Mid-scan BRIDGE_DEADLINE and AbortController cancellation propagate (never swallowed into manualWarning).
+  const origOpendir = fsp.opendir;
+  let mode = 'deadline';
+  const deadlineCall = startCall({ deadlineMs: 60_000 });
+  t.after(() => deadlineCall.dispose());
+  const abortController = new AbortController();
+  t.mock.method(fsp, 'opendir', async (dirPath, ...rest) => {
+    const dir = await origOpendir(dirPath, ...rest);
+    if (dirPath !== paths.directory) return dir;
+    const origIter = dir[Symbol.asyncIterator].bind(dir);
+    dir[Symbol.asyncIterator] = async function* () {
+      let seen = 0;
+      for await (const entry of origIter()) {
+        if (++seen === 2) {
+          if (mode === 'deadline') deadlineCall.cancel(new CallDeadlineError(deadlineCall.signal));
+          else abortController.abort();
+        }
+        yield entry;
+      }
+    };
+    return dir;
+  });
+
+  await assert.rejects(
+    listAllBridgeContacts({ stateDir: fixture.stateDir, ownerThreadId, signal: deadlineCall.signal }),
+    err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && reasonOf(err) === 'deadline',
+  );
+
+  mode = 'abort';
+  await assert.rejects(
+    listAllBridgeContacts({ stateDir: fixture.stateDir, ownerThreadId, signal: abortController.signal }),
+    err => err.name === 'AbortError' && err.code === 'ABORT_ERR',
+  );
 });

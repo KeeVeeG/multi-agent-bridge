@@ -811,3 +811,221 @@ test('R5 P2-1: checkManifests, antigravityPluginFiles, and opencodeMcpServerEntr
     );
   }
 });
+
+test('R7 Item 2: pinned env validation enforces local paths, SSH alias, client allowlist, non-whitespace username, antigravity stateDir, and omits MULTI_AGENT_BRIDGE_CLIENT from compatibilityFiles', t => {
+  const { source } = copySource(t);
+  const manifest = JSON.parse(fs.readFileSync(path.join(source, 'plugin.json'), 'utf8'));
+  const mcpPath = path.join(source, 'mcp.json');
+  const baseMcp = JSON.parse(fs.readFileSync(mcpPath, 'utf8'));
+
+  // 1. antigravityPluginFiles enforces isLocalLaunchPath(stateDir).
+  assert.equal(
+    antigravityPluginFiles(manifest, baseMcp, { stateDir: '/tmp/bridge-state' })['mcp_config.json'].mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_STATE_DIR,
+    '/tmp/bridge-state',
+  );
+  assert.equal(
+    antigravityPluginFiles(manifest, baseMcp, { stateDir: 'C:\\Bridge\\state' })['mcp_config.json'].mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_STATE_DIR,
+    'C:\\Bridge\\state',
+  );
+  for (const badStateDir of ['', '   ', './relative-state', '\\\\attacker\\share\\state', '//attacker/share/state', '\\rooted', 'C:relative', '/tmp/${HOME}', '/tmp/bad\nstate', '/tmp/bad\0state']) {
+    assert.throws(
+      () => antigravityPluginFiles(manifest, baseMcp, { stateDir: badStateDir }),
+      /Invalid Antigravity stateDir override/,
+      `stateDir must reject ${JSON.stringify(badStateDir)}`,
+    );
+  }
+
+  const assertRejectedPinnedEnv = (env, label) => {
+    const mcp = structuredClone(baseMcp);
+    mcp.mcpServers[PLUGIN_NAME].env = env;
+    fs.writeFileSync(mcpPath, json(mcp));
+    assert.throws(
+      () => checkManifests(source, { checkNative: false, allowConfiguredSource: true }),
+      /Invalid local MCP environment/,
+      `checkManifests must reject ${label}`,
+    );
+    assert.throws(
+      () => antigravityPluginFiles(manifest, baseMcp, { envOverrides: env }),
+      /Invalid Antigravity MCP environment overrides/,
+      `antigravityPluginFiles must reject ${label}`,
+    );
+    assert.throws(
+      () => opencodeMcpServerEntry({ mcpScriptPath: '/opt/bridge/scripts/mcp.mjs', env }),
+      /Invalid OpenCode MCP environment/,
+      `opencodeMcpServerEntry must reject ${label}`,
+    );
+  };
+
+  // 2. Non-empty MULTI_AGENT_BRIDGE_SSH_HOST validated via validateSshHostAlias.
+  for (const badAlias of ['-oProxyCommand=bad', 'host;whoami', 'user@host', '   ', 'host name']) {
+    assertRejectedPinnedEnv({ MULTI_AGENT_BRIDGE_SSH_HOST: badAlias }, `SSH alias ${JSON.stringify(badAlias)}`);
+  }
+  for (const okAlias of ['', 'codex-box_1.local']) {
+    const mcp = structuredClone(baseMcp);
+    mcp.mcpServers[PLUGIN_NAME].env = { MULTI_AGENT_BRIDGE_SSH_HOST: okAlias };
+    fs.writeFileSync(mcpPath, json(mcp));
+    assert.equal(checkManifests(source, { checkNative: false, allowConfiguredSource: true }).mcp.mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_SSH_HOST, okAlias);
+  }
+
+  // 3. MULTI_AGENT_BRIDGE_INSTALL_ROOT always validated via isLocalLaunchPath.
+  for (const badRoot of ['', '   ', './stage', '\\\\server\\share\\stage', '//server/share/stage', 'C:rel', '\\rooted']) {
+    assertRejectedPinnedEnv({ MULTI_AGENT_BRIDGE_INSTALL_ROOT: badRoot }, `INSTALL_ROOT ${JSON.stringify(badRoot)}`);
+  }
+  for (const okRoot of ['/opt/bridge', 'C:\\Bridge\\stage']) {
+    const mcp = structuredClone(baseMcp);
+    mcp.mcpServers[PLUGIN_NAME].env = { MULTI_AGENT_BRIDGE_INSTALL_ROOT: okRoot };
+    fs.writeFileSync(mcpPath, json(mcp));
+    assert.equal(checkManifests(source, { checkNative: false, allowConfiguredSource: true }).mcp.mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_INSTALL_ROOT, okRoot);
+  }
+
+  // 4. All non-empty path pins validated via isLocalLaunchPath.
+  for (const key of [
+    'MULTI_AGENT_BRIDGE_STATE_DIR',
+    'MULTI_AGENT_BRIDGE_CODEX_BIN',
+    'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN',
+    'MULTI_AGENT_BRIDGE_OPENCODE_BIN',
+    'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE',
+    'CLAUDE_CONFIG_DIR',
+    'CODEX_HOME',
+    'MULTI_AGENT_BRIDGE_REGISTRY_DIR',
+  ]) {
+    for (const badPath of ['   ', './rel', '\\\\unc\\share\\x', '//unc/share/x', 'D:rel', '\\rooted']) {
+      assertRejectedPinnedEnv({ [key]: badPath }, `${key}=${JSON.stringify(badPath)}`);
+    }
+    const mcp = structuredClone(baseMcp);
+    mcp.mcpServers[PLUGIN_NAME].env = { [key]: '/opt/local/path' };
+    fs.writeFileSync(mcpPath, json(mcp));
+    assert.equal(checkManifests(source, { checkNative: false, allowConfiguredSource: true }).mcp.mcpServers[PLUGIN_NAME].env[key], '/opt/local/path');
+  }
+
+  // 5. MULTI_AGENT_BRIDGE_CLIENT restricted strictly to 'antigravity' | 'opencode'.
+  for (const badClient of ['', 'claude', 'codex', 'Antigravity', 'opencode ']) {
+    assertRejectedPinnedEnv({ MULTI_AGENT_BRIDGE_CLIENT: badClient }, `CLIENT=${JSON.stringify(badClient)}`);
+  }
+  for (const okClient of ['antigravity', 'opencode']) {
+    const mcp = structuredClone(baseMcp);
+    mcp.mcpServers[PLUGIN_NAME].env = { MULTI_AGENT_BRIDGE_CLIENT: okClient };
+    fs.writeFileSync(mcpPath, json(mcp));
+    assert.equal(checkManifests(source, { checkNative: false, allowConfiguredSource: true }).mcp.mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_CLIENT, okClient);
+  }
+
+  // 6. Whitespace-only non-empty MULTI_AGENT_BRIDGE_OPENCODE_USERNAME rejected.
+  for (const badUser of ['   ', '\t', 'user:pass']) {
+    assertRejectedPinnedEnv({ MULTI_AGENT_BRIDGE_OPENCODE_USERNAME: badUser }, `OPENCODE_USERNAME=${JSON.stringify(badUser)}`);
+  }
+  for (const okUser of ['', 'opencode']) {
+    const mcp = structuredClone(baseMcp);
+    mcp.mcpServers[PLUGIN_NAME].env = { MULTI_AGENT_BRIDGE_OPENCODE_USERNAME: okUser };
+    fs.writeFileSync(mcpPath, json(mcp));
+    assert.equal(checkManifests(source, { checkNative: false, allowConfiguredSource: true }).mcp.mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_OPENCODE_USERNAME, okUser);
+  }
+
+  // 7. compatibilityFiles omits MULTI_AGENT_BRIDGE_CLIENT when projecting portable.env.
+  const onlyClientMcp = structuredClone(baseMcp);
+  onlyClientMcp.mcpServers[PLUGIN_NAME].env = { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity' };
+  const onlyClientCompat = compatibilityFiles(manifest, onlyClientMcp);
+  assert.equal(onlyClientCompat['.codex-plugin/plugin.json'].mcpServers[PLUGIN_NAME].env, undefined);
+  assert.equal(Object.hasOwn(onlyClientCompat['.claude-plugin/plugin.json'].mcpServers[PLUGIN_NAME].env, 'MULTI_AGENT_BRIDGE_CLIENT'), false);
+
+  const mixedMcp = structuredClone(baseMcp);
+  mixedMcp.mcpServers[PLUGIN_NAME].env = {
+    MULTI_AGENT_BRIDGE_CLIENT: 'opencode',
+    MULTI_AGENT_BRIDGE_STATE_DIR: '/opt/bridge/state',
+  };
+  const mixedCompat = compatibilityFiles(manifest, mixedMcp);
+  assert.deepEqual(mixedCompat['.codex-plugin/plugin.json'].mcpServers[PLUGIN_NAME].env, {
+    MULTI_AGENT_BRIDGE_STATE_DIR: '/opt/bridge/state',
+  });
+  assert.equal(Object.hasOwn(mixedCompat['.claude-plugin/plugin.json'].mcpServers[PLUGIN_NAME].env, 'MULTI_AGENT_BRIDGE_CLIENT'), false);
+  assert.equal(mixedCompat['.claude-plugin/plugin.json'].mcpServers[PLUGIN_NAME].env.MULTI_AGENT_BRIDGE_STATE_DIR, '/opt/bridge/state');
+});
+
+test('R7 Item 3: canonical and adapter manifest reads reject leading UTF-8 BOM and invalid UTF-8 bytes', t => {
+  const { source } = copySource(t);
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  for (const relative of ['plugin.json', 'mcp.json', '.claude-plugin/plugin.json']) {
+    const file = path.join(source, relative);
+    const original = fs.readFileSync(file);
+    fs.writeFileSync(file, Buffer.concat([bom, original]));
+    assert.throws(() => checkManifests(source), /UTF-8 BOM/, `must reject UTF-8 BOM in ${relative}`);
+    if (relative !== '.claude-plugin/plugin.json') {
+      assert.throws(() => syncManifests(source), /UTF-8 BOM/, `syncManifests must reject UTF-8 BOM in ${relative}`);
+    }
+    fs.writeFileSync(file, original);
+  }
+  for (const relative of ['plugin.json', 'mcp.json']) {
+    const file = path.join(source, relative);
+    const original = fs.readFileSync(file);
+    // Invalid UTF-8 continuation sequence inside a JSON string would otherwise be silently turned into U+FFFD.
+    const corrupted = Buffer.concat([original.subarray(0, 1), Buffer.from([0xc3, 0x28]), original.subarray(1)]);
+    fs.writeFileSync(file, corrupted);
+    assert.throws(() => checkManifests(source), /Invalid UTF-8/, `must reject invalid UTF-8 in ${relative}`);
+    assert.throws(() => syncManifests(source), /Invalid UTF-8/, `syncManifests must reject invalid UTF-8 in ${relative}`);
+    fs.writeFileSync(file, original);
+  }
+});
+
+test('R7 Item 4: syncManifests pre-validates compatibility/native before writing root adapters and creates missing adapter dirs', t => {
+  // 1. Unexpected extra file in compatibility/native/ fails BEFORE modifying root adapters or package.json.
+  {
+    const { source } = copySource(t);
+    const manifestPath = path.join(source, 'plugin.json');
+    const codexPath = path.join(source, '.codex-plugin/plugin.json');
+    const claudePath = path.join(source, '.claude-plugin/plugin.json');
+    const pkgPath = path.join(source, 'package.json');
+    const beforeCodex = fs.readFileSync(codexPath, 'utf8');
+    const beforeClaude = fs.readFileSync(claudePath, 'utf8');
+    const beforePkg = fs.readFileSync(pkgPath, 'utf8');
+
+    const bumped = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    bumped.version = '9.9.9';
+    fs.writeFileSync(manifestPath, json(bumped));
+    fs.writeFileSync(path.join(source, 'compatibility/native/unexpected-extra.txt'), 'keep');
+
+    assert.throws(() => syncManifests(source), /unexpected generated native files/);
+    assert.equal(fs.readFileSync(codexPath, 'utf8'), beforeCodex, '.codex-plugin/plugin.json must not be modified on native preflight failure');
+    assert.equal(fs.readFileSync(claudePath, 'utf8'), beforeClaude, '.claude-plugin/plugin.json must not be modified on native preflight failure');
+    assert.equal(fs.readFileSync(pkgPath, 'utf8'), beforePkg, 'package.json must not be modified on native preflight failure');
+  }
+
+  // 2. Hard-linked target inside compatibility/native/ fails BEFORE modifying root adapters or package.json.
+  {
+    const { directory, source } = copySource(t);
+    const manifestPath = path.join(source, 'plugin.json');
+    const codexPath = path.join(source, '.codex-plugin/plugin.json');
+    const claudePath = path.join(source, '.claude-plugin/plugin.json');
+    const pkgPath = path.join(source, 'package.json');
+    const beforeCodex = fs.readFileSync(codexPath, 'utf8');
+    const beforeClaude = fs.readFileSync(claudePath, 'utf8');
+    const beforePkg = fs.readFileSync(pkgPath, 'utf8');
+
+    const bumped = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    bumped.version = '9.9.8';
+    fs.writeFileSync(manifestPath, json(bumped));
+    const unrelated = path.join(directory, 'unrelated-native-link');
+    fs.writeFileSync(unrelated, 'preserve');
+    const nativeReadme = path.join(source, 'compatibility/native/README.md');
+    fs.unlinkSync(nativeReadme);
+    fs.linkSync(unrelated, nativeReadme);
+
+    assert.throws(() => syncManifests(source), /linked/);
+    assert.equal(fs.readFileSync(codexPath, 'utf8'), beforeCodex);
+    assert.equal(fs.readFileSync(claudePath, 'utf8'), beforeClaude);
+    assert.equal(fs.readFileSync(pkgPath, 'utf8'), beforePkg);
+    assert.equal(fs.readFileSync(unrelated, 'utf8'), 'preserve');
+  }
+
+  // 3. Missing root adapter directories (.codex-plugin/ and .claude-plugin/) are created automatically by syncManifests.
+  {
+    const { source } = copySource(t);
+    fs.rmSync(path.join(source, '.codex-plugin'), { recursive: true, force: true });
+    fs.rmSync(path.join(source, '.claude-plugin'), { recursive: true, force: true });
+    assert.equal(fs.existsSync(path.join(source, '.codex-plugin')), false);
+    assert.equal(fs.existsSync(path.join(source, '.claude-plugin')), false);
+
+    const synced = syncManifests(source);
+    assert.equal(fs.existsSync(path.join(source, '.codex-plugin/plugin.json')), true);
+    assert.equal(fs.existsSync(path.join(source, '.claude-plugin/plugin.json')), true);
+    assert.equal(synced.manifest.name, PLUGIN_NAME);
+  }
+});

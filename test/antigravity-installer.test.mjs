@@ -3151,3 +3151,98 @@ test('R5 P2-2: Antigravity backup pruning uses removeVerifiedTree and preserves 
     );
   }
 });
+
+test('R7 Item 1 & Item 6: Antigravity stage omits scripts/install.mjs and scripts/manifests.mjs, upgrades legacy 1-line v2 stages containing them, and enforces private POSIX modes', async t => {
+  const { homeDir } = installerFixture(t);
+  const first = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+  const agDestination = first.antigravityDestination;
+
+  // 1. Fresh stage excludes orphaned installer/manifest scripts.
+  assert.equal(fs.existsSync(path.join(agDestination, 'scripts', 'install.mjs')), false);
+  assert.equal(fs.existsSync(path.join(agDestination, 'scripts', 'manifests.mjs')), false);
+  const markerText = fs.readFileSync(path.join(agDestination, '.bridge-installed'), 'utf8');
+  assert.doesNotMatch(markerText, /scripts\/install\.mjs/);
+  assert.doesNotMatch(markerText, /scripts\/manifests\.mjs/);
+
+  if (process.platform !== 'win32') {
+    const assertTreePrivate = dir => {
+      assert.equal(fs.statSync(dir).mode & 0o077, 0, `expected private mode on ${dir}`);
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) assertTreePrivate(full);
+        else assert.equal(fs.statSync(full).mode & 0o077, 0, `expected private mode on ${full}`);
+      }
+    };
+    assertTreePrivate(agDestination);
+  }
+
+  // 2. Legacy 1-line v2 stage that still shipped scripts/install.mjs & scripts/manifests.mjs is recognized as owned and upgraded cleanly.
+  fs.writeFileSync(path.join(agDestination, 'scripts', 'install.mjs'), '// legacy v2 install.mjs\n');
+  fs.writeFileSync(path.join(agDestination, 'scripts', 'manifests.mjs'), '// legacy v2 manifests.mjs\n');
+  fs.writeFileSync(path.join(agDestination, '.bridge-installed'), 'multi-agent-bridge installer v2\n');
+  assert.equal(antigravityStageKind(agDestination), 'owned');
+
+  const upgraded = await main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } });
+  assert.equal(antigravityStageKind(agDestination), 'owned');
+  assert.equal(fs.existsSync(path.join(agDestination, 'scripts', 'install.mjs')), false);
+  assert.equal(fs.existsSync(path.join(agDestination, 'scripts', 'manifests.mjs')), false);
+  assert.ok(upgraded.antigravityBackupDirectory && fs.existsSync(path.join(upgraded.antigravityBackupDirectory, 'scripts', 'install.mjs')));
+});
+
+test('R7 Item 7: concurrent first-time --antigravity install that fails before entering lock never deletes agLockDir or ~/.gemini/config', async t => {
+  const { homeDir } = installerFixture(t);
+  const agConfigDir = path.join(homeDir, '.gemini', 'config');
+  const agLockDir = path.join(agConfigDir, `.${PLUGIN_NAME}-install-lock`);
+  const lockFile = path.join(agLockDir, 'state.lock');
+  assert.equal(fs.existsSync(agConfigDir), false);
+
+  // Simulate another installer winning the first-time race right after agConfigDirExisted=false is observed:
+  // it creates agLockDir and holds state.lock long enough to trigger state_busy, then releases state.lock
+  // right before this installer unwinds so agLockDir is empty when catch runs.
+  let raceInjected = false;
+  let clockOffset = 0;
+  const rmdirCalls = [];
+  const origExists = fs.existsSync;
+  const origMkdir = fs.mkdirSync;
+  const origRmdir = fs.rmdirSync;
+  const origNow = performance.now.bind(performance);
+
+  hookFs(t, 'mkdirSync', original => (target, opts) => {
+    if (!raceInjected && path.resolve(String(target)) === path.resolve(agLockDir)) {
+      raceInjected = true;
+      origMkdir(agLockDir, { recursive: true });
+      fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, token: 'competing-ag-installer', createdAt: Date.now() }));
+      clockOffset = 30_000;
+    }
+    return original(target, opts);
+  });
+  t.mock.method(performance, 'now', () => origNow() + clockOffset);
+  hookFs(t, 'rmdirSync', original => (target, opts) => {
+    rmdirCalls.push(path.resolve(String(target)));
+    return original(target, opts);
+  });
+  // Release state.lock as soon as lock contention throws so agLockDir would be removable if catch erroneously ran rmdirSync.
+  let lockReleased = false;
+  hookFs(t, 'existsSync', original => target => original(target));
+  const origReadFile = fs.readFileSync;
+  hookFs(t, 'readFileSync', original => (target, ...args) => {
+    const res = original(target, ...args);
+    if (raceInjected && !lockReleased && path.resolve(String(target)) === path.resolve(lockFile)) {
+      lockReleased = true;
+      try { fs.unlinkSync(lockFile); } catch {}
+    }
+    return res;
+  });
+
+  await assert.rejects(
+    main(['--antigravity'], { homeDir, env: {}, log() {}, execute() { assert.fail('must not run CLIs'); } }),
+    /Another bridge installer holds the lock/,
+  );
+
+  assert.equal(raceInjected, true);
+  assert.equal(rmdirCalls.includes(path.resolve(agLockDir)), false, 'must never rmdir agLockDir when !enteredLock');
+  assert.equal(rmdirCalls.includes(path.resolve(agConfigDir)), false, 'must never rmdir agConfigDir when !enteredLock');
+  assert.equal(origExists(agLockDir), true, 'competing installer lock directory must remain intact');
+  assert.equal(origExists(agConfigDir), true, '~/.gemini/config created by competing installer must remain intact');
+  assert.equal(typeof origReadFile, 'function');
+});

@@ -909,3 +909,71 @@ test('R5-P1-2: Codex Desktop tags pre-write DESKTOP_TIMEOUT as route_unverified 
     },
   );
 });
+
+test('R7-6: inquire aborts with CallDeadlineError when outer call deadline is binding and rounds sub-ms timers up with Math.ceil', async t => {
+  // 1. When outer call deadline is binding (rem <= cap && rem <= budgetLeft), attempt.signal aborts with BRIDGE_DEADLINE (not ATTEMPT_TIMEOUT).
+  const bindingCall = startCall({ deadlineMs: 70 });
+  t.after(() => bindingCall.dispose());
+  setCallPhase(bindingCall.signal, 'route');
+  const seenReasons = [];
+  let bindingAttempts = 0;
+  await assert.rejects(
+    inquire(({ signal }) => new Promise((_, reject) => {
+      bindingAttempts++;
+      signal.addEventListener('abort', () => {
+        seenReasons.push(signal.reason?.code);
+        reject(stopError(signal));
+      }, { once: true });
+    }), { signal: bindingCall.signal, attempts: 3, attemptMs: 5_000, until: performance.now() + 10_000 }),
+    err => err instanceof CallDeadlineError && err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.phase === 'route',
+  );
+  assert.equal(bindingAttempts, 1);
+  assert.deepEqual(seenReasons, ['BRIDGE_DEADLINE']);
+
+  // 2. When cap or until budget is tighter than the outer call deadline, attempt.signal still aborts with ATTEMPT_TIMEOUT.
+  const looseCall = startCall({ deadlineMs: 10_000 });
+  t.after(() => looseCall.dispose());
+  const nonBindingReasons = [];
+  await assert.rejects(
+    inquire(({ signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => {
+        nonBindingReasons.push(signal.reason?.code);
+        reject(stopError(signal));
+      }, { once: true });
+    }), { signal: looseCall.signal, attempts: 1, attemptMs: 30 }),
+    err => err.code === 'ATTEMPT_TIMEOUT' && err.inconclusive === true,
+  );
+  assert.deepEqual(nonBindingReasons, ['ATTEMPT_TIMEOUT']);
+
+  const budgetCall = startCall({ deadlineMs: 10_000 });
+  t.after(() => budgetCall.dispose());
+  const budgetReasons = [];
+  await assert.rejects(
+    inquire(({ signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => {
+        budgetReasons.push(signal.reason?.code);
+        reject(stopError(signal));
+      }, { once: true });
+    }), { signal: budgetCall.signal, attempts: 1, attemptMs: 5_000, until: performance.now() + 30 }),
+    err => err.code === 'ATTEMPT_TIMEOUT' && err.inconclusive === true,
+  );
+  assert.deepEqual(budgetReasons, ['ATTEMPT_TIMEOUT']);
+
+  // 3. startCall and inquire round fractional timer delays up with Math.ceil so timers never fire sub-millisecond early.
+  const recordedDelays = [];
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, delay, ...rest) => {
+    recordedDelays.push(delay);
+    return realSetTimeout(fn, delay, ...rest);
+  });
+  let fakeNow = 1000.25;
+  t.mock.method(performance, 'now', () => fakeNow);
+
+  const fracCall = startCall({ deadlineMs: 50.3, startedAt: 1000.25 });
+  t.after(() => fracCall.dispose());
+  assert.equal(recordedDelays.at(-1), 51, 'startCall must ceil fractional deadline delay');
+
+  const countBefore = recordedDelays.length;
+  await inquire(async () => 'ok', { signal: fracCall.signal, attempts: 1, attemptMs: 25.2 });
+  assert.equal(recordedDelays[countBefore], 26, 'inquire must ceil fractional attempt delay');
+});

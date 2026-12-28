@@ -25,7 +25,7 @@ const notification = (method, params) => request(undefined, method, params);
 const tool = (id, name, args, extra) => request(id, 'tools/call', { name, arguments: args, ...extra });
 const send = id => tool(id, 'send', { app: 'codex', target_id: 'fixture', message: String(id) });
 
-function server(t, executor = () => assert.fail('unexpected executor call'), { holdOutput = false, env = { CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), randomUUID()) } } = {}) {
+function server(t, executor = () => assert.fail('unexpected executor call'), { holdOutput = false, env = { MULTI_AGENT_BRIDGE_LOG: 'off', CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), randomUUID()) } } = {}) {
   const input = new PassThrough();
   const replies = [];
   let buffer = '';
@@ -47,7 +47,7 @@ function server(t, executor = () => assert.fail('unexpected executor call'), { h
     if (holdNext) { holdNext = false; release = consume; }
     else consume();
   } });
-  const done = runMcpServer({ input, output, executor, env });
+  const done = runMcpServer({ input, output, executor, env: { MULTI_AGENT_BRIDGE_LOG: 'off', ...env } });
   t.after(async () => {
     if (input.listenerCount('error')) input.destroy(new Error('test teardown'));
     await done;
@@ -597,4 +597,88 @@ test('R4-P2#6: stop() waits for receiver.close() handoff before calling stopProc
     windowsHide: true,
   });
   assert.equal(res.stderr, '');
+});
+
+test('R7-11: stop() aborts in-flight initialize startup tasks (Antigravity host & Codex host publish) immediately', async t => {
+  const { withStateLockAsync } = await import('../lib/state-lock.mjs');
+  const { readDiagnosticEvents, resetDiagnosticsCache } = await import('../lib/diagnostics.mjs');
+  t.after(() => resetDiagnosticsCache());
+
+  // 1. In-flight startAntigravityHostOnInitialize blocked on state lock aborts promptly on EOF without logging ag_host_init_failed.
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true });
+    const lockHeld = deferred(), releaseLock = deferred();
+    t.after(() => releaseLock.resolve());
+    const lockPromise = withStateLockAsync(fixture.stateDir, async () => {
+      lockHeld.resolve();
+      await releaseLock.promise;
+    });
+    await lockHeld.promise;
+
+    const client = server(t, undefined, {
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        MULTI_AGENT_BRIDGE_CLIENT: 'antigravity',
+        MULTI_AGENT_BRIDGE_LOG: 'warn',
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42111',
+        ANTIGRAVITY_CSRF_TOKEN: 'r7-test-csrf-token',
+        CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+      },
+    });
+    client.write(request('init', 'initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'antigravity-client', version: '1' } }));
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(client.replies.some(r => r.id === 'init'), false, 'initialize should still be waiting on the state lock');
+
+    const startedAt = performance.now();
+    client.input.end();
+    await client.done;
+    const elapsedMs = performance.now() - startedAt;
+    releaseLock.resolve();
+    await lockPromise;
+
+    assert.ok(elapsedMs < 3000, `stop() must abort in-flight Antigravity host init instead of waiting 5s (took ${Math.round(elapsedMs)}ms)`);
+    assert.equal(fs.existsSync(path.join(fixture.stateDir, 'antigravity-host.json')), false, 'aborted init must not register antigravity-host.json');
+    const initFails = readDiagnosticEvents({ stateDir: fixture.stateDir }).filter(e => e.detail === 'ag_host_init_failed');
+    assert.equal(initFails.length, 0, 'clean shutdown abort must not log ag_host_init_failed');
+  }
+
+  // 2. In-flight publishHostOnInitialize blocked on state lock aborts promptly on EOF and does not write codex-host.json.
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true });
+    const lockHeld = deferred(), releaseLock = deferred();
+    t.after(() => releaseLock.resolve());
+    const lockPromise = withStateLockAsync(fixture.stateDir, async () => {
+      lockHeld.resolve();
+      await releaseLock.promise;
+    });
+    await lockHeld.promise;
+
+    const pipePath = process.platform === 'win32'
+      ? `\\\\.\\pipe\\codex-r7-abort-${randomUUID()}`
+      : path.join(fixture.root, 'codex-r7-abort.sock');
+    const client = server(t, undefined, {
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        MULTI_AGENT_BRIDGE_LOG: 'off',
+        CODEX_APP_TOOLS_PIPE_PATH: pipePath,
+        CODEX_THREAD_ID: 'r7-abort-thread',
+        CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+      },
+    });
+    client.write(request('init', 'initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'codex-desktop', version: '1' } }));
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(client.replies.some(r => r.id === 'init'), false, 'initialize should still be waiting on the state lock');
+
+    const startedAt = performance.now();
+    client.input.end();
+    await client.done;
+    const elapsedMs = performance.now() - startedAt;
+    releaseLock.resolve();
+    await lockPromise;
+
+    assert.ok(elapsedMs < 3000, `stop() must abort in-flight publishHostOnInitialize instead of waiting 5s (took ${Math.round(elapsedMs)}ms)`);
+    assert.equal(fs.existsSync(path.join(fixture.stateDir, 'codex-host.json')), false, 'aborted publishHostOnInitialize must not write codex-host.json');
+  }
 });

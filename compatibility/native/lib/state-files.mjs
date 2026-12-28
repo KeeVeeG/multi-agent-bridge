@@ -65,7 +65,7 @@ export function readBoundedJson(file, maxBytes, { invalid, found, validate }) {
   const before = fs.lstatSync(file, statOptions);
   found?.();
   if (!regular(before) || before.size > limit) throw invalid('entry');
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
     const opened = fs.fstatSync(fd, statOptions);
     if (!opened.isFile() || !sameFile(opened, before) || opened.size > limit) throw invalid('open');

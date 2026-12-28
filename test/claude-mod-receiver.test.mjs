@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { once } from 'node:events';
+import { createClaudeModInbox, sendToClaudeMod } from '../lib/providers/claude/mod-inbox.mjs';
 import { claudeModReceiver } from '../lib/providers/claude/mod-receiver.mjs';
 import { register } from '../hooks/receive.js';
 import { runMcpServer } from '../scripts/mcp.mjs';
@@ -335,7 +339,7 @@ test('only the Claude host sees the mod tool in MCP discovery; model calls and C
         output.emit('reply');
       }
     });
-    const done = runMcpServer({ input, output, env: {} });
+    const done = runMcpServer({ input, output, env: { MULTI_AGENT_BRIDGE_LOG: 'off' } });
     const send = (method, params, id) => input.write(JSON.stringify({ jsonrpc: '2.0', method, params, id }) + '\n');
     try {
       send('initialize', { protocolVersion: '2025-11-25', clientInfo: { name, version: 'test' } }, 1);
@@ -505,5 +509,61 @@ test('R3-C5#2: hooks/receive.js reconnects before hand_off on !permitsInbox when
       h.mcpCalls.map(({ server, args: callArgs }) => [server, callArgs.action, callArgs.unsubmitted]),
       [['bridge-1', 'take', undefined], ['bridge-2', 'hand_off', true]],
     );
+  }
+});
+
+test('R7#4: settle, release, and abandon renew the 40 s inbox lease alongside watch(current)', async t => {
+  for (const action of ['release', 'settle', 'abandon']) {
+    const stateDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-mod-recv-')));
+    const liveEndpoint = {
+      pid: process.pid,
+      sessionId: randomUUID(),
+      procStart: '12345',
+      pidDomain: 'local',
+      entrypoint: 'cli',
+      socketPath: '/private/inbox',
+      token: randomBytes(16).toString('hex'),
+    };
+    const inbox = createClaudeModInbox(stateDir, liveEndpoint);
+    let now = performance.now();
+    const nowMock = t.mock.method(performance, 'now', () => now);
+    const receiver = claudeModReceiver({
+      resolve: async () => liveEndpoint,
+      open: () => inbox,
+    });
+    const callArgs = { action: 'take', instance: randomUUID(), session_id: liveEndpoint.sessionId };
+    const callCtx = {
+      callerSessionId: liveEndpoint.sessionId,
+      signal: new AbortController().signal,
+      metadata: { 'claudecode/toolUseId': 'toolu_plugin_test' },
+    };
+    const send = message => sendToClaudeMod({ stateDir, endpoint: liveEndpoint, message, verify: async () => {} });
+    try {
+      await inbox.ready();
+      assert.equal((await send(`initial-${action}`)).status, 'queued');
+      const claimed = await receiver.call(callArgs, callCtx);
+      assert.equal(claimed.text, `initial-${action}`);
+
+      // Advance 25 s (still inside 30 s watch and 40 s lease), then dispose the claim.
+      now += 25_000;
+      await receiver.call(
+        { ...callArgs, action, id: claimed.id, ...(action === 'settle' ? { accepted: true } : {}) },
+        callCtx,
+      );
+
+      // Advance another 25 s (50 s since take -> past the initial 40 s lease, still inside the renewed lease and 30 s watch).
+      now += 25_000;
+      const followUp = await send(`after-${action}`);
+      assert.deepEqual(
+        followUp,
+        { status: 'queued', method: 'claude_mod', acknowledged: true },
+        `${action} must renew the 40 s inbox lease so senders are still queued while watch is active`,
+      );
+    } finally {
+      await receiver.close();
+      await inbox.close();
+      nowMock.mock.restore();
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
   }
 });

@@ -9,7 +9,7 @@ assert.ok(script, 'The self-contained panel must contain its application script.
 
 class Node {
   constructor(tag = 'div', doc = null) { this.tagName = tag; this.doc = doc; this.children = []; this.attributes = {}; this.dataset = {};
-    this.style = { values: new Map(), setProperty(name, value) { this.values.set(name, value); }, getPropertyValue(name) { return this.values.get(name) || ''; } };
+    this.style = { values: new Map(), setProperty(name, value) { this.values.set(name, value); }, removeProperty(name) { this.values.delete(name); }, getPropertyValue(name) { return this.values.get(name) || ''; } };
     this.className = ''; this.value = ''; this.hidden = false; this.disabled = false; this.listeners = new Map();
     this.scrollTop = 0; this.scrollHeight = 500; this.clientHeight = 200; this._text = ''; }
   get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
@@ -29,13 +29,13 @@ class Node {
 const descendants = node => [node, ...node.children.flatMap(descendants)];
 const flush = async () => { for (let index = 0; index < 18; index++) await Promise.resolve(); };
 
-function harness(hash = '', { now, storage } = {}) {
+function harness(hash = '', { now, storage, matchMedia } = {}) {
   const document = { activeElement: null, getElementById: id => nodes.get(id), createElement: tag => new Node(tag, document), documentElement: new Node('html'), visibilityState: 'visible' };
   const nodes = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(match => [match[1], new Node('div', document)]));
   const parent = {}; const outgoing = []; const listeners = new Map(); const timers = new Map(); const intervals = []; const cleared = [];
   let timerId = 0; let uuid = 0;
   parent.postMessage = (message, origin) => outgoing.push({ message: JSON.parse(JSON.stringify(message)), origin });
-  const window = { parent, sessionStorage: storage, addEventListener(type, listener) { listeners.set(type, listener); } };
+  const window = { parent, sessionStorage: storage, ...(matchMedia ? { matchMedia } : {}), addEventListener(type, listener) { listeners.set(type, listener); } };
   const context = vm.createContext({ window, document, location: { hash }, TextEncoder, console,
     crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(++uuid).padStart(12, '0')}` },
     setTimeout: (callback, ms) => { const id = ++timerId; timers.set(id, {callback, ms}); return id; }, clearTimeout: id => timers.delete(id),
@@ -104,7 +104,7 @@ test('panel distinguishes live CLI and Desktop recipients while preserving exact
       : chat.session_id === 'd' ? { entrypoint: 'sdk-cli' } : {}) }));
   chats.push({ session_id: 'e', title: 'Editor session', cwd: 'C:/projects/editor', live: true, last_contact_at: null,
     last_activity_at: 500, entrypoint: 'claude-vscode' });
-  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { structuredContent: { ...panel, sessions: chats } } });
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(chats) });
   await flush();
   const cli = h.node('chat-list').children.find(node => node.dataset.sessionId === 'a');
   const desktop = h.node('chat-list').children.find(node => node.dataset.sessionId === 'b');
@@ -2257,4 +2257,607 @@ test('R6-P2-3: timelineRows keeps unconfirmed sends as Handoff not confirmed whe
     assert.match(rows[0].textContent, /Sending…/);
     assert.doesNotMatch(rows[0].textContent, /Handoff not confirmed/);
   }
+});
+
+test('R7-1: ownerChanged freeze from bridge_panel displays #connection-error and read-only lock hint in #composer-hint', async () => {
+  // 1. Manual refresh() returning a different owner_thread_id displays #connection-error and read-only #composer-hint.
+  {
+    const h = await live();
+    await h.choose('a', []);
+    assert.equal(h.node('connection-error').hidden, true);
+    assert.match(h.node('composer-hint').textContent, /Enter adds a line/);
+    h.node('refresh').dispatch('click');
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { owner: 'other-owner' }));
+    await flush();
+    assert.equal(h.node('connection-error').hidden, false);
+    assert.match(h.node('connection-error').textContent, /The Codex context changed\./);
+    assert.equal(h.node('send').disabled, true);
+    assert.equal(h.node('message').readOnly, true);
+    assert.match(h.node('composer-hint').textContent, /Read-only\. Sending is locked to the original Codex chat\./);
+  }
+
+  // 2. Quiet 12s poll returning a different owner_thread_id also displays #connection-error and lock hint.
+  {
+    const h = await live();
+    await h.choose('a', []);
+    h.intervals[0]();
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { owner: 'other-owner' }));
+    await flush();
+    assert.equal(h.node('connection-error').hidden, false);
+    assert.match(h.node('connection-error').textContent, /The Codex context changed\./);
+    assert.match(h.node('composer-hint').textContent, /Read-only\. Sending is locked to the original Codex chat\./);
+  }
+
+  // 3. #catalog-more append returning a different owner_thread_id displays #connection-error without leaving an append error in #list-note.
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { cursor: 'c1' }) });
+    await flush();
+    for (let i = 1; i <= 5; i++) {
+      h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { cursor: `c${i + 1}` }));
+      await flush();
+    }
+    await h.bootstrap;
+    await h.choose('a', []);
+    h.node('catalog-more').dispatch('click');
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { owner: 'other-owner' }));
+    await flush();
+    assert.equal(h.node('connection-error').hidden, false);
+    assert.match(h.node('connection-error').textContent, /The Codex context changed\./);
+    assert.doesNotMatch(h.node('list-note').textContent, /Codex context changed/);
+    assert.match(h.node('composer-hint').textContent, /Read-only\. Sending is locked to the original Codex chat\./);
+  }
+});
+
+test('R7-2: applyCatalog append unions continuation warnings and tracks transient append errors separately', async () => {
+  // 1. Existing warning survives failed append alongside transient append error; retry clears error on start and unions continuation warning on success.
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { cursor: 'c1', warnings: ['Page 1 warning.'] }) });
+    await flush();
+    for (let i = 1; i <= 5; i++) {
+      h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { cursor: `c${i + 1}` }));
+      await flush();
+    }
+    await h.bootstrap;
+    assert.match(h.node('list-note').textContent, /Page 1 warning\./);
+
+    // First append fails transiently.
+    h.node('catalog-more').dispatch('click');
+    await flush();
+    h.emit({ jsonrpc: '2.0', id: h.requests('bridge_panel').at(-1).message.id, error: { message: 'Temporary append timeout.' } });
+    await flush();
+    assert.equal(h.node('list-foot').hidden, false);
+    assert.match(h.node('list-note').textContent, /Page 1 warning\./);
+    assert.match(h.node('list-note').textContent, /Temporary append timeout\./);
+
+    // Retry clears transient append error immediately on start while keeping Page 1 warning.
+    h.node('catalog-more').dispatch('click');
+    await flush();
+    assert.match(h.node('list-note').textContent, /Page 1 warning\./);
+    assert.doesNotMatch(h.node('list-note').textContent, /Temporary append timeout\./);
+
+    // Continuation succeeds with its own warning and finishes the scan.
+    const extra = { session_id: 'old-extra', title: 'Old Extra', cwd: 'C:/projects/old', live: false, last_activity_at: 100, last_contact_at: null };
+    h.result(h.requests('bridge_panel').at(-1), launcher([extra], { cursor: null, warnings: ['Page 7 warning.'] }));
+    await flush();
+    assert.equal(h.node('catalog-more').hidden, true);
+    assert.equal(h.node('list-foot').hidden, false);
+    assert.match(h.node('list-note').textContent, /Page 1 warning\./);
+    assert.match(h.node('list-note').textContent, /Page 7 warning\./);
+    assert.doesNotMatch(h.node('list-note').textContent, /Temporary append timeout\./);
+  }
+
+  // 2. Without prior warnings, a failed append followed by a clean final append hides #list-foot with no stale error.
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { cursor: 'c1' }) });
+    await flush();
+    for (let i = 1; i <= 5; i++) {
+      h.result(h.requests('bridge_panel').at(-1), launcher(panel.sessions, { cursor: `c${i + 1}` }));
+      await flush();
+    }
+    await h.bootstrap;
+
+    h.node('catalog-more').dispatch('click');
+    await flush();
+    h.emit({ jsonrpc: '2.0', id: h.requests('bridge_panel').at(-1).message.id, error: { message: 'Transient error.' } });
+    await flush();
+    assert.match(h.node('list-note').textContent, /Transient error\./);
+
+    h.node('catalog-more').dispatch('click');
+    await flush();
+    h.result(h.requests('bridge_panel').at(-1), launcher([], { cursor: null }));
+    await flush();
+    assert.equal(h.node('list-foot').hidden, true);
+    assert.equal(h.node('list-note').textContent, '');
+  }
+});
+
+test('R7-3: subsequent _meta-stripped tool-result preserves historyOrder, archived & page-2+ OpenCode chats, and non-Claude provider metadata', async () => {
+  const { panelProviderDescriptors } = await import('../lib/providers/index.mjs');
+  const descriptors = panelProviderDescriptors();
+  const publicDescriptors = panelProviderDescriptors({ publicOnly: true });
+  const clLive = { app: 'claude', session_id: 'cl-1', title: 'Claude Live', cwd: 'C:/work/cl', entrypoint: 'cli', live: true, last_contact_at: 3000, last_activity_at: 3000 };
+  const clArch = { app: 'claude', session_id: 'cl-arch', title: 'Claude Archived', cwd: 'C:/work/cl', live: false, last_contact_at: 2500, last_activity_at: 2500 };
+  const ocP1 = { app: 'opencode', session_id: 'ses_oc1', title: 'OpenCode P1', cwd: 'C:/work/oc1', status: 'idle', live: true, last_contact_at: 2000, last_activity_at: 2000 };
+  const ocP2 = { app: 'opencode', session_id: 'ses_oc2', title: 'OpenCode P2', cwd: 'C:/work/oc2', status: 'running', live: true, last_contact_at: 1500, last_activity_at: 1500 };
+
+  const makeFull = (sessions, cursor = null) => ({
+    structuredContent: { owner_thread_id: 'codex-owner', application: 'codex', default_app: 'claude', providers: publicDescriptors, sessions: sessions.filter(s => s.live), warnings: [] },
+    _meta: { [CATALOG]: { history_order: 'commit', default_app: 'claude', providers: descriptors, sessions, warnings: [], next_cursor: cursor } },
+  });
+
+  const h = harness();
+  h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+  await flush();
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: makeFull([clLive, clArch, ocP1], 'p2') });
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), makeFull([ocP2], null));
+  await flush();
+  await h.bootstrap;
+
+  // Open Claude chat with an older-page cursor and verify commit history_order.
+  const findRow = (app, id) => h.node('chat-list').children.find(n => n.dataset.app === app && n.dataset.sessionId === id);
+  findRow('claude', 'cl-1').dispatch('click');
+  await flush();
+  const hist1 = h.requests('panel_history').at(-1);
+  assert.equal(hist1.message.params.arguments.history_order, 'commit');
+  h.reply(hist1, { app: 'claude', session_id: 'cl-1', messages: [record('m1', 'Recent')], has_more: true, next_cursor: 'older-commit-1', warnings: [] });
+  await flush();
+  assert.ok(timelineButton(h, 'Load earlier messages'));
+
+  // Host pushes a _meta-stripped tool-result containing only public live page-1 sessions & public providers!
+  const panelCallsBefore = h.requests('bridge_panel').length;
+  h.emit({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/tool-result',
+    params: {
+      structuredContent: {
+        owner_thread_id: 'codex-owner',
+        application: 'codex',
+        default_app: 'claude',
+        providers: publicDescriptors,
+        sessions: [clLive, ocP1],
+        warnings: [],
+      },
+    },
+  });
+  await flush();
+
+  // 1. Triggered loadCatalog() instead of wiping via applyCatalog(..., 'poll').
+  assert.equal(h.requests('bridge_panel').length, panelCallsBefore + 1, '_meta-stripped tool-result must trigger loadCatalog()');
+  // 2. Archived Claude chat and page-2 OpenCode chat are still present and live!
+  assert.ok(findRow('claude', 'cl-arch'), 'archived Claude chat must not be wiped');
+  const p2Row = findRow('opencode', 'ses_oc2');
+  assert.ok(p2Row, 'page-2 OpenCode chat must not be wiped');
+  assert.match(p2Row.textContent, /Open · Running/);
+  // 3. historyOrder was NOT downgraded from commit (older cursor survived!).
+  assert.ok(timelineButton(h, 'Load earlier messages'), 'historyOrder must not downgrade and restart older-page boundary');
+  // 4. Non-Claude provider metadata (reason_overrides & handoff_tooltip) survived the _meta-stripped catalogOf!
+  p2Row.dispatch('click');
+  await flush();
+  const ocHistReq = h.requests('panel_history').at(-1);
+  assert.equal(ocHistReq.message.params.arguments.history_order, 'commit', 'historyOrder must stay commit after _meta-stripped notification');
+  h.reply(ocHistReq, { app: 'opencode', session_id: 'ses_oc2', messages: [], has_more: false, next_cursor: null, warnings: [] });
+  await flush();
+  type(h, 'Check OpenCode override');
+  h.node('composer').dispatch('submit');
+  await flush();
+  h.result(h.requests('panel_send').at(-1), errorResult('Service down.', { delivered: false, retry: 'after_fix', reason: 'route_unavailable' }));
+  await flush();
+  assert.match(h.node('alert-text').textContent, /The OpenCode local service is unavailable\./, 'OpenCode reason_overrides must survive _meta-stripped update');
+});
+
+test('R7-4: hostNotification applies tool-result during initial-load dead zones and freezes on caller_changed error notifications', async () => {
+  // 1. Dead zone after waitForInitialPanel 250ms timeout while fallback bridge_panel RPC is in-flight.
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    for (const timer of [...h.timers.values()]) if (timer.ms === 250) timer.callback();
+    await flush();
+    const fallbackReq = h.requests('bridge_panel').at(-1);
+    assert.ok(fallbackReq, 'fallback bridge_panel RPC must be in-flight after 250ms timeout');
+
+    // tool-result arrives while fallback bridge_panel is still in-flight!
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions) });
+    await flush();
+    assert.equal(h.node('chat-count').textContent, '3 / 4', 'tool-result during dead zone must apply immediately');
+    assert.equal(h.node('connection-label').textContent, 'Desktop connected');
+
+    // Stale fallback RPC rejects later -> ignored because catalogGeneration incremented!
+    h.emit({ jsonrpc: '2.0', id: fallbackReq.message.id, error: { message: 'Stale fallback error.' } });
+    await flush();
+    await h.bootstrap;
+    assert.equal(h.node('connection-error').hidden, true, 'stale fallback error must not overwrite live panel');
+    assert.equal(h.node('chat-count').textContent, '3 / 4');
+  }
+
+  // 2. Dead zone after initial refresh() threw an error (initialLoad never reached true): subsequent tool-result recovers cleanly.
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    for (const timer of [...h.timers.values()]) if (timer.ms === 250) timer.callback();
+    await flush();
+    h.emit({ jsonrpc: '2.0', id: h.requests('bridge_panel').at(-1).message.id, error: { message: 'Initial load failed.' } });
+    await flush();
+    await h.bootstrap;
+    assert.match(h.node('connection-error').textContent, /Initial load failed\./);
+
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions) });
+    await flush();
+    assert.equal(h.node('connection-error').hidden, true);
+    assert.equal(h.node('chat-count').textContent, '3 / 4');
+  }
+
+  // 3. Dead zone during multi-page initial catalog load: newer same-owner tool-result supersedes stale continuation.
+  {
+    const h = harness();
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { cursor: 'c2' }) });
+    await flush();
+    const page2Req = h.requests('bridge_panel').at(-1);
+    assert.equal(page2Req.message.params.arguments.cursor, 'c2');
+
+    const updated = panel.sessions.map(s => s.session_id === 'a' ? { ...s, title: 'Updated Live Title' } : s);
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(updated) });
+    await flush();
+    assert.match(h.node('chat-list').textContent, /Updated Live Title/);
+
+    h.result(page2Req, launcher(panel.sessions));
+    await flush();
+    await h.bootstrap;
+    assert.match(h.node('chat-list').textContent, /Updated Live Title/, 'stale page-2 continuation must not overwrite newer notification');
+  }
+
+  // 4. caller_changed error notification freezes panel, saves drafts, displays ownerChangedMessage, and ignores post-freeze notifications.
+  {
+    const values = new Map(), storage = { getItem: k => values.get(k) ?? null, setItem: (k, v) => values.set(k, v), removeItem: k => values.delete(k) };
+    const h = await live(harness('', { storage }));
+    await h.choose('a', []);
+    type(h, 'Preserve me');
+    h.emit({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: errorResult('Raw backend caller mismatch.', { delivered: false, reason: 'caller_changed', retry: 'after_fix' }),
+    });
+    await flush();
+    assert.equal(h.node('connection-error').hidden, false);
+    assert.match(h.node('connection-error').textContent, /The Codex context changed\./);
+    assert.doesNotMatch(h.node('connection-error').textContent, /Raw backend caller mismatch/);
+    assert.equal(h.node('send').disabled, true);
+    assert.equal(h.node('message').readOnly, true);
+    assert.match(h.node('composer-hint').textContent, /Read-only\. Sending is locked to the original Codex chat\./);
+    assert.deepEqual(JSON.parse(values.get('bridge:frozen-drafts:codex-owner')).drafts, [['claude\0a', 'Preserve me']]);
+
+    // Subsequent error notification after freeze must NOT clobber #connection-error!
+    h.emit({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: { isError: true, content: [{ type: 'text', text: 'Late unrelated failure.' }] },
+    });
+    await flush();
+    assert.match(h.node('connection-error').textContent, /The Codex context changed\./);
+    assert.doesNotMatch(h.node('connection-error').textContent, /Late unrelated failure/);
+  }
+});
+
+test('R7-5: saveFrozenDrafts skips null owner & empty state, merges with sibling panels by chatKey, and settleFrozenSend removes empty storage key', async () => {
+  const makeStorage = initial => {
+    const values = new Map(initial ?? []);
+    const removed = [];
+    return {
+      values,
+      removed,
+      storage: {
+        getItem: k => values.get(k) ?? null,
+        setItem: (k, v) => values.set(k, v),
+        removeItem: k => { removed.push(k); values.delete(k); },
+      },
+    };
+  };
+
+  // 1. Freeze before state.owner is set never writes 'bridge:frozen-drafts:null'.
+  {
+    const store = makeStorage();
+    const h = harness('', { storage: store.storage });
+    h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+    await flush();
+    h.emit({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: errorResult('Changed before owner.', { delivered: false, reason: 'caller_changed', retry: 'after_fix' }),
+    });
+    await flush();
+    await h.bootstrap;
+    assert.equal(store.values.has('bridge:frozen-drafts:null'), false, 'must never write bridge:frozen-drafts:null');
+    assert.equal(store.values.size, 0);
+  }
+
+  // 2. Freezing an empty panel does NOT clobber an existing sibling panel snapshot in sessionStorage.
+  {
+    const siblingSnapshot = JSON.stringify({
+      drafts: [['claude\0b', 'Sibling B draft']],
+      pending: [['claude\0b', { id: 'sib-1', message: 'Sibling pending', phase: 'sending' }]],
+    });
+    const store = makeStorage();
+    const h = await live(harness('', { storage: store.storage }));
+    // Sibling panel freezes and writes its snapshot after h already opened.
+    store.storage.setItem('bridge:frozen-drafts:codex-owner', siblingSnapshot);
+    // Now h (with empty local drafts & pending) freezes.
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { owner: 'other-owner' }) });
+    await flush();
+    assert.equal(store.values.get('bridge:frozen-drafts:codex-owner'), siblingSnapshot, 'empty freeze must not clobber sibling snapshot');
+  }
+
+  // 3. Freezing with local draft merges with sibling snapshot by normalized chatKey (local wins matching key, sibling unrelated keys preserved).
+  {
+    const store = makeStorage();
+    const h = await live(harness('', { storage: store.storage }));
+    await h.choose('a', []);
+    type(h, 'Local A newer');
+    store.storage.setItem('bridge:frozen-drafts:codex-owner', JSON.stringify({
+      drafts: [['a', 'Legacy unprefixed A'], ['opencode\0oc-sib', 'Sibling OC draft']],
+      pending: [['claude\0b', { id: 'sib-p', message: 'Sibling pending', phase: 'sending' }]],
+    }));
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { owner: 'other-owner' }) });
+    await flush();
+    const merged = JSON.parse(store.values.get('bridge:frozen-drafts:codex-owner'));
+    assert.deepEqual(new Map(merged.drafts), new Map([['claude\0a', 'Local A newer'], ['opencode\0oc-sib', 'Sibling OC draft']]));
+    assert.deepEqual(merged.pending, [['claude\0b', { id: 'sib-p', message: 'Sibling pending', phase: 'sending' }]]);
+  }
+
+  // 4. settleFrozenSend removes the storage key when both drafts and pending become empty.
+  {
+    const store = makeStorage();
+    const h = await live(harness('', { storage: store.storage }));
+    await h.choose('a', []);
+    type(h, 'Only send');
+    h.node('composer').dispatch('submit');
+    await flush();
+    const send = h.requests('panel_send').at(-1);
+    const id = send.message.params.arguments.message_id;
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { owner: 'other-owner' }) });
+    await flush();
+    assert.equal(store.values.has('bridge:frozen-drafts:codex-owner'), true);
+    h.reply(send, { delivery: delivery(id, 'Only send', { manual: true }), manual: true, notice_status: 'submitted' });
+    await flush();
+    assert.equal(store.values.has('bridge:frozen-drafts:codex-owner'), false, 'settleFrozenSend must remove empty storage entry');
+    assert.ok(store.removed.includes('bridge:frozen-drafts:codex-owner'));
+  }
+});
+
+test('R7-6: ui/initialize rejects empty event.origin string while accepting opaque "null" and valid origins', async () => {
+  // 1. Empty string origin is ignored; valid origin afterward succeeds.
+  {
+    const h = harness();
+    const init = h.outgoing[0];
+    h.emit({ jsonrpc: '2.0', id: init.message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } }, { origin: '' });
+    await flush();
+    assert.equal(h.outgoing.some(e => e.message.method === 'ui/notifications/initialized'), false, 'empty origin must not latch hostOrigin');
+    assert.equal(h.node('refresh').disabled, true);
+
+    h.emit({ jsonrpc: '2.0', id: init.message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } }, { origin: 'https://desktop.example' });
+    await flush();
+    assert.equal(h.outgoing.some(e => e.message.method === 'ui/notifications/initialized'), true);
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher() });
+    await flush();
+    await h.bootstrap;
+    assert.equal(h.node('chat-count').textContent, '3 / 4');
+  }
+
+  // 2. Sandboxed iframe opaque origin string "null" remains accepted.
+  {
+    const h = harness();
+    const init = h.outgoing[0];
+    h.emit({ jsonrpc: '2.0', id: init.message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } }, { origin: 'null' });
+    await flush();
+    assert.equal(h.outgoing.some(e => e.message.method === 'ui/notifications/initialized'), true);
+    h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher() }, { origin: 'null' });
+    await flush();
+    await h.bootstrap;
+    assert.equal(h.node('chat-count').textContent, '3 / 4');
+  }
+});
+
+test('R7-7: loadOlder computes prepend scroll delta immediately before DOM replace so mid-flight messages do not cause a scroll jump', async () => {
+  const h = await live();
+  const initial = [record('m1', 'First', { created_at: 1000 }), record('m2', 'Second', { created_at: 2000 })];
+  await h.choose('a', initial, { has_more: true, next_cursor: 'older-1' });
+  const pane = h.node('timeline');
+  pane.scrollTop = 40;
+  const preAwaitHeight = pane.scrollHeight;
+
+  // Start loadOlder() and leave its RPC pending.
+  timelineButton(h, 'Load earlier messages').dispatch('click');
+  await flush();
+  const olderReq = h.requests('panel_history').at(-1);
+  assert.equal(olderReq.message.params.arguments.cursor, 'older-1');
+
+  // While loadOlder() is in-flight, a background poll appends 2 newer messages at the bottom!
+  h.intervals[0]();
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), launcher());
+  await flush();
+  const pollHist = h.requests('panel_history').at(-1);
+  assert.equal(pollHist.message.params.arguments.cursor, undefined);
+  h.reply(pollHist, {
+    session_id: 'a',
+    messages: [...initial, record('m3', 'Third', { created_at: 3000 }), record('m4', 'Fourth', { created_at: 4000 })],
+    has_more: true,
+    next_cursor: 'older-1',
+    warnings: [],
+  });
+  await flush();
+
+  const beforePrependHeight = pane.scrollHeight;
+  assert.ok(beforePrependHeight > preAwaitHeight, 'mid-flight messages must have grown scrollHeight');
+  assert.equal(pane.scrollTop, 40, 'mid-flight background refresh must preserve reading scrollTop');
+
+  // Now older page arrives with 1 earlier message.
+  h.reply(olderReq, { session_id: 'a', messages: [record('m0', 'Zero', { created_at: 500 })], has_more: false, next_cursor: null, warnings: [] });
+  await flush();
+
+  const expectedDelta = pane.scrollHeight - beforePrependHeight;
+  assert.equal(pane.scrollTop, 40 + expectedDelta, 'scrollTop must shift only by the prepended height delta, not mid-flight growth');
+  assert.notEqual(pane.scrollTop, 40 + (pane.scrollHeight - preAwaitHeight));
+});
+
+test('R7-8: theme switching clears stale --color-* inline vars, removes null/empty vars, and blocks --fallback-* overrides', async () => {
+  const h = harness();
+  const style = h.document.documentElement.style;
+  h.emit({
+    jsonrpc: '2.0',
+    id: h.outgoing[0].message.id,
+    result: {
+      protocolVersion: '2026-01-26',
+      hostContext: {
+        theme: 'dark',
+        styles: {
+          variables: {
+            '--color-background-primary': '#181818',
+            '--color-text-primary': '#ffffff',
+            '--font-sans': 'Host Sans',
+            '--fallback-background-primary': '#ff00ff',
+          },
+        },
+      },
+    },
+  });
+  await flush();
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher() });
+  await flush();
+  await h.bootstrap;
+
+  assert.equal(style.getPropertyValue('--fallback-background-primary'), '', '--fallback-* overrides must be blocked');
+  assert.equal(style.getPropertyValue('--color-background-primary'), '#181818');
+  assert.equal(style.getPropertyValue('--color-text-primary'), '#ffffff');
+  assert.equal(style.getPropertyValue('--font-sans'), 'Host Sans');
+
+  // Switch theme dark -> light supplying only --color-background-secondary: stale dark --color-* vars are cleared, --font-sans stays.
+  h.emit({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/host-context-changed',
+    params: { theme: 'light', styles: { variables: { '--color-background-secondary': '#eeeeee', '--fallback-text-primary': '#00ff00' } } },
+  });
+  await flush();
+  assert.equal(h.document.documentElement.dataset.theme, 'light');
+  assert.equal(style.getPropertyValue('--color-background-primary'), '', 'stale dark --color-background-primary must be cleared');
+  assert.equal(style.getPropertyValue('--color-text-primary'), '', 'stale dark --color-text-primary must be cleared');
+  assert.equal(style.getPropertyValue('--color-background-secondary'), '#eeeeee');
+  assert.equal(style.getPropertyValue('--font-sans'), 'Host Sans');
+  assert.equal(style.getPropertyValue('--fallback-text-primary'), '', '--fallback-* overrides must remain blocked');
+
+  // Explicit null and empty string remove applied custom properties.
+  h.emit({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/host-context-changed',
+    params: { styles: { variables: { '--font-sans': null, '--color-background-secondary': '' } } },
+  });
+  await flush();
+  assert.equal(style.getPropertyValue('--font-sans'), '');
+  assert.equal(style.getPropertyValue('--color-background-secondary'), '');
+});
+
+test('R7-9: narrow <= 620px viewport moves keyboard focus to #back (or #message) on select() and restores row or #search on #back click', async () => {
+  const narrow = harness('', { matchMedia: query => ({ matches: query === '(max-width: 620px)' }) });
+  const h = await live(narrow);
+
+  // Selecting a chat in narrow viewport focuses #back instead of the now-hidden sidebar row.
+  await h.choose('a', []);
+  assert.equal(h.document.activeElement, h.node('back'));
+
+  // Clicking #back returns focus to the previously selected chat row in #chat-list.
+  h.node('back').dispatch('click');
+  await flush();
+  const rowA = h.node('chat-list').children.find(n => n.dataset.sessionId === 'a');
+  assert.equal(h.document.activeElement, rowA);
+
+  // When the previously selected chat is filtered out of #chat-list, #back falls back to #search.
+  await h.choose('a', []);
+  h.node('search').value = 'nonexistent-query-xyz';
+  h.node('search').dispatch('input');
+  h.node('back').dispatch('click');
+  await flush();
+  assert.equal(h.document.activeElement, h.node('search'));
+
+  // If #back is hidden/disabled, select() falls back to enabled #message.
+  h.node('search').value = '';
+  h.node('search').dispatch('input');
+  h.node('back').hidden = true;
+  await h.choose('b', []);
+  assert.equal(h.document.activeElement, h.node('message'));
+});
+
+test('R7-10: state.ready false -> true transition re-renders timeline so disabled timeline buttons become enabled', async () => {
+  const storage = {
+    getItem: () => JSON.stringify({ drafts: [['claude\0c', 'Archived draft']], pending: [] }),
+    setItem() {},
+    removeItem() {},
+  };
+  const h = harness('', { storage });
+  h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+  await flush();
+
+  // Page 1 arrives with cursor 'c2' so acceptLauncher restores chat 'c' (live: false) while catalogPages awaits page 2 (state.ready === false!).
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { cursor: 'c2' }) });
+  await flush();
+  const page2Req = h.requests('bridge_panel').at(-1);
+  assert.equal(page2Req.message.params.arguments.cursor, 'c2');
+
+  // Re-render list via search input so restored chat 'c' is clickable while state.ready is still false.
+  h.node('search').value = '';
+  h.node('search').dispatch('input');
+  const rowC = h.node('chat-list').children.find(n => n.dataset.sessionId === 'c');
+  assert.ok(rowC, 'restored chat c must be listed while initial catalog pages are still loading');
+  rowC.dispatch('click');
+  await flush();
+  h.reply(h.requests('panel_history').at(-1), {
+    session_id: 'c',
+    messages: [record('n1', 'Sent earlier', { manual: true, notice_status: 'failed', notice_retryable: true })],
+    has_more: true,
+    next_cursor: 'older-c',
+    warnings: [],
+  });
+  await flush();
+
+  // While state.ready === false, timeline action buttons must be disabled.
+  assert.equal(timelineButton(h, 'Load earlier messages').disabled, true);
+  assert.equal(timelineButton(h, 'Post the copy again').disabled, true);
+
+  // Page 2 finishes -> state.ready flips false -> true while chat c remains live: false (liveChanged === false!).
+  h.result(page2Req, launcher([], { cursor: null }));
+  await flush();
+
+  // Timeline MUST have re-rendered immediately from applyCatalog (before refresh()'s follow-up panel_history resolves)!
+  assert.equal(timelineButton(h, 'Load earlier messages').disabled, false, 'Load earlier messages must enable when state.ready flips false -> true');
+  assert.equal(timelineButton(h, 'Post the copy again').disabled, false, 'Post the copy again must enable when state.ready flips false -> true');
+
+  // Settle refresh()'s post-catalog panel_history call so bootstrap finishes cleanly.
+  const followUpHist = h.requests('panel_history').at(-1);
+  if (followUpHist) {
+    h.reply(followUpHist, {
+      session_id: 'c',
+      messages: [record('n1', 'Sent earlier', { manual: true, notice_status: 'failed', notice_retryable: true })],
+      has_more: true,
+      next_cursor: 'older-c',
+      warnings: [],
+    });
+    await flush();
+  }
+  await h.bootstrap;
+  assert.equal(timelineButton(h, 'Load earlier messages').disabled, false);
+  assert.equal(timelineButton(h, 'Post the copy again').disabled, false);
 });

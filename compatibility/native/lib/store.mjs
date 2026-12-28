@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import { withStateLock, processAlive } from './state-lock.mjs';
 export { withStateLock, withStateLockAsync, processAlive, macLockOwnerAlive, readMacProcessStart } from './state-lock.mjs';
 import { performance } from 'node:perf_hooks';
-import { REASONS, failure, outcome } from './outcome.mjs';
+import { REASONS, failure, isRetryableFailedOutcome, outcome } from './outcome.mjs';
 import { KNOWN_DIRECTIONS, KNOWN_PROVIDER_IDS } from './provider-ids.mjs';
 import { readBoundedJson, replaceTextSync, waitForSharingRetry } from './state-files.mjs';
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -188,7 +188,7 @@ function update(session, fn, { lock = withLock, load = readSession, save = atomi
 
 export function createSession({ stateDir, threadId, cwd }, { lock = withLock, save = atomicJson } = {}) {
   ownerId(threadId);
-  const realCwd = fs.realpathSync(text(cwd, 'cwd', 32768));
+  const realCwd = fs.realpathSync.native(text(cwd, 'cwd', 32768));
   if (!fs.statSync(realCwd).isDirectory()) throw new Error('cwd must be a directory');
   const session = { ...sessionAt(stateDir, hash(threadId)), threadId };
   return lock(session, () => {
@@ -198,7 +198,10 @@ export function createSession({ stateDir, threadId, cwd }, { lock = withLock, sa
     let state;
     if (!missing) {
       state = readSession(session);
-      if (state.cwd !== realCwd) throw failure('This chat is already bound to a different directory. Check the configured state location before sending.', 'state_unavailable');
+      const sameCwd = process.platform === 'win32'
+        ? state.cwd.toLowerCase() === realCwd.toLowerCase()
+        : state.cwd === realCwd;
+      if (!sameCwd) throw failure('This chat is already bound to a different directory. Check the configured state location before sending.', 'state_unavailable');
     } else {
       const dirStat = fs.lstatSync(session.dir);
       if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
@@ -276,8 +279,7 @@ function messageKey(id, pairId, route) {
 // A failed record written by this version names its reason; one that proves nothing was delivered
 // may be attempted again under the same ID (FB03). Older failed records carry no reason and stay final.
 export function retryableFailure(record) {
-  return record.status === 'failed' && record.retry !== 'new_id' && record.reason !== 'queued_message_too_long' &&
-    typeof record.reason === 'string' && Object.hasOwn(REASONS, record.reason) && REASONS[record.reason].delivered === false;
+  return record.status === 'failed' && isRetryableFailedOutcome(record.reason, record.retry);
 }
 
 function validRecord(key, record) {
@@ -375,7 +377,10 @@ export function recordMessage(session, { id = crypto.randomUUID(), pairId, direc
       const existing = state.messages[key];
       matchExisting(existing, input);
       if ((reconcileOnly || retryFailed) && expectedAttempt !== undefined && existing.attemptId !== expectedAttempt) {
-        return { result: { message: existing, created: false }, changed: false };
+        const message = interruptedSend(existing)
+          ? { ...existing, status: 'uncertain', error: 'The sending process ended or did not record an outcome; delivery is uncertain.' }
+          : existing;
+        return { result: { message, created: false }, changed: false };
       }
       if (interruptedSend(existing)) {
         existing.status = 'uncertain';

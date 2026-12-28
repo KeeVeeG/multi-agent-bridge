@@ -101,6 +101,7 @@ export function claudeModReceiver({ resolve, open, forward }) {
       return {};
     }
     if (claimAction) {
+      current.inbox.renew?.();
       if (current.claim?.id !== args.id) {
         // A released claim returns with the same ID, so only an unclaimed ID can repeat a finished call.
         if (current.last?.id === args.id && current.last.action === args.action && current.last.accepted === args.accepted) return {};

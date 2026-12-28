@@ -999,20 +999,30 @@ test('readDiagnosticEvents skips malformed/oversized lines, re-sanitizes, caps r
     detail: 'line_padding_for_read_cap_test',
   })}\n`;
   const repeatCount = Math.ceil((MAX_READ_SEGMENT_BYTES + 80_000) / Buffer.byteLength(sampleLine, 'utf8'));
-  const sentinelLine = `${JSON.stringify({
+  const headSentinelLine = `${JSON.stringify({
+    v: 1,
+    ts: '2026-12-11T17:50:00.000Z',
+    pid: 1,
+    comp: 'mcp',
+    lvl: 'error',
+    op: 'send',
+    detail: 'beyond_cap_head_sentinel',
+  })}\n`;
+  const tailSentinelLine = `${JSON.stringify({
     v: 1,
     ts: '2026-12-11T17:59:59.000Z',
     pid: 1,
     comp: 'mcp',
     lvl: 'error',
     op: 'send',
-    detail: 'beyond_cap_sentinel',
+    detail: 'beyond_cap_tail_sentinel',
   })}\n`;
-  fs.writeFileSync(path.join(bigDiagDir, 'bridge-20261211-00.jsonl'), sampleLine.repeat(repeatCount) + sentinelLine);
+  fs.writeFileSync(path.join(bigDiagDir, 'bridge-20261211-00.jsonl'), headSentinelLine + sampleLine.repeat(repeatCount) + tailSentinelLine);
 
   const bounded = readDiagnosticEvents({ stateDir: bigStateDir, limit: 10_000, now });
   assert.ok(bounded.length > 100);
-  assert.ok(!bounded.some(ev => ev.detail === 'beyond_cap_sentinel'), 'reader must stop at 544 KiB per file');
+  assert.ok(!bounded.some(ev => ev.detail === 'beyond_cap_head_sentinel'), 'tail reader must cap per-file read to last 544 KiB');
+  assert.ok(bounded.some(ev => ev.detail === 'beyond_cap_tail_sentinel'), 'tail reader must preserve newest events at EOF');
 });
 
 test('readRecentDoctorDiagnostics filters window, excludes bridge_doctor, includes error/warn/slow, and strips pid/host_pid/refs/v', t => {
@@ -1331,26 +1341,41 @@ test('slowCallMs: Infinity suppresses slow-call flushes for long-poll tools and 
   assert.equal(recent.some(ev => ev.op === 'send' && ev.ms === 2500), true);
 });
 
-test('R2-C4-P2#10b: diagnostics delegates unsafe NODE_DEBUG check solely to hasUnsafeNodeDebug with last-key-wins overrides', t => {
+test('R2-C4-P2#10b: diagnostics delegates unsafe NODE_DEBUG check solely to hasUnsafeNodeDebug with platform-appropriate case rules', t => {
   const stateDir = makeTempDir(t);
 
-  // Last-key-wins clearing earlier uppercase NODE_DEBUG must allow diagnostic logging!
-  diagEvent(
-    { comp: 'mcp', lvl: 'error', op: 'send', ok: false, detail: 'last_key_cleared' },
-    { stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug', NODE_DEBUG: 'http', node_debug: '' } },
-  );
-  const events = readDiagnosticEvents({ stateDir });
-  assert.equal(events.length, 1);
-  assert.equal(events[0].detail, 'last_key_cleared');
+  if (process.platform === 'win32') {
+    // On Windows, last-key-wins clearing earlier uppercase NODE_DEBUG allows diagnostic logging,
+    // and lowercase unsafe keys suppress logging.
+    diagEvent(
+      { comp: 'mcp', lvl: 'error', op: 'send', ok: false, detail: 'last_key_cleared' },
+      { stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug', NODE_DEBUG: 'http', node_debug: '' } },
+    );
+    const events = readDiagnosticEvents({ stateDir });
+    assert.equal(events.length, 1);
+    assert.equal(events[0].detail, 'last_key_cleared');
 
-  // Lowercase unsafe key or later unsafe key must suppress logging.
-  diagEvent(
-    { comp: 'mcp', lvl: 'error', op: 'send', ok: false, detail: 'suppressed_lower' },
-    { stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug', node_debug: 'http*' } },
-  );
-  diagEvent(
-    { comp: 'mcp', lvl: 'error', op: 'send', ok: false, detail: 'suppressed_last' },
-    { stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug', node_debug: '', NODE_DEBUG: 'tls' } },
-  );
-  assert.equal(readDiagnosticEvents({ stateDir }).length, 1);
+    diagEvent(
+      { comp: 'mcp', lvl: 'error', op: 'send', ok: false, detail: 'suppressed_lower' },
+      { stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug', node_debug: 'http*' } },
+    );
+    diagEvent(
+      { comp: 'mcp', lvl: 'error', op: 'send', ok: false, detail: 'suppressed_last' },
+      { stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug', node_debug: '', NODE_DEBUG: 'tls' } },
+    );
+    assert.equal(readDiagnosticEvents({ stateDir }).length, 1);
+  } else {
+    // On case-sensitive POSIX, lowercase node_debug cannot shadow active uppercase NODE_DEBUG.
+    diagEvent(
+      { comp: 'mcp', lvl: 'error', op: 'send', ok: false, detail: 'suppressed_posix_upper' },
+      { stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug', NODE_DEBUG: 'http', node_debug: '' } },
+    );
+    assert.equal(readDiagnosticEvents({ stateDir }).length, 0);
+
+    diagEvent(
+      { comp: 'mcp', lvl: 'error', op: 'send', ok: false, detail: 'allowed_posix_lower_only' },
+      { stateDir, env: { MULTI_AGENT_BRIDGE_LOG: 'debug', node_debug: 'http*' } },
+    );
+    assert.equal(readDiagnosticEvents({ stateDir }).length, 1);
+  }
 });

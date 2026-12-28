@@ -256,6 +256,13 @@ export async function deliver({ route, messageId, message, who, context, config,
     signal,
     antigravity: config.antigravity,
   }));
+  if (resolved.target?.isSubagent) {
+    throw failure(
+      'Cannot message an Antigravity subagent conversation; address its main conversation instead.',
+      'target_unavailable',
+      { deliveryUnknown: false },
+    );
+  }
   return commit(async () => {
     beforeWrite(signal);
     const sent = await sendToAntigravity({
@@ -342,7 +349,7 @@ export async function doctor(context, config, state = {}) {
     } else if (isExitedHost) {
       next_action = 'The previously registered Antigravity bridge host exited (Antigravity or its Language Server may have restarted). Relaunch node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs as a background daemon from a current Antigravity chat shell, or in Antigravity App ensure multi-agent-bridge-host is enabled under "sidecars" in ~/.gemini/config/config.json and restart.';
     } else {
-      next_action = 'Start the Antigravity bridge host so Claude Code and Codex can list and message Antigravity conversations: in Antigravity App, enable "sidecars": { "multi-agent-bridge-host": { "enabled": true } } in ~/.gemini/config/config.json and restart; in Antigravity IDE, App, or CLI, start node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs as a background daemon from an Antigravity chat shell (outbound sends from Antigravity to Claude Code and Codex still work via hooks without a host).';
+      next_action = 'Start the Antigravity bridge host so Claude Code, Codex, and OpenCode can list and message Antigravity conversations: in Antigravity App, enable "sidecars": { "multi-agent-bridge-host": { "enabled": true } } in ~/.gemini/config/config.json and restart; in Antigravity IDE, App, or CLI, start node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs as a background daemon from an Antigravity chat shell (outbound sends from Antigravity to Claude Code, Codex, and OpenCode still work via hooks without a host).';
     }
     diagnosis = { reason: hostReason, next_action };
   } else if (!probe.binaryAvailable) {

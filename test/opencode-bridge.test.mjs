@@ -9,6 +9,7 @@ import test from 'node:test';
 import { executeBridgeTool } from '../lib/bridge-service.mjs';
 import { canonicalClaudeSocket } from '../lib/providers/claude/sessions.mjs';
 import { publishCodexHost } from '../lib/providers/codex/host.mjs';
+import { findOpenCodeBinary, resolveOpenCodeConfigDir } from '../lib/providers/opencode/binary.mjs';
 import { OPENCODE_META_KEY, STANDALONE_REPLY_HINT } from '../lib/providers/opencode/caller.mjs';
 import { deterministicPromptId, listOpenCodeSessions } from '../lib/providers/opencode/client.mjs';
 import { opencodeProvider } from '../lib/providers/opencode/index.mjs';
@@ -158,7 +159,10 @@ async function setupCodexFixture(t, cwd, threadId = 'codex-task-1') {
 async function createInMemoryMcp(t, { env = {}, clientInfo = { name: 'opencode', version: '2.5.0' }, executor } = {}) {
   const input = new PassThrough();
   const output = new PassThrough();
-  const done = runMcpServer({ input, output, env, ...(executor ? { executor } : {}) });
+  const hasStateDir = Object.keys(env).some(key => key.toUpperCase() === 'MULTI_AGENT_BRIDGE_STATE_DIR');
+  const hasLog = Object.keys(env).some(key => key.toUpperCase() === 'MULTI_AGENT_BRIDGE_LOG');
+  const serverEnv = !hasStateDir && !hasLog ? { MULTI_AGENT_BRIDGE_LOG: 'off', ...env } : env;
+  const done = runMcpServer({ input, output, env: serverEnv, ...(executor ? { executor } : {}) });
   const pending = new Map();
   let buf = '';
   output.setEncoding('utf8');
@@ -968,4 +972,149 @@ test('R5-P1-2: list_conversations({ app: "opencode" }) aggregates multi-channel 
   // Direct listOpenCodeSessions with paginate: false never returns or leaks a cursor.
   const unpaginated = await listOpenCodeSessions({ env: {}, opencode: memOpencode, paginate: false });
   assert.equal(unpaginated.nextCursor, null);
+});
+
+test('R7#9: resolveOpenCodeConfigDir rejects unsafe XDG_CONFIG_HOME values and findOpenCodeBinary supports Windows MSIX App Execution Aliases', t => {
+  // 1. Whitespace-only, control chars, UNC, and ${...} in XDG_CONFIG_HOME fall back to ~/.config/opencode.
+  for (const [platform, homeEnv, expectedFallback, badValues] of [
+    ['win32', { USERPROFILE: 'C:\\Users\\alice' }, 'C:\\Users\\alice\\.config\\opencode', [
+      '   \t  ',
+      'C:\\cfg\nline',
+      'C:\\cfg\rline',
+      'C:\\cfg\0null',
+      '\\\\evil\\share\\cfg',
+      '//evil/share/cfg',
+      'C:\\Users\\${SECRET}\\cfg',
+    ]],
+    ['darwin', { HOME: '/Users/alice' }, '/Users/alice/.config/opencode', [
+      '   \t  ',
+      '/tmp/cfg\nline',
+      '/tmp/cfg\rline',
+      '/tmp/cfg\0null',
+      '//evil/share/cfg',
+      '\\\\evil\\share\\cfg',
+      '/tmp/${SECRET}/cfg',
+    ]],
+  ]) {
+    for (const bad of badValues) {
+      assert.equal(
+        resolveOpenCodeConfigDir({ ...homeEnv, XDG_CONFIG_HOME: bad }, { platform }),
+        expectedFallback,
+        `${platform}: unsafe XDG_CONFIG_HOME ${JSON.stringify(bad)} must fall back`,
+      );
+    }
+  }
+  assert.equal(
+    resolveOpenCodeConfigDir({ USERPROFILE: 'C:\\Users\\alice', XDG_CONFIG_HOME: '  C:\\Users\\alice\\xdg  ' }, { platform: 'win32' }),
+    'C:\\Users\\alice\\xdg\\opencode',
+  );
+  assert.equal(
+    resolveOpenCodeConfigDir({ HOME: '/Users/alice', XDG_CONFIG_HOME: '/Users/alice/.xdg' }, { platform: 'darwin' }),
+    '/Users/alice/.xdg/opencode',
+  );
+
+  // 2. Windows MSIX App Execution Alias fallback: EACCES on statSync for .exe falls back to lstatSync symlink + !isDirectory + accessSync(F_OK).
+  const aliasDir = 'C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps';
+  const aliasExe = `${aliasDir}\\opencode.exe`;
+  const aliasCmd = `${aliasDir}\\opencode.cmd`;
+  let statMode = 'msix_alias';
+  const origStat = fs.statSync;
+  const origLstat = fs.lstatSync;
+  const origAccess = fs.accessSync;
+  const statMock = t.mock.method(fs, 'statSync', (candidate, ...rest) => {
+    if (candidate === aliasExe || candidate === aliasCmd) {
+      throw Object.assign(new Error('MSIX alias EACCES'), { code: 'EACCES' });
+    }
+    return origStat.call(fs, candidate, ...rest);
+  });
+  const lstatMock = t.mock.method(fs, 'lstatSync', (candidate, ...rest) => {
+    if (candidate === aliasExe || candidate === aliasCmd) {
+      if (statMode === 'msix_alias') return { isSymbolicLink: () => true, isDirectory: () => false };
+      if (statMode === 'regular_file') return { isSymbolicLink: () => false, isDirectory: () => false };
+      if (statMode === 'dir_symlink') return { isSymbolicLink: () => true, isDirectory: () => true };
+    }
+    return origLstat.call(fs, candidate, ...rest);
+  });
+  const accessMock = t.mock.method(fs, 'accessSync', (candidate, mode) => {
+    if (candidate === aliasExe || candidate === aliasCmd) {
+      assert.equal(mode, fs.constants.F_OK);
+      if (statMode === 'access_fail') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return undefined;
+    }
+    return origAccess.call(fs, candidate, mode);
+  });
+  try {
+    const winEnv = { PATH: aliasDir, USERPROFILE: '', APPDATA: '', LOCALAPPDATA: '' };
+    assert.equal(findOpenCodeBinary(winEnv, { platform: 'win32' }), aliasExe);
+
+    // Non-.exe (.cmd) must not use MSIX alias fallback.
+    assert.equal(findOpenCodeBinary({ MULTI_AGENT_BRIDGE_OPENCODE_BIN: aliasCmd, PATH: '', USERPROFILE: '', APPDATA: '', LOCALAPPDATA: '' }, { platform: 'win32' }), null);
+
+    // Regular unreadable .exe (not a symlink) must fail closed.
+    statMode = 'regular_file';
+    assert.equal(findOpenCodeBinary(winEnv, { platform: 'win32' }), null);
+
+    // Directory symlink named opencode.exe must fail closed.
+    statMode = 'dir_symlink';
+    assert.equal(findOpenCodeBinary(winEnv, { platform: 'win32' }), null);
+
+    // accessSync(F_OK) failure must fail closed.
+    statMode = 'access_fail';
+    assert.equal(findOpenCodeBinary(winEnv, { platform: 'win32' }), null);
+  } finally {
+    statMock.mock.restore();
+    lstatMock.mock.restore();
+    accessMock.mock.restore();
+  }
+});
+
+test('R7#10: opencodeProvider.deliver uses normalized platform when config.platform is omitted', async () => {
+  const sent = [];
+  const makeOpencode = () => ({
+    async get({ sessionId }) {
+      return { session: { id: sessionId }, isChild: false, isArchived: false };
+    },
+    async send(payload) {
+      sent.push(payload);
+      return { status: 'queued', queue_id: payload.id, acknowledged: true };
+    },
+  });
+  const route = { from: { kind: 'codex', id: 'cx-term-1' }, to: { kind: 'opencode', id: 'ses_plat_1' } };
+  const who = { kind: 'codex', transport: 'terminal' };
+
+  // Omitted config.platform falls back to normalized process.platform.
+  await opencodeProvider.deliver({
+    route,
+    messageId: 'msg-plat-default',
+    message: 'Platform check',
+    who,
+    context: {},
+    config: { env: {}, opencode: makeOpencode() },
+  });
+  if (process.platform === 'win32') {
+    assert.match(sent[0].text, /Return transport to the sender’s Codex terminal not verified\./);
+  } else if (process.platform === 'darwin') {
+    assert.match(sent[0].text, /Return route to the sender’s host not verified\./);
+  }
+
+  // Explicit config.platform overrides still work for both darwin and win32.
+  await opencodeProvider.deliver({
+    route,
+    messageId: 'msg-plat-darwin',
+    message: 'Darwin check',
+    who,
+    context: {},
+    config: { env: {}, platform: 'darwin', opencode: makeOpencode() },
+  });
+  assert.match(sent[1].text, /Return route to the sender’s host not verified\./);
+
+  await opencodeProvider.deliver({
+    route,
+    messageId: 'msg-plat-win32',
+    message: 'Win32 check',
+    who,
+    context: {},
+    config: { env: {}, platform: 'win32', opencode: makeOpencode() },
+  });
+  assert.match(sent[2].text, /Return transport to the sender’s Codex terminal not verified\./);
 });

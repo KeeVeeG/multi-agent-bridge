@@ -170,8 +170,18 @@ class SshRpc {
       }
       if (!length) return;
       const { length: size, offset: header } = length;
-      // SSH rejects a bad control header immediately, without waiting for its payload.
-      if (opcode >= 8 && (!fin || size > 125)) throw failure('Invalid Codex SSH WebSocket frame length.', 'protocol_incompatible');
+      // SSH rejects invalid frame headers immediately, without waiting for their payload.
+      if (opcode >= 8) {
+        if (!fin || size > 125 || (opcode === 8 && size === 1)) throw failure('Invalid Codex SSH WebSocket frame length.', 'protocol_incompatible');
+        if (opcode !== 8 && opcode !== 9 && opcode !== 10) throw failure('Unsupported Codex SSH WebSocket frame.', 'protocol_incompatible');
+      } else {
+        if (opcode === 1) {
+          if (this.fragmenting) throw failure('Invalid Codex SSH fragmented message.', 'protocol_incompatible');
+        } else if (opcode !== 0 || !this.fragmenting) {
+          throw failure('Unsupported Codex SSH WebSocket frame.', 'protocol_incompatible');
+        }
+        if (this.fragmentBytes + size > MAX_MESSAGE) throw failure('Codex SSH fragmented response exceeds the transport limit.', 'protocol_incompatible');
+      }
       if (this.pending.length < header + size) return;
       const payload = this.pending.subarray(header, header + size);
       this.pending = this.pending.subarray(header + size);
@@ -179,11 +189,9 @@ class SshRpc {
       if (opcode === 9) { this.child.stdin.write(clientFrame(payload, 10)); continue; }
       if (opcode === 10) continue;
       if (opcode === 1) {
-        if (this.fragmenting) throw failure('Invalid Codex SSH fragmented message.', 'protocol_incompatible');
         this.fragments = []; this.fragmentBytes = 0; this.fragmenting = true;
-      } else if (opcode !== 0 || !this.fragmenting) throw failure('Unsupported Codex SSH WebSocket frame.', 'protocol_incompatible');
+      }
       this.fragmentBytes += size;
-      if (this.fragmentBytes > MAX_MESSAGE) throw failure('Codex SSH fragmented response exceeds the transport limit.', 'protocol_incompatible');
       if (!fin) this.fragments.push(Buffer.from(payload));
       if (fin) {
         let value;

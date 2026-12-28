@@ -1238,8 +1238,10 @@ export async function requestBounded(url, {
       });
 
       req.on('error', error => {
+        if (settled) return;
         if (signal?.aborted) return finish(stopError(signal));
         const errCode = typeof error?.code === 'string' ? error.code : undefined;
+        if (activeRes && (errCode === 'EPIPE' || errCode === 'ECONNRESET')) return;
         if (errCode === 'OPENCODE_NON_LOOPBACK') {
           span.annotate({ wrote: false, err_code: 'OPENCODE_NON_LOOPBACK', detail: 'opencode_non_loopback' });
           return finish(error);

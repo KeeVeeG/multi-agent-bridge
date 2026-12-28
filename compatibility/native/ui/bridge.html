@@ -206,7 +206,7 @@
     }),
   });
   const state = { chats: new Map(), providers: new Map([['claude', LEGACY_CLAUDE_PROVIDER]]), defaultApp: 'claude', providerFilter: 'all',
-    catalogCursor: null, pendingCursorApps: null, catalogWarnings: [], catalogSignature: '', catalogLoading: false, ownerCopy: true,
+    catalogCursor: null, pendingCursorApps: null, catalogWarnings: [], catalogAppendError: '', catalogSignature: '', catalogLoading: false, seenFullCatalog: false, ownerCopy: true,
     selected: null, tab: 'contacted', query: '', owner: null, ready: false, ownerChanged: false, stopped: false, connectionError: '',
     drafts: new Map(), revisions: new Map(), histories: new Map(), sends: new Map(), refusals: new Map(), outbox: new Map(),
     contacted: new Set(), noticeRetries: new Set(), refreshing: false, refreshQueued: false };
@@ -216,7 +216,6 @@
   let initializeId = null;
   let initialLoad = false;
   let catalogGeneration = 0;
-  let initialPanelResult = null;
   let poll = null;
   // The Enter action Codex applies, taken only from the host (K03: config.toml can differ from it).
   // Unknown means the safe mode: Enter adds a line and Ctrl/⌘+Enter sends.
@@ -300,12 +299,33 @@
     const stack = [...nodes];
     while (stack.length) { const node = stack.shift(); if (node?.dataset?.control === control) { if (document.activeElement !== node) node.focus({ preventScroll: true }); return; } stack.push(...(node?.children || [])); }
   }
+  const appliedThemeVars = new Set();
   function theme(context) {
     if (!object(context)) return;
-    if (context.theme === 'dark' || context.theme === 'light') document.documentElement.dataset.theme = context.theme;
-    const variables = context.styles?.variables;
-    if (object(variables)) for (const [name, value] of Object.entries(variables)) {
-      if (/^--[a-zA-Z0-9_-]+$/.test(name) && typeof value === 'string') document.documentElement.style.setProperty(name, value);
+    const prevTheme = document.documentElement.dataset.theme || 'dark';
+    const nextTheme = context.theme === 'dark' || context.theme === 'light' ? context.theme : null;
+    const themeChanged = Boolean(nextTheme && nextTheme !== prevTheme);
+    if (nextTheme) document.documentElement.dataset.theme = nextTheme;
+    const variables = object(context.styles?.variables) ? context.styles.variables : null;
+    const rootStyle = document.documentElement.style;
+    if (themeChanged) {
+      for (const name of [...appliedThemeVars]) {
+        if (!name.startsWith('--color-')) continue;
+        if (!variables || !Object.hasOwn(variables, name) || typeof variables[name] !== 'string' || !variables[name]) {
+          rootStyle.removeProperty(name);
+          appliedThemeVars.delete(name);
+        }
+      }
+    }
+    if (variables) for (const [name, value] of Object.entries(variables)) {
+      if (!/^--[a-zA-Z0-9_-]+$/.test(name) || name.startsWith('--fallback-')) continue;
+      if (value === null || value === '') {
+        rootStyle.removeProperty(name);
+        appliedThemeVars.delete(name);
+      } else if (typeof value === 'string') {
+        rootStyle.setProperty(name, value);
+        appliedThemeVars.add(name);
+      }
     }
   }
   function hostComposer(context) {
@@ -336,8 +356,7 @@
   }
   function notify(method, params) { window.parent.postMessage({ jsonrpc: '2.0', method, params }, targetOrigin()); }
   function waitForInitialPanel() {
-    if (initialPanelResult) return Promise.resolve(initialPanelResult);
-    if (state.stopped) return Promise.resolve(null);
+    if (state.stopped || state.ownerChanged) return Promise.resolve(null);
     return new Promise(resolve => {
       const timer = setTimeout(() => {
         const index = initialPanelWaiters.findIndex(waiter => waiter.resolve === resolve);
@@ -348,9 +367,8 @@
     });
   }
   function receiveInitialPanel(result) {
-    if (!initialPanelResult) initialPanelResult = result;
     while (initialPanelWaiters.length) {
-      const waiter = initialPanelWaiters.shift(); clearTimeout(waiter.timer); waiter.resolve(initialPanelResult);
+      const waiter = initialPanelWaiters.shift(); clearTimeout(waiter.timer); waiter.resolve(result);
     }
   }
   // A tool error carries the bridge outcome (C1) in _meta or a second text block; a 1.0 server sends none.
@@ -382,9 +400,7 @@
     if (demo) return { data: await demoCall(name, args), meta: {} };
     try { return toolResult(await rpc('tools/call', { name, arguments: args })); }
     catch (error) {
-      if (error.outcome?.reason === 'caller_changed' && !state.stopped) {
-        freezeOwner(); showConnectionError(ownerChangedMessage);
-      }
+      if (error.outcome?.reason === 'caller_changed' && !state.stopped) freezeOwner();
       throw error;
     }
   }
@@ -401,7 +417,7 @@
     if (!hasId || !(Object.hasOwn(message, 'result') || Object.hasOwn(message, 'error')) || !rpcPending.has(message.id)) return;
     const pending = rpcPending.get(message.id);
     if (hostOrigin === null) {
-      if (message.id !== initializeId || typeof event.origin !== 'string') return;
+      if (message.id !== initializeId || typeof event.origin !== 'string' || !event.origin) return;
       if (!message.error) {
         if (!object(message.result) || message.result.protocolVersion !== '2026-01-26') {
           clearTimeout(pending.timer); rpcPending.delete(message.id);
@@ -427,21 +443,35 @@
   function hostNotification(message) {
     if (message.method === 'ui/notifications/host-context-changed') { theme(message.params); hostComposer(message.params); renderComposer(); return; }
     if (message.method !== 'ui/notifications/tool-result') return;
-    if (state.stopped) return;
+    if (state.stopped || state.ownerChanged) return;
     try {
       const result = toolResult(message.params);
       if (!Array.isArray(result.data.sessions) || result.data.application !== 'codex') return;
       // Another launcher can arrive while the first one is still loading catalog pages.
       acceptLauncher(result.data);
-      if (!initialLoad && !initialPanelResult) receiveInitialPanel(result);
-      else if (initialLoad) {
+      if (initialPanelWaiters.length > 0) receiveInitialPanel(result);
+      else {
         catalogGeneration++;
         const loading = state.catalogLoading;
         state.catalogLoading = false;
-        applyCatalog([catalogOf(result)], null, 'poll');
+        const page = catalogOf(result);
+        if (!page.full && (state.seenFullCatalog || page.sessions.every(chat => chat?.live === true))) {
+          loadCatalog().catch(error => {
+            if (!state.stopped && !state.ownerChanged && !state.ready) showConnectionError(error.message);
+          });
+        } else if (!state.ready && page.full && page.cursor) {
+          loadCatalog({ initial: result }).catch(error => {
+            if (!state.stopped && !state.ownerChanged) showConnectionError(error.message);
+          });
+        } else {
+          applyCatalog([page], null, 'poll');
+        }
         if (loading) renderChats();
       }
-    } catch (error) { showConnectionError(error.message); }
+    } catch (error) {
+      if (error.outcome?.reason === 'caller_changed') freezeOwner();
+      else if (!state.stopped && !state.ownerChanged) showConnectionError(error.message);
+    }
   }
   function stopPanel() {
     state.stopped = true;
@@ -476,6 +506,7 @@
   // pages continue the archived-conversation scan. The model sees only live sessions (PR02).
   function catalogOf({ data, meta }) {
     const full = object(meta?.[CATALOG]) && Array.isArray(meta[CATALOG].sessions) ? meta[CATALOG] : null;
+    if (full) state.seenFullCatalog = true;
     const rawDefault = string(full?.default_app) || string(data.default_app);
     if (APP_ID.test(rawDefault)) state.defaultApp = rawDefault;
     const rawProviders = Array.isArray(full?.providers) ? full.providers : Array.isArray(data.providers) ? data.providers : null;
@@ -483,7 +514,25 @@
       const nextProviders = new Map();
       for (const item of rawProviders) {
         const normalized = normalizeProvider(item);
-        if (normalized) nextProviders.set(normalized.id, normalized);
+        if (!normalized) continue;
+        if (!full) {
+          const existing = state.providers.get(normalized.id);
+          if (existing) {
+            if (!object(item.entrypoint_labels)) {
+              normalized.entrypoint_labels = Object.assign(Object.create(null), existing.entrypoint_labels);
+            }
+            if (!object(item.reason_overrides)) {
+              normalized.reason_overrides = Object.assign(Object.create(null), existing.reason_overrides);
+            }
+            if (!string(item.handoff_tooltip).trim()) {
+              normalized.handoff_tooltip = existing.handoff_tooltip;
+            }
+            if (!Object.hasOwn(item, 'paginates_live')) {
+              normalized.paginates_live = existing.paginates_live;
+            }
+          }
+        }
+        nextProviders.set(normalized.id, normalized);
       }
       if (nextProviders.size) {
         state.providers = nextProviders;
@@ -494,7 +543,11 @@
       state.ownerCopy = false;
       $('copy-disclosure').textContent = 'Only the selected conversation receives this message. The Codex host cannot be verified for a copy.';
     }
-    const order = full?.history_order === 'commit' ? 'commit' : undefined;
+    const order = full?.history_order === 'commit'
+      ? 'commit'
+      : (!full && state.seenFullCatalog && state.historyOrder === 'commit')
+        ? 'commit'
+        : undefined;
     if (order !== state.historyOrder) {
       state.historyOrder = order;
       for (const cache of state.histories.values()) restartBoundary(cache);
@@ -529,7 +582,13 @@
   const storedChatKey = id => id.includes('\0') ? id : chatKey(state.defaultApp, id);
   function freezeOwner() {
     if (!state.ownerChanged) saveFrozenDrafts();
-    state.ownerChanged = true; state.ready = false; renderChats(); renderComposer(); renderAlert(); if (state.selected) renderTimeline({ preserve: true });
+    state.ownerChanged = true; state.ready = false;
+    while (initialPanelWaiters.length) {
+      const waiter = initialPanelWaiters.shift(); clearTimeout(waiter.timer); waiter.resolve(null);
+    }
+    if (!state.stopped) showConnectionError(ownerChangedMessage);
+    else renderChats();
+    renderComposer(); renderAlert(); if (state.selected) renderTimeline({ preserve: true });
   }
   function acceptLauncher(data) {
     if (data.application !== 'codex' || !string(data.owner_thread_id).trim() || !Array.isArray(data.sessions)) {
@@ -590,17 +649,50 @@
     } catch { /* leave unconsumed entries available on reopen */ }
   }
   function saveFrozenDrafts() {
-    try { window.sessionStorage.setItem(draftKey(), JSON.stringify({ drafts: [...state.drafts].filter(([, text]) => text), pending: [...state.sends].filter(([, p]) => p.phase !== 'failed') })); } catch { /* leave read-only text selectable */ }
+    if (!state.owner) return;
+    const localDrafts = [...state.drafts].filter(([, text]) => text);
+    const localPending = [...state.sends].filter(([, p]) => p.phase !== 'failed');
+    if (!localDrafts.length && !localPending.length) return;
+    try {
+      const storeKey = draftKey();
+      const mergedDrafts = new Map();
+      const mergedPending = new Map();
+      let saved = null;
+      try { saved = JSON.parse(window.sessionStorage.getItem(storeKey)); } catch { saved = null; }
+      if (Array.isArray(saved?.drafts)) {
+        for (const entry of saved.drafts) {
+          if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string' && entry[1]) {
+            mergedDrafts.set(storedChatKey(entry[0]), entry[1]);
+          }
+        }
+      }
+      if (Array.isArray(saved?.pending)) {
+        for (const entry of saved.pending) {
+          if (Array.isArray(entry) && typeof entry[0] === 'string' && object(entry[1]) && typeof entry[1].id === 'string' && typeof entry[1].message === 'string') {
+            mergedPending.set(storedChatKey(entry[0]), entry[1]);
+          }
+        }
+      }
+      for (const [k, text] of localDrafts) mergedDrafts.set(storedChatKey(k), text);
+      for (const [k, p] of localPending) mergedPending.set(storedChatKey(k), p);
+      window.sessionStorage.setItem(storeKey, JSON.stringify({ drafts: [...mergedDrafts], pending: [...mergedPending] }));
+    } catch { /* leave read-only text selectable */ }
   }
   function settleFrozenSend(key, pending, delivered) {
+    if (!state.owner) return;
     // Another panel may already have consumed or replaced the snapshot.
     try {
       const storeKey = draftKey(), saved = JSON.parse(window.sessionStorage.getItem(storeKey));
-      const index = saved?.pending?.findIndex(([id, p]) => id === key && p.id === pending.id && p.message === pending.message && p.phase === 'sending');
+      if (!Array.isArray(saved?.pending)) return;
+      const index = saved.pending.findIndex(([id, p]) => storedChatKey(id) === key && p?.id === pending.id && p?.message === pending.message && p?.phase === 'sending');
       if (!(index >= 0)) return;
       saved.pending.splice(index, 1);
-      if (delivered && !state.drafts.get(key)) saved.drafts = saved.drafts.filter(([id, text]) => id !== key || text !== pending.message);
-      window.sessionStorage.setItem(storeKey, JSON.stringify(saved));
+      const drafts = Array.isArray(saved.drafts) ? saved.drafts : [];
+      saved.drafts = delivered && !state.drafts.get(key)
+        ? drafts.filter(([id, text]) => storedChatKey(id) !== key || text !== pending.message)
+        : drafts;
+      if (saved.drafts.length || saved.pending.length) window.sessionStorage.setItem(storeKey, JSON.stringify(saved));
+      else window.sessionStorage.removeItem(storeKey);
     } catch { /* leave the original snapshot in inspection mode */ }
   }
   const keepChat = key => key === state.selected || Boolean(state.drafts.get(key)) || state.sends.has(key);
@@ -627,21 +719,29 @@
       if (!complete || keepChat(key)) next.set(key, chat.live && !preserveLive ? { ...chat, live: false } : chat);
     }
     const liveChanged = next.get(state.selected)?.live !== state.chats.get(state.selected)?.live;
+    const nextReady = !state.ownerChanged && !state.stopped;
+    const readyChanged = nextReady !== state.ready;
     state.chats = next;
     if (mode !== 'poll') {
       state.catalogCursor = cursor;
       state.pendingCursorApps = pagePendingApps;
     }
-    if (mode !== 'append') state.catalogWarnings = [...warnings];
-    state.ready = !state.ownerChanged && !state.stopped; showConnectionError('');
+    if (mode === 'append') {
+      state.catalogWarnings = [...new Set([...state.catalogWarnings, ...warnings])];
+      state.catalogAppendError = '';
+    } else {
+      state.catalogWarnings = [...warnings];
+      if (mode === 'replace') state.catalogAppendError = '';
+    }
+    state.ready = nextReady; showConnectionError('');
     $('connection-label').textContent = demo ? 'Demo' : 'Desktop connected';
     const providerSig = [...state.providers.values()].map(p => [p.id, p.display_name, p.short_name, p.direction, p.accent, p.paginates_live].join('\u0001')).join('|');
     const signature = providerSig + '\n' + [...state.chats.values()].map(chat => [chat.app, chat.session_id, chat.live, chat.status, chat.title, chat.cwd, chat.project_id, chat.entrypoint, chat.last_activity_at, chat.last_contact_at].join('\u0001')).join('\n')
-      + `\n${state.catalogCursor}\n${(state.pendingCursorApps ?? []).join(',')}\n${state.catalogWarnings.join('\n')}`;
-    if (signature === state.catalogSignature) return;
+      + `\n${state.catalogCursor}\n${(state.pendingCursorApps ?? []).join(',')}\n${state.catalogWarnings.join('\n')}\n${state.catalogAppendError}`;
+    if (signature === state.catalogSignature && !readyChanged) return;
     state.catalogSignature = signature;
     renderChats(); renderConversation({ timeline: false });
-    if (liveChanged) renderTimeline({ preserve: true });
+    if (liveChanged || readyChanged) renderTimeline({ preserve: true });
   }
   async function catalogPages(cursor, generation) {
     const pages = [];
@@ -659,7 +759,7 @@
     if (append && (!state.catalogCursor || state.catalogLoading || !state.ready || state.stopped || state.ownerChanged)) return;
     const generation = ++catalogGeneration;
     state.catalogLoading = true;
-    if (append) renderChats();
+    if (append) { state.catalogAppendError = ''; renderChats(); }
     else $('catalog-more').disabled = true;
     try {
       if (append) {
@@ -686,11 +786,11 @@
     } catch (error) {
       if (generation !== catalogGeneration) return;
       if (!append) throw error;
-      if (!state.stopped && !state.ownerChanged) state.catalogWarnings = [error.message];
+      if (!state.stopped && !state.ownerChanged) state.catalogAppendError = string(error.message);
     } finally {
       if (generation === catalogGeneration) {
         state.catalogLoading = false;
-        if (state.catalogCursor) renderChats();
+        if (append || state.catalogCursor || state.catalogAppendError) renderChats();
       }
     }
   }
@@ -816,9 +916,10 @@
     }
     $('chat-list').replaceChildren(...nodes);
     const more = Boolean(state.catalogCursor);
-    $('list-foot').hidden = !more && !state.catalogWarnings.length;
     const moreNote = hasPaginatedLivePending ? 'More conversations are not listed yet.' : 'Older archived conversations are not listed yet.';
-    $('list-note').textContent = [...state.catalogWarnings, ...(more ? [moreNote] : [])].join(' ');
+    const notes = [...new Set([...state.catalogWarnings, ...(state.catalogAppendError ? [state.catalogAppendError] : []), ...(more ? [moreNote] : [])])];
+    $('list-foot').hidden = !more && !notes.length;
+    $('list-note').textContent = notes.join(' ');
     $('catalog-more').hidden = !more; $('catalog-more').disabled = state.catalogLoading || !state.ready || state.stopped || state.ownerChanged;
     $('catalog-more').textContent = hasPaginatedLivePending
       ? (state.catalogLoading ? 'Loading…' : 'Load more conversations')
@@ -962,7 +1063,7 @@
     const key = state.selected, chat = state.chats.get(key), cache = state.histories.get(key);
     if (!chat || !cache?.cursor || cache.olderLoading || !state.ready || state.stopped || state.ownerChanged) return;
     const p = providerFor(chat.app);
-    const cursor = cache.cursor; const generation = cache.generation; const height = $('timeline').scrollHeight;
+    const cursor = cache.cursor; const generation = cache.generation;
     cache.olderLoading = true; cache.olderError = ''; renderTimeline({ preserve: true });
     const inspecting = unknownSend(key), readVersion = receiptVersion;
     let added = false;
@@ -991,7 +1092,7 @@
     }
     finally {
       cache.olderLoading = false;
-      if (state.selected === key && state.histories.get(key) === cache) { renderTimeline(added ? { prependHeight: height } : { preserve: true }); renderAlert(); }
+      if (state.selected === key && state.histories.get(key) === cache) { renderTimeline(added ? { prepend: true } : { preserve: true }); renderAlert(); }
     }
   }
 
@@ -999,7 +1100,7 @@
   // it, and a success clears only the draft revision it sent (U01).
   function matchesDelivery(delivery, chat, id, message) {
     if (delivery?.from?.app === 'codex' && string(delivery.from.id) && delivery.from.id !== state.owner && !state.stopped) {
-      freezeOwner(); showConnectionError(ownerChangedMessage);
+      freezeOwner();
     }
     return object(delivery) && delivery.message_id === id && delivery.message === message &&
       delivery.from?.app === 'codex' && delivery.from.id === state.owner &&
@@ -1233,8 +1334,14 @@
     state.selected = key; $('message').value = state.drafts.get(key) || '';
     const cache = history(key);
     renderChats();
-    Array.from($('chat-list').children).find(node => node.dataset?.chatKey === key)?.focus();
     renderConversation();
+    if (window.matchMedia?.('(max-width: 620px)')?.matches) {
+      const back = $('back'), message = $('message');
+      if (back && !back.hidden && !back.disabled) back.focus();
+      else if (message && !$('composer').hidden && !message.disabled) message.focus();
+    } else {
+      Array.from($('chat-list').children).find(node => node.dataset?.chatKey === key)?.focus();
+    }
     if (!cache.loaded && !cache.loading && !state.ownerChanged) loadHistory(key);
   }
   function renderSelected(key) {
@@ -1331,7 +1438,7 @@
     cache.nodes.set(key, { signature, message: row.message, node });
     return node;
   }
-  function renderTimeline({ preserve = false, prependHeight = null, follow } = {}) {
+  function renderTimeline({ preserve = false, prepend = false, follow } = {}) {
     const key = state.selected; if (!key) return;
     const chat = state.chats.get(key), p = providerFor(chat?.app ?? state.defaultApp);
     const cache = history(key); const pane = $('timeline'); const control = focusedControl();
@@ -1356,8 +1463,9 @@
           : `Messages you write below go to this ${p.display_name} conversation${state.ownerCopy ? ', with a copy in this Codex chat' : ''}. Its bridge replies appear here too.`));
       nodes.push(empty);
     }
+    const beforeHeight = pane.scrollHeight;
     pane.replaceChildren(...nodes);
-    if (prependHeight !== null) pane.scrollTop = previousTop + pane.scrollHeight - prependHeight;
+    if (prepend) pane.scrollTop = previousTop + pane.scrollHeight - beforeHeight;
     else if (preserve && !nearBottom) pane.scrollTop = previousTop;
     else pane.scrollTop = pane.scrollHeight;
     restoreFocus(control, nodes);
@@ -1381,11 +1489,12 @@
     $('send-label').textContent = pending?.phase === 'sending' ? 'Sending…' : demo ? 'Add to demo' : `Send to ${p.display_name}`;
     // A10: name both destinations before the send.
     $('composer-dest').textContent = `To “${chat.title}” in ${p.display_name}`; $('composer-dest').title = chat.title;
-    $('composer-hint').textContent = !chat.live && showDraft ? 'Read-only draft. Copy the text here or reopen the conversation and refresh.'
+    $('composer-hint').textContent = state.ownerChanged ? 'Read-only. Sending is locked to the original Codex chat.'
+      : !chat.live && showDraft ? 'Read-only draft. Copy the text here or reopen the conversation and refresh.'
       : problem || (pending?.phase === 'sending' ? 'Sending… You can keep editing; the text being sent is fixed.'
       : pending?.phase === 'unknown' ? 'Sending is paused while the handoff is unconfirmed.'
       : bytes > LIMIT * 0.9 ? `${count(bytes)} of ${count(LIMIT)} bytes · ${keyHint()}` : keyHint());
-    $('composer-hint').classList.toggle('problem', Boolean(problem));
+    $('composer-hint').classList.toggle('problem', !state.ownerChanged && Boolean(problem));
   }
   function alertFor(key) {
     const chat = state.chats.get(key), p = providerFor(chat?.app ?? state.defaultApp);
@@ -1456,7 +1565,15 @@
   $('refresh').addEventListener('click', () => refresh());
   $('catalog-more').addEventListener('click', () => loadCatalog({ append: true }));
   $('focus-search').addEventListener('click', () => { state.selected = null; renderChats(); renderConversation(); $('search').focus(); });
-  $('back').addEventListener('click', () => { state.selected = null; renderChats(); renderConversation(); });
+  $('back').addEventListener('click', () => {
+    const previous = state.selected;
+    state.selected = null;
+    renderChats();
+    renderConversation();
+    const row = previous ? Array.from($('chat-list').children).find(node => node.dataset?.chatKey === previous) : null;
+    if (row) row.focus();
+    else $('search')?.focus();
+  });
   const demoNow = Date.now();
   const demoProviders = [
     LEGACY_CLAUDE_PROVIDER,

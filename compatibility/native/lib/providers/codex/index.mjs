@@ -26,6 +26,10 @@ export const maxListLimit = MAX_CODEX_CHAT_LIMIT;
 // Desktop probes are repeatable reads. Bound the entire search as well as each transient attempt.
 const DESKTOP_TIMEOUTS = { connectMs: 4_000, catalogMs: 12_000, listMs: 15_000, budgetMs: 25_000 };
 const DOCTOR_DAEMON_BUDGET_MS = 6000;
+const OPTIONAL_DAEMON_ROUTE_ATTEMPT_MS = 6_000;
+const OPTIONAL_DAEMON_ROUTE_BUDGET_MS = 12_000;
+const OPTIONAL_DAEMON_LIST_ATTEMPT_MS = 6_000;
+const OPTIONAL_DAEMON_LIST_BUDGET_MS = 8_000;
 const CATALOG_CACHE_MAX = 32;
 const CATALOG_CACHE_TTL_MS = 120_000;
 const explicitRouteAdvice = 'Confirm with the user whether the session is open in Desktop or CLI. Send on that explicit transport with a new message_id, without the retry flag.';
@@ -101,23 +105,38 @@ export function hasCodexCallerMetadata(meta) {
     'codex/threadId', 'codexThreadId', 'codex_thread_id', 'threadId', 'thread_id', 'thread'].some(key => Object.hasOwn(meta, key));
 }
 
+function isPlainObject(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 export function codexThreadId(metadata = {}) {
   let turn = metadata['x-codex-turn-metadata'];
   if (typeof turn === 'string') {
     try { turn = JSON.parse(turn); } catch { throw callerMetadataError('Invalid Codex turn metadata'); }
   }
   if (turn !== undefined && (turn === null || typeof turn !== 'object' || Array.isArray(turn))) throw callerMetadataError('Invalid Codex turn metadata');
+  if (Object.hasOwn(metadata, 'thread') && metadata.thread !== undefined && !isPlainObject(metadata.thread)) {
+    throw callerMetadataError('Invalid Codex task identity in MCP metadata');
+  }
   const candidates = [turn?.thread_id, metadata['openai/threadId'], metadata['openai/thread_id'],
     metadata['codex/threadId'], metadata.codexThreadId, metadata.codex_thread_id, metadata.threadId,
-    metadata.thread_id, metadata.thread?.id].filter(v => v !== undefined);
-  if (candidates.some(v => typeof v !== 'string' || !v.trim())) throw callerMetadataError('Invalid Codex task identity in MCP metadata');
-  const identities = [...new Set(candidates.map(normalizeCodexThreadId))];
+    metadata.thread_id, Object.hasOwn(metadata, 'thread') ? metadata.thread?.id : undefined].filter(v => v !== undefined);
+  if (candidates.some(v => typeof v !== 'string' || !v.trim() || /[\r\n\0]/.test(v))) {
+    throw callerMetadataError('Invalid Codex task identity in MCP metadata');
+  }
+  const identities = [...new Set(candidates.map(v => normalizeCodexThreadId(v.trim())))];
   if (identities.length > 1) throw callerMetadataError('Conflicting Codex task identities in MCP metadata');
   // A server can serve multiple tasks. Its startup CODEX_THREAD_ID identifies
   // the host context, not necessarily the task making this particular call.
   const threadId = identities[0];
   if (!threadId) throw callerMetadataError('The calling Codex task identity is unavailable in this tool call.');
-  return ownerId(threadId);
+  try {
+    return ownerId(threadId);
+  } catch {
+    throw callerMetadataError('Invalid Codex task identity in MCP metadata');
+  }
 }
 
 export function codexIdentity(metadata = {}, env = process.env) {
@@ -180,8 +199,8 @@ async function withDaemon(config, signal, action, { timeoutMs, keep, optional = 
     env: config.env,
     signal,
     optional,
-    ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(config.daemon ?? {}),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
   });
   let kept = false;
   try {
@@ -191,10 +210,10 @@ async function withDaemon(config, signal, action, { timeoutMs, keep, optional = 
   } finally { if (!kept) connection.close(); }
 }
 
-// Class (a): a repeatable daemon check gets the shared 3 × 15 s attempts, each on a fresh proxy.
-function daemonInquiry(config, signal, action, { keep, budgetMs, optional = false } = {}) {
+// Class (a): a repeatable daemon check gets the shared 3 × 15 s attempts (or tighter optional caps), each on a fresh proxy.
+function daemonInquiry(config, signal, action, { keep, attemptMs: requestedAttemptMs, budgetMs, optional = false } = {}) {
   const until = budgetMs === undefined ? undefined : monotonicNow() + budgetMs;
-  const attemptMs = Math.min(config.daemon?.timeoutMs ?? INQUIRY_ATTEMPT_MS, INQUIRY_ATTEMPT_MS);
+  const attemptMs = Math.min(config.daemon?.timeoutMs ?? INQUIRY_ATTEMPT_MS, requestedAttemptMs ?? INQUIRY_ATTEMPT_MS);
   return inquire(async attempt => {
     try { return await withDaemon(config, attempt.signal, connection => action(connection, attempt), { timeoutMs: attempt.timeoutMs, keep, optional }); }
     catch (error) {
@@ -211,14 +230,22 @@ async function resolveTerminalTarget(threadId, transport, config, signal, held) 
   if (!['auto', 'desktop', 'terminal'].includes(transport)) throw failure('Invalid Codex transport. Choose auto, desktop, or terminal.', 'invalid_argument');
   if (transport === 'desktop') return false;
   const keep = (thread, connection) => {
-    if (!held || !thread || thread.status?.type === 'notLoaded') return false;
+    if (!held || held.closed || !thread || thread.status?.type === 'notLoaded') return false;
     held.connection?.close();
     held.connection = connection;
     return true;
   };
+  const optional = transport === 'auto';
   try {
-    const thread = await daemonInquiry(config, signal, (connection, attempt) =>
-      readTerminalThread(connection, threadId, { signal: attempt.signal, timeoutMs: attempt.timeoutMs }), { keep, optional: transport === 'auto' });
+    const thread = await daemonInquiry(config, signal, async (connection, attempt) => {
+      const found = await readTerminalThread(connection, threadId, { signal: attempt.signal, timeoutMs: attempt.timeoutMs });
+      throwIfStopped(attempt.signal);
+      return found;
+    }, {
+      keep,
+      optional,
+      ...(optional ? { attemptMs: OPTIONAL_DAEMON_ROUTE_ATTEMPT_MS, budgetMs: OPTIONAL_DAEMON_ROUTE_BUDGET_MS } : {}),
+    });
     if (!thread) {
       if (transport === 'terminal') throw failure('The selected Codex session was not found in the Codex daemon thread store.', 'target_unavailable');
       return false;
@@ -258,7 +285,12 @@ async function terminalPlan(held, config, threadId, signal) {
       try {
         if (!kept) return await withDaemon(config, attempt.signal, read, {
           timeoutMs: attempt.timeoutMs,
-          keep: (_plan, connection) => { held.connection = connection; return true; },
+          keep: (_plan, connection) => {
+            if (held.closed) return false;
+            held.connection?.close();
+            held.connection = connection;
+            return true;
+          },
         });
         const plan = await read(kept); held.connection = kept; return plan;
       } catch (error) {
@@ -728,7 +760,8 @@ export async function list(args, context, config) {
       }
     })(),
     daemonInquiry(config, signal, (connection, attempt) =>
-      listTerminalThreads(connection, { limit, signal: attempt.signal, timeoutMs: attempt.timeoutMs }), { optional: true }),
+      listTerminalThreads(connection, { limit, signal: attempt.signal, timeoutMs: attempt.timeoutMs }),
+    { optional: true, attemptMs: OPTIONAL_DAEMON_LIST_ATTEMPT_MS, budgetMs: OPTIONAL_DAEMON_LIST_BUDGET_MS }),
   ]);
   throwIfStopped(signal);
   const warnings = [];
@@ -810,7 +843,7 @@ export function validateSend(args, _context, config) {
 
 export async function deliver({ target, route, messageId, message, who, config, signal, senderProvider, commit = fn => fn() }) {
   // A loaded terminal thread's routing connection is kept for its send, and always closed here (O02).
-  const held = { connection: null };
+  const held = { connection: null, closed: false };
   try {
     setCallPhase(signal, 'route');
     const terminalTarget = !target.ssh ? await resolveTerminalTarget(route.to.id, target.transport, config, signal, held) : false;
@@ -907,7 +940,9 @@ export async function deliver({ target, route, messageId, message, who, config, 
       }
     });
   } finally {
+    held.closed = true;
     held.connection?.close();
+    held.connection = null;
   }
 }
 

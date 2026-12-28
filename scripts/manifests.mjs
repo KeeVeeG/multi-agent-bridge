@@ -1,9 +1,11 @@
 #!/usr/bin/env node
+import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainModule } from '../lib/entry-point.mjs';
+import { validateSshHostAlias } from '../lib/providers/codex/ssh.mjs';
 import { validateLoopbackUrl } from '../lib/providers/opencode/service.mjs';
 
 export const PLUGIN_NAME = 'multi-agent-bridge';
@@ -124,7 +126,12 @@ function readBytes(rootDirectory, relative) {
 }
 
 function read(directory, relative) {
-  const content = readBytes(directory, relative).toString('utf8').replace(/^\uFEFF/, '');
+  const bytes = readBytes(directory, relative);
+  if (!isUtf8(bytes)) throw new Error(`Invalid UTF-8 in ${relative}.`);
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    throw new Error(`Leading UTF-8 BOM is not allowed in ${relative}.`);
+  }
+  const content = bytes.toString('utf8');
   let value;
   try { value = JSON.parse(content); }
   catch { throw new Error(`Invalid JSON in ${relative}.`); }
@@ -208,14 +215,34 @@ function validatePublicationMetadata(manifest) {
 
 export const LOG_CONFIG_PATTERN = /^(off|error|warn|info|debug)(,stderr)?$/i;
 
+const PINNED_PATH_ENV_VARS = new Set([
+  'MULTI_AGENT_BRIDGE_STATE_DIR',
+  'MULTI_AGENT_BRIDGE_CODEX_BIN',
+  'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN',
+  'MULTI_AGENT_BRIDGE_OPENCODE_BIN',
+  'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE',
+  'CLAUDE_CONFIG_DIR',
+  'CODEX_HOME',
+  'MULTI_AGENT_BRIDGE_REGISTRY_DIR',
+]);
+
 function isAllowedPinnedEnvEntry(key, value) {
   if ((!LOCAL_CONFIG_ENV_VARS.includes(key) && !PINNED_CONFIG_ENV_VARS.includes(key)) ||
       typeof value !== 'string' || value.includes('${') || /[\r\n\0]/.test(value)) return false;
+  if (key === 'MULTI_AGENT_BRIDGE_INSTALL_ROOT') return isLocalLaunchPath(value);
+  if (PINNED_PATH_ENV_VARS.has(key) && value) return isLocalLaunchPath(value);
+  if (key === 'MULTI_AGENT_BRIDGE_CLIENT') return value === 'antigravity' || value === 'opencode';
+  if (key === 'MULTI_AGENT_BRIDGE_SSH_HOST' && value) {
+    try { validateSshHostAlias(value); } catch { return false; }
+  }
   if (key === 'MULTI_AGENT_BRIDGE_OPENCODE_URL' && value) {
     try { validateLoopbackUrl(value); } catch { return false; }
   }
   if (key === 'MULTI_AGENT_BRIDGE_LOG' && !LOG_CONFIG_PATTERN.test(value)) return false;
-  return key !== 'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME' || !value.includes(':');
+  if (key === 'MULTI_AGENT_BRIDGE_OPENCODE_USERNAME' && value) {
+    if (!value.trim() || value.includes(':')) return false;
+  }
+  return true;
 }
 
 function checkMcpEnvironment({ mcpServers }, allowConfiguredSource) {
@@ -238,13 +265,16 @@ export function compatibilityFiles(manifest, mcp) {
   const metadata = Object.fromEntries(['name', 'version', 'description', 'author', 'homepage', 'repository', 'license', 'keywords']
     .filter(key => manifest[key] !== undefined).map(key => [key, manifest[key]]));
   const portable = mcp.mcpServers[PLUGIN_NAME];
-  const codexEnv = portable.env === undefined ? {} : { env: { ...portable.env } };
+  const projectedEnv = portable.env === undefined ? undefined : Object.fromEntries(
+    Object.entries(portable.env).filter(([key]) => key !== 'MULTI_AGENT_BRIDGE_CLIENT'),
+  );
+  const codexEnv = projectedEnv === undefined || Object.keys(projectedEnv).length === 0 ? {} : { env: projectedEnv };
   const codexServer = { command: portable.command, cwd: './', args: ['./scripts/mcp.mjs'], ...codexEnv, env_vars: [...CODEX_CONTEXT_ENV_VARS] };
   // Claude runs this plugin from one fixed folder and keeps a plugin server running across /reload-plugins
   // while its configuration is unchanged. The version, with the installer's build stamp, makes every install
   // a new configuration, so a reload restarts the server on the new code.
   const claudeServer = { command: portable.command, args: ['${CLAUDE_PLUGIN_ROOT}/scripts/mcp.mjs', `--plugin-version=${manifest.version}`],
-    env: { ...Object.fromEntries(CLAUDE_CONTEXT_ENV_VARS.map(name => [name, '${' + name + ':-}'])), ...portable.env } };
+    env: { ...Object.fromEntries(CLAUDE_CONTEXT_ENV_VARS.map(name => [name, '${' + name + ':-}'])), ...(projectedEnv ?? {}) } };
   return {
     '.codex-plugin/plugin.json': { ...metadata, skills: './skills/', mcpServers: { [PLUGIN_NAME]: codexServer },
       ...structuredClone(manifest.extensions['com.openai']) },
@@ -272,7 +302,7 @@ export function antigravityPluginFiles(manifest, mcp, { stateDir, installRoot, e
   const portable = mcp.mcpServers[PLUGIN_NAME];
   const pinnedEnv = { ...(portable.env ?? {}), ...(envOverrides ?? {}) };
   if (stateDir !== undefined) {
-    if (typeof stateDir !== 'string' || !stateDir.trim() || stateDir.includes('${')) {
+    if (!isLocalLaunchPath(stateDir)) {
       throw new Error('Invalid Antigravity stateDir override.');
     }
     pinnedEnv.MULTI_AGENT_BRIDGE_STATE_DIR = stateDir;
@@ -458,21 +488,34 @@ function checkNativeDeployment(bundle) {
   }
 }
 
-function syncNativeDeployment(bundle) {
-  const destination = nativeDestination(bundle.source);
-  const expected = nativeBundleEntries(bundle);
+function validateNativeDeploymentTargets(source, expectedNames = NATIVE_RUNTIME_FILES) {
+  const destination = nativeDestination(source);
+  const expectedSet = new Set(expectedNames);
   if (fs.existsSync(destination)) {
-    const extra = fileList(destination).filter(name => !expected.some(entry => entry.name === name));
+    const extra = fileList(destination).filter(name => !expectedSet.has(name));
     if (extra.length) throw new Error('Refusing to remove unexpected generated native files.');
   }
+  for (const name of expectedNames) {
+    const parts = name.split('/').slice(0, -1);
+    let current = destination;
+    let missingAncestor = false;
+    for (const part of parts) {
+      current = path.join(current, part);
+      const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+      if (!stat) { missingAncestor = true; break; }
+      if (stat.isSymbolicLink()) throw new Error('Refusing to write through a linked generated native directory.');
+      if (!stat.isDirectory()) throw new Error('Refusing to overwrite a linked or unexpected generated output.');
+    }
+    if (!missingAncestor) assertGeneratedTarget(path.join(destination, name));
+  }
+  return destination;
+}
+
+function syncNativeDeployment(bundle) {
+  const expected = nativeBundleEntries(bundle);
+  const destination = validateNativeDeploymentTargets(bundle.source, expected.map(entry => entry.name));
   for (const entry of expected) {
     const target = path.join(destination, entry.name);
-    let directory = path.dirname(target);
-    while (directory !== bundle.source) {
-      try { if (fs.lstatSync(directory).isSymbolicLink()) throw new Error('Refusing to write through a linked generated native directory.'); }
-      catch (error) { if (error.code !== 'ENOENT') throw error; }
-      directory = path.dirname(directory);
-    }
     fs.mkdirSync(path.dirname(target), { recursive: true });
     assertGeneratedTarget(target);
     fs.writeFileSync(target, entry.data);
@@ -496,7 +539,7 @@ export function syncManifests(sourceRoot = root) {
   const bundle = readCanonicalBundle(sourceRoot);
   const files = compatibilityFiles(bundle.manifest, bundle.mcp);
   assertGeneratedTarget(path.join(bundle.source, 'package.json'));
-  if (!bundle.native) nativeDestination(bundle.source);
+  if (!bundle.native) validateNativeDeploymentTargets(bundle.source);
   for (const [relative, expected] of Object.entries(files)) {
     const target = path.join(bundle.source, relative);
     // Missing adapters skip the read below. Check their directories before creating files.
@@ -505,8 +548,18 @@ export function syncManifests(sourceRoot = root) {
     refuseNativeEnvLiterals(bundle.source, relative, expected);
     if (!bundle.native) refuseNativeEnvLiterals(bundle.source, `${NATIVE_DIRECTORY}/${relative}`, expected);
   }
-  if (!bundle.native) refuseNativeEnvLiterals(bundle.source, `${NATIVE_DIRECTORY}/config/mcp-source.json`, bundle.mcp);
-  for (const [relative, value] of Object.entries(files)) fs.writeFileSync(path.join(bundle.source, relative), json(value));
+  if (!bundle.native) {
+    refuseNativeEnvLiterals(bundle.source, `${NATIVE_DIRECTORY}/config/mcp-source.json`, bundle.mcp);
+    const generated = new Set(['package.json', ...Object.keys(files)]);
+    for (const name of COMMON_RUNTIME_FILES) {
+      if (!generated.has(name)) readBytes(bundle.source, name);
+    }
+  }
+  for (const [relative, value] of Object.entries(files)) {
+    const target = path.join(bundle.source, relative);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, json(value));
+  }
   // The mirror is generated from the package metadata this pass writes, so one sync after a version bump aligns it.
   const packageJson = { ...bundle.packageJson, name: PACKAGE_NAME, version: bundle.manifest.version };
   fs.writeFileSync(path.join(bundle.source, 'package.json'), json(packageJson));

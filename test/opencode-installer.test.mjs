@@ -2640,7 +2640,9 @@ test('R10 C10 P2-3: OpenCode link boundary and staging containment checks use re
     const canonicalRepo = origNative(repoRoot);
 
     fs.realpathSync.native = target => {
-      if (path.resolve(String(target)) === destResolved) return `\\\\?\\${path.dirname(canonicalRepo)}`;
+      if (path.resolve(String(target)) === destResolved) {
+        return process.platform === 'win32' ? `\\\\?\\${path.dirname(canonicalRepo)}` : path.dirname(canonicalRepo);
+      }
       return origNative(target);
     };
     fs.realpathSync = Object.assign(target => {
@@ -2685,7 +2687,7 @@ test('R10 C10 P2-3: OpenCode link boundary and staging containment checks use re
     fs.realpathSync.native = target => {
       if (path.resolve(String(target)) === tmpBase) {
         sawTmpCanonical = true;
-        return `\\\\?\\${origNative(tmpBase)}`;
+        return process.platform === 'win32' ? `\\\\?\\${origNative(tmpBase)}` : origNative(tmpBase);
       }
       return origNative(target);
     };
@@ -2708,4 +2710,89 @@ test('R10 C10 P2-3: OpenCode link boundary and staging containment checks use re
     assert.equal(sawTmpCanonical, true, 'refuseOpenCodeConfigLinks must canonicalize os.tmpdir() via realpathCanonical');
     assert.equal(lstatTargets.includes(path.resolve(configDir)), true);
   }
+});
+
+test('R11 C10 P1-1: OpenCode undoInPlace restore scratchDir and removeTemporaryStage retry ENOTEMPTY with parent/link rechecks', async t => {
+  const hookFs = (methodName, wrap) => {
+    const original = fs[methodName];
+    fs[methodName] = wrap(original);
+    const restore = () => { fs[methodName] = original; };
+    t.after(restore);
+    return restore;
+  };
+
+  const { homeDir } = installerFixture(t);
+  const ocConfigDir = path.join(homeDir, '.config', 'opencode');
+  const ocDestination = path.join(ocConfigDir, PLUGIN_NAME);
+  prepareInstallation({ sourceRoot: repoRoot, homeDir, env: {}, codex: false, claude: false, antigravity: false, opencode: true, log() {} });
+
+  // Trigger in-place upgrade, then fail opencode.json write so undoInPlace runs inPlace.restore (scratchDir cleanup) + removeTemporaryStage + discardRestoredBackup.
+  const configPath = path.join(ocConfigDir, 'opencode.json');
+  // Ensure opencode.json differs from the next planned output so writeTextAtomic publishes via renameSync.
+  fs.writeFileSync(configPath, `${JSON.stringify({ theme: 'dark' }, null, 2)}\n`);
+  let scratchRmAttempts = 0;
+  let stageRmAttempts = 0;
+  let backupRootRmdirAttempts = 0;
+  let backupDir = null;
+
+  const unhookRename = hookFs('renameSync', original => (from, to) => {
+    if (path.resolve(String(from)) === path.resolve(ocDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+      backupDir = String(to);
+      throw Object.assign(new Error('live oc dir lock EBUSY'), { code: 'EBUSY' });
+    }
+    if (path.resolve(String(to)) === path.resolve(configPath)) {
+      throw Object.assign(new Error('config publish EIO'), { code: 'EIO' });
+    }
+    return original(from, to);
+  });
+  const unhookRm = hookFs('rmSync', original => (target, options) => {
+    const base = path.basename(String(target));
+    if (base.startsWith('.restore-') && ++scratchRmAttempts === 1) {
+      throw Object.assign(new Error('restore scratchDir ENOTEMPTY'), { code: 'ENOTEMPTY' });
+    }
+    if (base.startsWith(`.${PLUGIN_NAME}.stage-`) && ++stageRmAttempts === 1) {
+      throw Object.assign(new Error('undo temp stage ENOTEMPTY'), { code: 'ENOTEMPTY' });
+    }
+    return original(target, options);
+  });
+  const unhookRmdir = hookFs('rmdirSync', original => target => {
+    if (backupDir && path.resolve(String(target)) === path.resolve(backupDir) && ++backupRootRmdirAttempts === 1) {
+      throw Object.assign(new Error('discardRestoredBackup root ENOTEMPTY'), { code: 'ENOTEMPTY' });
+    }
+    return original(target);
+  });
+  const unhookReaddir = hookFs('readdirSync', original => (target, options) => {
+    if (backupDir && path.resolve(String(target)) === path.resolve(backupDir) && backupRootRmdirAttempts === 1) {
+      return ['.bridge-installed', 'package.json'];
+    }
+    return original(target, options);
+  });
+
+  assert.throws(
+    () => prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: {},
+      codex: false,
+      claude: false,
+      antigravity: false,
+      opencode: true,
+      log() {},
+      liveUpgrade: { enabled: true, dirTimeoutMs: 20, fileTimeoutMs: 500 },
+    }),
+    /EIO/,
+  );
+  unhookRename();
+  unhookRm();
+  unhookRmdir();
+  unhookReaddir();
+
+  assert.equal(scratchRmAttempts, 2, 'inPlace.restore scratchDir rmSync must retry transient ENOTEMPTY');
+  assert.ok(stageRmAttempts >= 2, 'removeTemporaryStage must retry transient ENOTEMPTY');
+  assert.equal(backupRootRmdirAttempts, 2, 'discardRestoredBackup removeVerifiedTree root rmdirSync must retry expected delete-pending ENOTEMPTY');
+  assert.deepEqual(
+    fs.readdirSync(ocConfigDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.backup-`) || name.startsWith(`.${PLUGIN_NAME}.stage-`)),
+    [],
+    'rollback cleanup must leave zero stray backup or stage folders',
+  );
 });

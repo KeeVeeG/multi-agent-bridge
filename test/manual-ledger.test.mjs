@@ -978,3 +978,178 @@ test('R10 C8-P1-2: visitManualRecords and readersForSnapshot fail closed on corr
     });
   }
 });
+
+test('R11 C8-P2-1: manual-ledger replaceJson writes with flush:true and invokes best-effort parent-dir fsync on POSIX after renameSync', async t => {
+  const f = await setup(t);
+  const origPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(() => Object.defineProperty(process, 'platform', origPlatformDesc));
+  Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+
+  const fakeFd = 616161;
+  const expectedFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0);
+  const flushedWrites = [];
+  const dirSyncEvents = [];
+  const origWrite = fs.writeFileSync;
+  const origRename = fs.renameSync;
+  const origOpen = fs.openSync;
+  const origFsync = fs.fsyncSync;
+  const origClose = fs.closeSync;
+
+  t.mock.method(fs, 'writeFileSync', (target, data, opts) => {
+    const base = typeof target === 'string' ? path.basename(target) : '';
+    if (typeof target === 'string' && path.dirname(target) === f.paths.directory &&
+        (base.startsWith('body-') || base.startsWith('state.json.')) && base.endsWith('.tmp')) {
+      flushedWrites.push({ target, opts });
+    }
+    return origWrite(target, data, opts);
+  });
+  t.mock.method(fs, 'renameSync', (src, dst) => {
+    if (path.dirname(dst) === f.paths.directory) dirSyncEvents.push(['rename', path.basename(dst)]);
+    return origRename(src, dst);
+  });
+  t.mock.method(fs, 'openSync', (target, flags, ...rest) => {
+    if (target === f.paths.directory) {
+      dirSyncEvents.push(['open', flags]);
+      return fakeFd;
+    }
+    return origOpen(target, flags, ...rest);
+  });
+  let throwOnSecondFsync = false;
+  let fsyncCount = 0;
+  t.mock.method(fs, 'fsyncSync', fd => {
+    if (fd === fakeFd) {
+      fsyncCount++;
+      dirSyncEvents.push(['fsync', fd]);
+      if (throwOnSecondFsync && fsyncCount >= 2) throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' });
+      return;
+    }
+    return origFsync(fd);
+  });
+  t.mock.method(fs, 'closeSync', fd => {
+    if (fd === fakeFd) {
+      dirSyncEvents.push(['close', fd]);
+      return;
+    }
+    return origClose(fd);
+  });
+
+  throwOnSecondFsync = true;
+  const entry = f.row('flush-and-fsync', 'Durable manual text');
+  const key = keyFor(entry);
+  await updateManualEntry(f.paths, key, () => entry);
+
+  assert.equal(flushedWrites.length, 2, 'both detached body and state.json writes must go through replaceJson');
+  assert.ok(flushedWrites.every(w => w.opts?.flush === true && w.opts?.flag === 'wx' && w.opts?.mode === 0o600));
+  assert.deepEqual(dirSyncEvents, [
+    ['rename', `body-${key}.json`],
+    ['open', expectedFlags],
+    ['fsync', fakeFd],
+    ['close', fakeFd],
+    ['rename', 'state.json'],
+    ['open', expectedFlags],
+    ['fsync', fakeFd],
+    ['close', fakeFd],
+  ]);
+  assert.equal(f.read({ sessionId: f.sessionId })[0].message, 'Durable manual text');
+});
+
+test('R11 C8-P1-2: visitManualRecords and readersForSnapshot fail closed on state.json records with invalid route metadata when filtering by sessionId', async t => {
+  const cases = [
+    {
+      name: 'key-mismatched session_id (spoofed other session under valid 64-hex key)',
+      build(f, otherSession) {
+        const row = f.row('corrupt-state-key-mismatch', 'Tampered');
+        const key = keyFor(row);
+        row.session_id = otherSession;
+        return [key, row];
+      },
+    },
+    {
+      name: 'non-hex map key for another session',
+      build(f, otherSession) {
+        return ['not-a-64-hex-key', f.row('corrupt-state-bad-key', 'Bad key', otherSession)];
+      },
+    },
+    {
+      name: 'mismatched record.app for another session',
+      build(f, otherSession) {
+        const row = { ...f.row('corrupt-state-wrong-app', 'Wrong app', otherSession), app: 'antigravity' };
+        return [keyFor(row), row];
+      },
+    },
+    {
+      name: 'non-string record.app for another session',
+      build(f, otherSession) {
+        const row = { ...f.row('corrupt-state-num-app', 'Numeric app', otherSession), app: 123 };
+        return [keyFor(row), row];
+      },
+    },
+    {
+      name: 'oversized session_id (> 512 bytes)',
+      build(f) {
+        const longSession = 's'.repeat(513);
+        const row = f.row('corrupt-state-long-session', 'Long session', longSession);
+        return [keyFor(row), row];
+      },
+    },
+    {
+      name: 'non-string message_id for another session',
+      build(f, otherSession) {
+        const row = f.row('corrupt-state-num-id', 'Numeric id', otherSession);
+        const key = keyFor(row);
+        row.message_id = 999;
+        return [key, row];
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    await t.test(tc.name, async sub => {
+      const f = await setup(sub);
+      const otherSession = randomUUID();
+      const own = f.row('own-state-msg', 'Own state message');
+      const foreign = f.row('foreign-state-msg', 'Foreign state message', otherSession);
+
+      // Healthy baseline: foreign record in state.json is skipped cleanly when filtering by f.sessionId.
+      f.records[keyFor(own)] = own;
+      f.records[keyFor(foreign)] = foreign;
+      fs.writeFileSync(f.paths.file, asJson(f.ledger));
+      assert.deepEqual(f.read({ sessionId: f.sessionId }).map(r => r.message_id), ['own-state-msg']);
+      assert.deepEqual(
+        (await readManualCatalog({ stateDir: f.paths.state, threadId: f.paths.threadId, sessionId: f.sessionId })).records.map(r => r.message_id),
+        ['own-state-msg'],
+      );
+
+      // Add the corrupt state.json entry whose session_id !== f.sessionId.
+      const [badKey, badRecord] = tc.build(f, otherSession);
+      const corruptLedger = {
+        schemaVersion: 1,
+        owner_thread_id: f.paths.threadId,
+        records: { [keyFor(own)]: own, [keyFor(foreign)]: foreign, [badKey]: badRecord },
+      };
+      fs.writeFileSync(f.paths.file, asJson(corruptLedger));
+
+      // Both sync readersForSnapshot and async visitManualRecords MUST fail closed instead of skipping it!
+      assert.throws(
+        () => f.read({ sessionId: f.sessionId }),
+        /invalid delivery entry/i,
+        'sync readersForSnapshot must fail closed on invalid state.json route metadata',
+      );
+      await assert.rejects(
+        readManualCatalog({ stateDir: f.paths.state, threadId: f.paths.threadId, sessionId: f.sessionId }),
+        /invalid delivery entry/i,
+        'async visitManualRecords must fail closed on invalid state.json route metadata',
+      );
+      await assert.rejects(
+        readManualRecords({
+          stateDir: f.paths.state,
+          threadId: f.paths.threadId,
+          sessionId: f.sessionId,
+          signal: new AbortController().signal,
+        }),
+        /invalid delivery entry/i,
+        'async readManualRecords must fail closed on invalid state.json route metadata',
+      );
+    });
+  }
+});

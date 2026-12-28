@@ -251,10 +251,14 @@ test('R9 C4-P1-4 & C4-P2-4: MAX_FRAGMENTS caps fragmentation and FrameBuffer bou
   // Idle append (!pending.length) releases >64 KiB backing storage.
   const idleChunk = Buffer.from('tiny');
   assert.equal(fb.append(Buffer.alloc(0), idleChunk), idleChunk);
+  const smallSlabLimit = Math.max(65536, Buffer.poolSize + 4096, Buffer.allocUnsafe(1024).buffer.byteLength);
   const smallCombined = fb.append(Buffer.from('ab'), Buffer.from('cd'));
   assert.equal(smallCombined.toString(), 'abcd');
   assert.notEqual(smallCombined.buffer, combined.buffer, 'expected >64 KiB scratch buffer to be released');
-  assert.ok(smallCombined.buffer.byteLength <= 65536, `expected fresh small backing buffer; got ${smallCombined.buffer.byteLength}`);
+  assert.ok(
+    smallCombined.buffer.byteLength < combined.buffer.byteLength && smallCombined.buffer.byteLength <= smallSlabLimit,
+    `expected fresh small backing buffer (< ${combined.buffer.byteLength} and <= ${smallSlabLimit}); got ${smallCombined.buffer.byteLength}`,
+  );
 
   // Growth cap: appending across >half MAX_MESSAGE_BYTES caps allocation at MAX_MESSAGE_BYTES + 65536 (not 2x).
   const capBuf = new FrameBuffer();
@@ -276,5 +280,8 @@ test('R9 C4-P1-4 & C4-P2-4: MAX_FRAGMENTS caps fragmentation and FrameBuffer bou
   const afterReset = capBuf.append(Buffer.from('x'), Buffer.from('y'));
   assert.equal(afterReset.toString(), 'xy');
   assert.notEqual(afterReset.buffer, exact.buffer, 'expected reset() to drop huge backing buffer');
-  assert.ok(afterReset.buffer.byteLength <= 65536, `expected small buffer after reset(); got ${afterReset.buffer.byteLength}`);
+  assert.ok(
+    afterReset.buffer.byteLength < exact.buffer.byteLength && afterReset.buffer.byteLength <= smallSlabLimit,
+    `expected small buffer after reset() (< ${exact.buffer.byteLength} and <= ${smallSlabLimit}); got ${afterReset.buffer.byteLength}`,
+  );
 });

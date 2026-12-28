@@ -1156,6 +1156,7 @@ test('R9 [C6 P1-2]: opencodeProvider.doctor bounds probeOpenCodeService to 6s, d
   // 2. Real stalled multi-channel HTTP probe (2 x 4s = 8s > 6s budget) aborts at ~6s and degrades cleanly while outer 30s signal stays healthy.
   {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r9-doc-'));
+    if (process.platform !== 'win32') fs.chmodSync(stateDir, 0o700);
     t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
     const sockets = new Set();
     const stalledServer = http.createServer((req, res) => {
@@ -1178,8 +1179,8 @@ test('R9 [C6 P1-2]: opencodeProvider.doctor bounds probeOpenCodeService to 6s, d
       if (stalledServer.listening) await new Promise(resolve => stalledServer.close(resolve));
     });
     const url = `http://127.0.0.1:${stalledServer.address().port}`;
-    fs.writeFileSync(path.join(stateDir, 'service.json'), JSON.stringify({ url, pid: process.pid, version: '2.5.0' }));
-    fs.writeFileSync(path.join(stateDir, 'service-beta.json'), JSON.stringify({ url, pid: process.pid, version: '2.5.0' }));
+    fs.writeFileSync(path.join(stateDir, 'service.json'), JSON.stringify({ url, pid: process.pid, version: '2.5.0' }), { mode: 0o600 });
+    fs.writeFileSync(path.join(stateDir, 'service-beta.json'), JSON.stringify({ url, pid: process.pid, version: '2.5.0' }), { mode: 0o600 });
 
     const outer = startCall({ deadlineMs: 30_000 });
     try {
@@ -1214,7 +1215,13 @@ test('R9 [C6 P1-2]: opencodeProvider.doctor bounds probeOpenCodeService to 6s, d
             opencode: {
               binaryAvailable: true,
               probe: ({ signal }) => new Promise((_resolve, reject) => {
-                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+                const keepAlive = setTimeout(() => {}, 2_000);
+                const onAbort = () => {
+                  clearTimeout(keepAlive);
+                  reject(signal.reason);
+                };
+                if (signal.aborted) onAbort();
+                else signal.addEventListener('abort', onAbort, { once: true });
               }),
             },
           },
@@ -1237,7 +1244,13 @@ test('R9 [C6 P1-2]: opencodeProvider.doctor bounds probeOpenCodeService to 6s, d
           opencode: {
             binaryAvailable: true,
             probe: ({ signal }) => new Promise((_resolve, reject) => {
-              signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+              const keepAlive = setTimeout(() => {}, 2_000);
+              const onAbort = () => {
+                clearTimeout(keepAlive);
+                reject(signal.reason);
+              };
+              if (signal.aborted) onAbort();
+              else signal.addEventListener('abort', onAbort, { once: true });
             }),
           },
         },
@@ -1252,12 +1265,13 @@ test('R9 [C6 P1-3]: opencodeProvider.listPanelCatalog bounds disk discovery + HT
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r9-panel-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const ocDir = path.join(root, 'opencode');
-  fs.mkdirSync(ocDir, { recursive: true });
+  fs.mkdirSync(ocDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') fs.chmodSync(ocDir, 0o700);
 
   // Create 12 channel files that always hit EBUSY on openSync (~1s retry each = 12s > 8s PANEL_LIST_BUDGET_MS).
   const names = ['service.json', ...Array.from({ length: 11 }, (_, i) => `service-ch${i}.json`)];
   for (const name of names) {
-    fs.writeFileSync(path.join(ocDir, name), JSON.stringify({ url: 'http://127.0.0.1:4096', pid: process.pid }));
+    fs.writeFileSync(path.join(ocDir, name), JSON.stringify({ url: 'http://127.0.0.1:4096', pid: process.pid }), { mode: 0o600 });
   }
 
   const origOpenSync = fs.openSync;

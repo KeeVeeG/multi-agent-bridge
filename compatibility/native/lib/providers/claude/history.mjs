@@ -476,6 +476,9 @@ async function scanNative(root, before, signal, warnings) {
   } catch (error) {
     checkCancellation(signal);
     if (error.code !== 'ENOENT' || rootIdentity) warnings.add(directoryWarning(error, 'root'));
+    rootIdentity = undefined;
+    nativeProjects.length = 0;
+    next = undefined;
   }
   return { rootIdentity, nativeProjects, next };
 }

@@ -3797,3 +3797,215 @@ test('R10 C9 P2-3: hostNotification guards strippedReloadAt against backward wal
   await flush();
   assert.equal(h.requests('bridge_panel').length, 2, 'forward throttling resumes cleanly after clock-step reset');
 });
+
+test('R11 C9 P1-1: applyCatalog preserves live page-2+ OpenCode sessions against page-1 contact stubs during quiet poll and capped Refresh', async () => {
+  const providers = [
+    { id: 'claude', display_name: 'Claude Code', short_name: 'Claude', direction: 'to_claude', accent: '#d97757', paginates_live: false },
+    { id: 'opencode', display_name: 'OpenCode', short_name: 'OpenCode', direction: 'to_opencode', accent: '#3b82f6', paginates_live: true },
+  ];
+  const makePage = (sessions, cursor = null, pendingCursorApps = []) => ({
+    structuredContent: {
+      owner_thread_id: 'codex-owner',
+      application: 'codex',
+      default_app: 'claude',
+      providers,
+      sessions: sessions.filter(c => c.live),
+      warnings: [],
+    },
+    _meta: { [CATALOG]: { sessions, warnings: [], next_cursor: cursor, pending_cursor_apps: pendingCursorApps } },
+  });
+
+  const h = harness();
+  h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26', hostContext: { theme: 'dark' } } });
+  await flush();
+
+  const clLive = { app: 'claude', session_id: 'cl-1', title: 'Claude 1', cwd: 'C:/work/cl', live: true, last_contact_at: 3000, last_activity_at: 3000 };
+  const ocP1 = { app: 'opencode', session_id: 'ses_p1', title: 'OpenCode P1', cwd: 'C:/work/oc1', status: 'idle', live: true, last_contact_at: 2500, last_activity_at: 2500 };
+  const ocP7Live = { app: 'opencode', session_id: 'ses_p7', title: 'OpenCode Page 7', cwd: 'C:/work/oc7', status: 'running', live: true, last_contact_at: 2000, last_activity_at: 2200 };
+  // Contact stub emitted on page 1 when ses_p7 was contacted but has not been reached on page 1 yet.
+  const ocP7Stub = { app: 'opencode', session_id: 'ses_p7', title: 'ses_p7', cwd: '', live: false, last_contact_at: 4500, last_activity_at: null };
+
+  // Initial load: page 1 + 5 auto pages (capped at 6), then user clicks "Load more conversations" to load page 7 containing ocP7Live.
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: makePage([clLive, ocP1, ocP7Stub], 'c2', ['opencode']) });
+  await flush();
+  for (let i = 2; i <= 6; i++) {
+    h.result(h.requests('bridge_panel').at(-1), makePage([{ app: 'opencode', session_id: `ses_p${i}`, title: `OC P${i}`, cwd: `C:/oc${i}`, live: true, last_contact_at: null, last_activity_at: 100 + i }], `c${i + 1}`, ['opencode']));
+    await flush();
+  }
+  await h.bootstrap;
+
+  // Append page 7 -> ses_p7 becomes live with full metadata.
+  h.node('catalog-more').dispatch('click');
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), makePage([ocP7Live], null, []));
+  await flush();
+
+  const findRow = (app, id) => h.node('chat-list').children.find(n => n.dataset.app === app && n.dataset.sessionId === id);
+  findRow('opencode', 'ses_p7').dispatch('click');
+  await flush();
+  h.reply(h.requests('panel_history').at(-1), { app: 'opencode', session_id: 'ses_p7', messages: [], has_more: false, next_cursor: null, warnings: [] });
+  await flush();
+  assert.equal(h.node('composer').hidden, false);
+  assert.match(findRow('opencode', 'ses_p7').textContent, /OpenCode Page 7/);
+  assert.match(findRow('opencode', 'ses_p7').textContent, /Open · Running/);
+
+  // 1. 12s quiet poll returns page 1 with ocP7Stub (live: false) AND pending_cursor_apps: ['opencode'] -> ses_p7 MUST stay live with metadata preserved and updated last_contact_at!
+  const ocP7StubNewerContact = { ...ocP7Stub, last_contact_at: 5500 };
+  h.intervals[0]();
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), makePage([clLive, ocP1, ocP7StubNewerContact], 'c2', ['opencode']));
+  await flush();
+  const histPoll = h.requests('panel_history').at(-1);
+  if (histPoll) {
+    h.reply(histPoll, { app: 'opencode', session_id: 'ses_p7', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+  }
+  assert.equal(h.node('composer').hidden, false, 'quiet poll contact stub must not demote live page-2+ OpenCode session while opencode has pending cursor');
+  assert.match(findRow('opencode', 'ses_p7').textContent, /OpenCode Page 7/, 'full title must be preserved over empty contact stub');
+  assert.match(findRow('opencode', 'ses_p7').textContent, /Open · Running/);
+
+  // 2. Capped Refresh (mode === 'replace') fetches 6 pages ending with pending_cursor_apps: ['opencode'] and page 1 includes ocP7Stub -> ses_p7 MUST stay live!
+  h.node('refresh').dispatch('click');
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), makePage([clLive, ocP1, ocP7StubNewerContact], 'c2', ['opencode']));
+  await flush();
+  for (let i = 2; i <= 6; i++) {
+    h.result(h.requests('bridge_panel').at(-1), makePage([{ app: 'opencode', session_id: `ses_p${i}`, title: `OC P${i}`, cwd: `C:/oc${i}`, live: true, last_contact_at: null, last_activity_at: 100 + i }], `c${i + 1}`, ['opencode']));
+    await flush();
+  }
+  const histRefresh = h.requests('panel_history').at(-1);
+  if (histRefresh) {
+    h.reply(histRefresh, { app: 'opencode', session_id: 'ses_p7', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+  }
+  assert.equal(h.node('composer').hidden, false, 'capped Refresh contact stub must not demote live page-7 OpenCode session while opencode has pending cursor');
+  assert.match(findRow('opencode', 'ses_p7').textContent, /OpenCode Page 7/);
+
+  // 3. Once opencode has NO pending cursor (pending_cursor_apps: ['claude']), a page-1 live: false stub DOES demote ses_p7 immediately.
+  h.intervals[0]();
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), makePage([clLive, ocP1, ocP7StubNewerContact], 'cl_c2', ['claude']));
+  await flush();
+  const histClosed = h.requests('panel_history').at(-1);
+  if (histClosed) {
+    h.reply(histClosed, { app: 'opencode', session_id: 'ses_p7', messages: [], has_more: false, next_cursor: null, warnings: [] });
+    await flush();
+  }
+  assert.equal(h.node('composer').hidden, true, 'when opencode is not in pending_cursor_apps, live: false contact stub must demote the closed session');
+  assert.match(findRow('opencode', 'ses_p7').textContent, /Not open/);
+});
+
+test('R11 C9 P2-2: applyNewest preserves has_more and updated next_cursor when first === 0 without clobbering olderError on unchanged polls', async () => {
+  const h = await live();
+  // 1. Initial page has has_more: false; subsequent newest refresh starts at the same index-0 row (first === 0) with has_more: true + next_cursor: 'c1'.
+  await h.choose('a', [record('m1', 'One', { created_at: 1000 }), record('m2', 'Two', { created_at: 2000 })], { has_more: false, next_cursor: null });
+  assert.equal(timelineButton(h, 'Load earlier messages'), undefined);
+
+  h.node('refresh').dispatch('click');
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), launcher());
+  await flush();
+  h.reply(h.requests('panel_history').at(-1), {
+    session_id: 'a',
+    messages: [record('m1', 'One', { created_at: 1000 }), record('m2', 'Two', { created_at: 2000 }), record('m3', 'Three', { created_at: 3000 })],
+    has_more: true,
+    next_cursor: 'c1',
+    warnings: [],
+  });
+  await flush();
+  assert.ok(timelineButton(h, 'Load earlier messages'), 'has_more: true with first === 0 must not be dropped');
+
+  // Trigger an older-page failure so olderError is set with cursor 'c1'.
+  timelineButton(h, 'Load earlier messages').dispatch('click');
+  await flush();
+  const olderReq1 = h.requests('panel_history').at(-1);
+  assert.equal(olderReq1.message.params.arguments.cursor, 'c1');
+  h.reply(olderReq1, { session_id: 'a', messages: [], has_more: true, next_cursor: 'c1', incomplete: true, warnings: ['Older warning.'] });
+  await flush();
+  assert.ok(timelineButton(h, 'Retry earlier messages'));
+  assert.match(h.node('alert-text').textContent, /Earlier messages could not be read in full\./);
+
+  // 2. Routine unchanged quiet poll (first === 0 && cache.hasMore && cache.cursor === 'c1') stays in branch 3b and preserves olderError!
+  h.intervals[0]();
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), launcher());
+  await flush();
+  h.reply(h.requests('panel_history').at(-1), {
+    session_id: 'a',
+    messages: [record('m1', 'One', { created_at: 1000 }), record('m2', 'Two', { created_at: 2000 }), record('m3', 'Three', { created_at: 3000 })],
+    has_more: true,
+    next_cursor: 'c1',
+    warnings: [],
+  });
+  await flush();
+  assert.ok(timelineButton(h, 'Retry earlier messages'), 'routine unchanged poll with first === 0 and same cursor must preserve olderError');
+
+  // 3. Newest page with first === 0 and UPDATED next_cursor: 'c2' replaces cursor to 'c2' and clears stale olderError.
+  h.node('refresh').dispatch('click');
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), launcher());
+  await flush();
+  h.reply(h.requests('panel_history').at(-1), {
+    session_id: 'a',
+    messages: [record('m1', 'One', { created_at: 1000 }), record('m2', 'Two', { created_at: 2000 }), record('m3', 'Three', { created_at: 3000 })],
+    has_more: true,
+    next_cursor: 'c2',
+    warnings: [],
+  });
+  await flush();
+  assert.equal(h.node('conversation-alert').hidden, true, 'updated cursor at first === 0 must clear stale olderError');
+  const loadOlderBtn = timelineButton(h, 'Load earlier messages');
+  assert.ok(loadOlderBtn);
+  loadOlderBtn.dispatch('click');
+  await flush();
+  assert.equal(h.requests('panel_history').at(-1).message.params.arguments.cursor, 'c2', 'Load earlier messages must use updated cursor c2');
+});
+
+test('R11 C9 P2-3: keepChat retains deselected offline conversations with unsettled settlement_failed receipts in state.outbox', async () => {
+  const h = await live();
+  // Select chat 'd' (no prior last_contact_at) via All tab, send a message whose receipt has primary_note: 'settlement_failed'.
+  h.node('tab-all').dispatch('click');
+  await flush();
+  await h.choose('d', []);
+  type(h, 'Unsettled receipt message');
+  h.node('composer').dispatch('submit');
+  await flush();
+  const sendReq = h.requests('panel_send').at(-1);
+  const id = sendReq.message.params.arguments.message_id;
+  h.reply(sendReq, {
+    delivery: delivery(id, 'Unsettled receipt message', { to: { app: 'claude', id: 'd' }, status: 'submitted', primary_note: 'settlement_failed' }),
+    manual: true,
+    notice_status: 'submitted',
+    outcome: { delivered: true, reason: 'settlement_failed', retry: 'no' },
+  });
+  await flush();
+
+  // Deselect 'd' by switching to 'a'.
+  await h.choose('a', []);
+  assert.equal(h.node('message').value, '');
+
+  // Complete catalog refresh omits 'd' (it went offline and had no server-recorded last_contact_at).
+  const withoutD = panel.sessions.filter(chat => chat.session_id !== 'd');
+  h.node('refresh').dispatch('click');
+  await flush();
+  h.result(h.requests('bridge_panel').at(-1), launcher(withoutD));
+  await flush();
+  h.reply(h.requests('panel_history').at(-1), { session_id: 'a', messages: [], has_more: false, next_cursor: null, warnings: [] });
+  await flush();
+
+  // 'd' MUST still be visible in the sidebar (both All and Messaged tabs) as Not open, and selectable to view its unsettled receipt!
+  const rowInAll = h.node('chat-list').children.find(n => n.dataset.sessionId === 'd');
+  assert.ok(rowInAll, 'deselected offline chat with unsettled outbox receipt must remain in sidebar (All tab)');
+  assert.match(rowInAll.textContent, /Not open/);
+
+  h.node('tab-contacted').dispatch('click');
+  await flush();
+  const rowInMessaged = h.node('chat-list').children.find(n => n.dataset.sessionId === 'd');
+  assert.ok(rowInMessaged, 'deselected offline chat with unsettled outbox receipt must remain accessible in Messaged tab');
+
+  rowInMessaged.dispatch('click');
+  await flush();
+  h.reply(h.requests('panel_history').at(-1), { session_id: 'd', messages: [], has_more: false, next_cursor: null, warnings: [] });
+  await flush();
+  assert.deepEqual(bubbles(h).map(n => n.textContent), ['Unsettled receipt message']);
+});

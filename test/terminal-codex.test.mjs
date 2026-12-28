@@ -15,7 +15,7 @@ import { createClaudeModInbox } from '../lib/providers/claude/mod-inbox.mjs';
 import { canonicalClaudeSocket, resolveClaudeCaller } from '../lib/providers/claude/sessions.mjs';
 import { executeBridgeTool, shouldReportTerminalUnavailable } from '../lib/bridge-service.mjs';
 import { currentTraceId, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
-import { ABNORMAL_CLOSE, DaemonUnavailableError, NOT_RUNNING_MESSAGE, openDaemon, queueToTerminalThread, readDaemonVersions } from '../lib/providers/codex/daemon.mjs';
+import { ABNORMAL_CLOSE, DaemonUnavailableError, NOT_RUNNING_MESSAGE, openDaemon, queueToTerminalThread, readDaemonVersions, TerminalNotLoadedError } from '../lib/providers/codex/daemon.mjs';
 import { publishCodexHost } from '../lib/providers/codex/host.mjs';
 import { codexProvider } from '../lib/providers/codex/index.mjs';
 import { FrameDecoder } from '../lib/providers/codex/ws-jsonrpc.mjs';
@@ -1597,4 +1597,141 @@ test('R10 C3-P2-4 & C3-P2-6: terminalPlan closes pending activeKept before start
   const kill1 = events.indexOf('kill-1');
   const spawn2 = events.indexOf('spawn-2');
   assert.ok(kill1 >= 0 && spawn2 > kill1, `attempt 1 activeKept must be closed before attempt 2 spawns fresh proxy; events=${JSON.stringify(events)}`);
+});
+
+test('R11 C3-P2-1 & C3-P2-2: classifyError prioritizes timeouts over DaemonUnavailableError and daemonInquiry preserves definite DaemonUnavailableError across attempt expiry', async t => {
+  // 1. C3-P2-2: classifyError checks DESKTOP_TIMEOUT/DAEMON_TIMEOUT before ENDPOINT_GONE/DaemonUnavailableError.
+  const preOpenTimeoutErr = Object.assign(
+    new DaemonUnavailableError('The Codex daemon did not answer the connection attempt.'),
+    { code: 'DAEMON_TIMEOUT' },
+  );
+  assert.equal(codexProvider.classifyError(preOpenTimeoutErr), 'route_unverified');
+  assert.equal(codexProvider.classifyError(Object.assign(new Error('rpc timeout'), { code: 'DAEMON_TIMEOUT' })), 'route_unverified');
+  assert.equal(codexProvider.classifyError(Object.assign(new Error('desktop timeout'), { code: 'DESKTOP_TIMEOUT' })), 'route_unverified');
+  assert.equal(codexProvider.classifyError(new DaemonUnavailableError(NOT_RUNNING_MESSAGE)), 'route_unavailable');
+  assert.equal(codexProvider.classifyError(Object.assign(new Error('gone'), { code: 'ENDPOINT_GONE' })), 'route_unavailable');
+  assert.equal(codexProvider.classifyError(new TerminalNotLoadedError('not loaded')), 'target_unavailable');
+
+  // Verify real openDaemon() pre-open timeout produces DaemonUnavailableError with code DAEMON_TIMEOUT -> route_unverified.
+  const origSpawn = childProcess.spawn;
+  let spawnMode = 'silent';
+  let spawnCount = 0;
+  let onUnavailableSpawn = null;
+  const mockSpawn = t.mock.method(childProcess, 'spawn', (cmd, args, opts) => {
+    if (cmd !== 'mock-r11-daemon') return origSpawn(cmd, args, opts);
+    spawnCount++;
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      queueMicrotask(() => child.emit('close', 1, 'SIGTERM'));
+      return true;
+    };
+    if (spawnMode === 'not_running') {
+      queueMicrotask(() => {
+        onUnavailableSpawn?.();
+        child.stderr.end('failed to connect to socket (os error 10061)\n');
+        child.stderr.once('end', () => child.emit('close', 1, null));
+      });
+    }
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mockSpawn.mock.restore(); syncBuiltinESMExports(); });
+
+  spawnMode = 'silent';
+  let realPreOpenTimeout;
+  await assert.rejects(
+    openDaemon({ command: 'mock-r11-daemon', args: [], timeoutMs: 30 }),
+    err => {
+      realPreOpenTimeout = err;
+      return err instanceof DaemonUnavailableError && err.code === 'DAEMON_TIMEOUT';
+    },
+  );
+  assert.equal(codexProvider.classifyError(realPreOpenTimeout), 'route_unverified');
+
+  // 2. C3-P2-1: Non-timeout DaemonUnavailableError thrown right across attempt expiry is tagged route_unavailable
+  //    and preserved by inquire() without retrying or turning into route_unverified / inconclusive.
+  const fixture = await nativeFixture(t);
+  const threadId = randomUUID();
+  const listTool = { name: 'list_threads', namespace: 'codex_app', inputSchema: { type: 'object', properties: { limit: { type: 'integer' } } } };
+  const pipe = await mockPipe(t, {
+    framed: true,
+    onMessage(message, socket) {
+      if (message.method === 'tools/list') {
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id, result: { tools: [messageTool, listTool] } }));
+      } else {
+        socket.write(encodeFrame({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ threads: [{ id: 'desk-r11', kind: 'codex' }] }) }] },
+        }));
+      }
+    },
+  });
+  publishCodexHost({ stateDir: fixture.stateDir, pipePath: pipe.pipePath, threadId: 'ctx-r11' });
+
+  let fakeNow = 10_000;
+  const nowMock = t.mock.method(performance, 'now', () => fakeNow);
+  spawnMode = 'not_running';
+  spawnCount = 0;
+  // Expire the 200 ms daemon attempt deadline right before the definite NOT_RUNNING close lands (keeping Desktop's multi-second budgets intact).
+  onUnavailableSpawn = () => { fakeNow += 500; };
+
+  const listed = await codexProvider.list({}, {}, {
+    stateDir: fixture.stateDir,
+    env: { MULTI_AGENT_BRIDGE_DAEMON: '' },
+    daemon: { command: 'mock-r11-daemon', args: [], timeoutMs: 200 },
+  });
+  assert.equal(spawnCount, 1, 'definite non-timeout DaemonUnavailableError must not be retried by inquire()');
+  assert.deepEqual(listed.warnings, [], 'preserved NOT_RUNNING DaemonUnavailableError must stay hidden for Desktop-only listing');
+  assert.deepEqual(listed.issues, [{ source: 'terminal', reason: 'route_unavailable' }]);
+
+  // Same in deliver() with transport: 'terminal': preserved DaemonUnavailableError falls through to queue instead of rejecting route_unverified.
+  const queue = await fakeQueue(t, { mode: 'ok' });
+  spawnCount = 0;
+  const queued = await codexProvider.deliver({
+    target: { transport: 'terminal' },
+    route: { from: { kind: 'opencode', id: 'sender' }, to: { id: threadId } },
+    who: { kind: 'opencode' },
+    messageId: 'm-r11-daemon-unavail',
+    message: 'hello',
+    config: {
+      stateDir: fixture.stateDir,
+      env: { MULTI_AGENT_BRIDGE_DAEMON: '' },
+      daemon: { command: 'mock-r11-daemon', args: [], timeoutMs: 200 },
+      queue: queue.queue,
+    },
+  });
+  assert.equal(spawnCount, 1, 'resolveTerminalTarget must not retry definite non-timeout DaemonUnavailableError');
+  assert.equal(queued.method, 'queue');
+  assert.equal(queue.queueCalls().length, 1);
+
+  // Contrast: real pre-open DAEMON_TIMEOUT still retries via error.transient = true and ends route_unverified without queueing.
+  nowMock.mock.restore();
+  onUnavailableSpawn = null;
+  spawnMode = 'silent';
+  spawnCount = 0;
+  await assert.rejects(
+    codexProvider.deliver({
+      target: { transport: 'terminal' },
+      route: { from: { kind: 'opencode', id: 'sender' }, to: { id: threadId } },
+      who: { kind: 'opencode' },
+      messageId: 'm-r11-daemon-timeout',
+      message: 'hello',
+      config: {
+        stateDir: fixture.stateDir,
+        env: { MULTI_AGENT_BRIDGE_DAEMON: '' },
+        daemon: { command: 'mock-r11-daemon', args: [], timeoutMs: 35 },
+        queue: queue.queue,
+      },
+    }),
+    err => err.reason === 'route_unverified',
+  );
+  assert.equal(spawnCount, 3, 'pre-open DAEMON_TIMEOUT must still be retried across all 3 inquiry attempts');
+  assert.equal(queue.queueCalls().length, 1, 'timed-out daemon routing must never fall back to queue');
 });

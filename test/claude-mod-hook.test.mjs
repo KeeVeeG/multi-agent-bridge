@@ -740,3 +740,138 @@ test('R10 [C5 P1-2]: clearing stale unsubmittedId before awaitingTake lets polic
     await receiver.close();
   }
 });
+
+test('R11 [C5 P1-1]: schedule catch passes unsubmittedId on hand_off for interrupted claim release denial while omitting id for submitted/ambiguous claims', async () => {
+  const scenarios = [
+    {
+      name: 'interrupted release denied forwards both M1 and M2',
+      failAction: 'release',
+      submit: async () => ({ drop: 'the session was stopped and nobody has sent input since' }),
+      expectedHandOffId: 'm1',
+      expectedForwarded: ['M1 message', 'M2 follower'],
+    },
+    {
+      name: 'submitted settle denied omits id and forwards only M2',
+      failAction: 'settle',
+      submit: async args => ({ text: args.text }),
+      expectedHandOffId: undefined,
+      expectedForwarded: ['M2 follower'],
+    },
+    {
+      name: 'ambiguous abandon denied omits id and forwards only M2',
+      failAction: 'abandon',
+      submit: async () => { throw new Error('lost prompt submit reply'); },
+      expectedHandOffId: undefined,
+      expectedForwarded: ['M2 follower'],
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const hooks = new Map(), timers = [], calls = [], forwarded = [];
+    const queue = [
+      { id: 'm1', text: 'M1 message', queued: true, taken: false },
+      { id: 'm2', text: 'M2 follower', queued: true, taken: false },
+    ];
+    let openCount = 0;
+    const receiver = claudeModReceiver({
+      resolve: async () => ({ sessionId: 'sess-r11-c5', entrypoint: 'cli' }),
+      open: () => {
+        const generation = ++openCount;
+        return {
+          take() {
+            if (generation > 1) return null;
+            const head = queue.find(item => !item.taken);
+            if (!head) return null;
+            head.taken = true;
+            return { id: head.id, text: head.text, queued: head.queued };
+          },
+          renew() {},
+          release(id) {
+            const head = queue[0];
+            if (!head?.taken || head.id !== id) return false;
+            head.taken = false;
+            return true;
+          },
+          async close(pass) {
+            if (!pass?.forward) return;
+            for (const item of queue.splice(0)) {
+              if (item.taken && (pass.exposedId === undefined || pass.exposedId === item.id)) continue;
+              await pass.forward({ text: item.text });
+            }
+          },
+        };
+      },
+      forward: async (_target, item) => { forwarded.push(item.text); },
+    });
+
+    const $ = {
+      plugin: { name: 'multi-agent-bridge' },
+      session: { id: async () => 'sess-r11-c5' },
+      env: { get: async () => 'cli' },
+      settings: { read: async () => undefined },
+      clock: {
+        after(ms, callback) {
+          const timer = { ms, callback, cancelled: false, cancel() { this.cancelled = true; } };
+          timers.push(timer);
+          return timer;
+        },
+      },
+      mcp: {
+        connect: async () => ({ isConnected: true, server: 'own-bridge' }),
+        call: async (_server, _tool, args) => {
+          calls.push(args);
+          if (args.action === scenario.failAction && args.id === 'm1') {
+            return {
+              isError: true,
+              _meta: { 'multi-agent-bridge/outcome': { outcome: { reason: 'access_denied' } } },
+              content: [{ type: 'text', text: 'access_denied' }],
+            };
+          }
+          try {
+            const result = await receiver.call(args, {
+              callerSessionId: 'sess-r11-c5',
+              metadata: { 'claudecode/toolUseId': 'toolu_plugin_test' },
+            });
+            return { structuredContent: result };
+          } catch (error) {
+            return {
+              isError: true,
+              _meta: { 'multi-agent-bridge/outcome': { outcome: { reason: error.reason } } },
+              content: [{ type: 'text', text: error.message }],
+            };
+          }
+        },
+      },
+      prompt: { submit: scenario.submit },
+    };
+
+    try {
+      register((name, fn) => hooks.set(name, fn));
+      await hooks.get('session.start')($, { isInteractive: true, surface: null }, async () => ({}));
+      const tick = async () => {
+        const timer = timers.find(t => !t.cancelled);
+        assert.ok(timer, 'expected scheduled timer');
+        timer.cancel();
+        await timer.callback();
+      };
+      await tick(); // take(m1) -> submit -> disposition fails access_denied -> closeInbox(hand_off)
+      await new Promise(setImmediate);
+      await tick(); // fresh instance polls cleanly
+
+      assert.deepEqual(
+        calls.map(c => [c.action, c.id]),
+        [
+          ['take', undefined],
+          [scenario.failAction, 'm1'],
+          ['hand_off', scenario.expectedHandOffId],
+          ['take', undefined],
+        ],
+        scenario.name,
+      );
+      assert.notEqual(calls[3].instance, calls[0].instance, `${scenario.name}: instance must rotate after hand_off`);
+      assert.deepEqual(forwarded, scenario.expectedForwarded, scenario.name);
+    } finally {
+      await receiver.close();
+    }
+  }
+});

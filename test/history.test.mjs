@@ -782,3 +782,72 @@ test('R10 [C6 P2-3]: historyMetadata bounds mtimeMs and record.timestamp to [0, 
     openMock.mock.restore();
   }
 });
+
+test('R11 [C6 P1-2]: transient root EACCES after Project 0 clears nativeProjects and next_cursor cleanly even if root recovers before final verifyDirectory', async t => {
+  const fixture = await nativeFixture(t);
+  const projectsDir = path.join(fixture.root, 'projects-r11-transient-root');
+  const ordered = ['proj-alpha', 'proj-beta']
+    .map(name => ({ name, key: hash(name) }))
+    .sort((a, b) => (a.key < b.key ? -1 : 1));
+  const proj0Dir = path.join(projectsDir, ordered[0].name);
+  const proj1Dir = path.join(projectsDir, ordered[1].name);
+  const id0 = randomUUID();
+  const id1a = '00000000-0000-4000-8000-000000000001';
+  const id1b = '00000000-0000-4000-8000-000000000002';
+  writeHistory(proj0Dir, id0, [{ type: 'custom-title', sessionId: id0, customTitle: 'Project 0 partial', cwd: fixture.cwd }]);
+  writeHistory(proj1Dir, id1a, [{ type: 'custom-title', sessionId: id1a, customTitle: 'Project 1 first', cwd: fixture.cwd }]);
+  writeHistory(proj1Dir, id1b, [{ type: 'custom-title', sessionId: id1b, customTitle: 'Project 1 second', cwd: fixture.cwd }]);
+
+  const file1a = path.join(proj1Dir, `${id1a}.jsonl`);
+  let now = performance.now();
+  let rootErrorsRemaining = 0;
+  let rootFaultsInjected = 0;
+  const origOpen = fsPromises.open;
+  const origLstat = fsPromises.lstat;
+  const nowMock = t.mock.method(performance, 'now', () => now);
+  const openMock = t.mock.method(fsPromises, 'open', async (target, ...args) => {
+    const handle = await origOpen.call(fsPromises, target, ...args);
+    if (String(target) === file1a) {
+      const origClose = handle.close.bind(handle);
+      handle.close = async () => {
+        const result = await origClose();
+        // After Project 0 is already pushed into nativeProjects and Project 1's first file completes:
+        // trip stopAt on Project 1's second file to populate `next`, then inject a transient 2-call root EACCES
+        // (failing project verifyDirectory and inner catch's root verifyDirectory) that recovers before final checks.
+        now += 60_000;
+        rootErrorsRemaining = 2;
+        return result;
+      };
+    }
+    return handle;
+  });
+  const lstatMock = t.mock.method(fsPromises, 'lstat', async (target, ...args) => {
+    if (rootErrorsRemaining > 0 && String(target) === projectsDir) {
+      rootErrorsRemaining--;
+      rootFaultsInjected++;
+      throw Object.assign(new Error('transient root access denied'), { code: 'EACCES' });
+    }
+    return origLstat.call(fsPromises, target, ...args);
+  });
+  try {
+    const res = await listClaudeConversations({
+      projectsDir,
+      registryDir: path.join(fixture.root, 'absent'),
+      stateDir: fixture.stateDir,
+      ownerThreadId: 'owner-r11-transient-root',
+      exchange: { contacts: new Map(), orders: new Map(), warnings: [] },
+    });
+    assert.equal(rootFaultsInjected, 2, 'transient root EACCES must trigger during Project 1 verification');
+    assert.equal(rootErrorsRemaining, 0, 'root must have recovered before final verification');
+    assert.equal((await fsPromises.lstat(projectsDir)).isDirectory(), true, 'root directory is accessible again');
+    assert.deepEqual(res.conversations, [], 'partial Project 0 native metadata must not leak after root EACCES');
+    assert.equal(res.next_cursor, null, 'mid-project cursor must be cleared after root EACCES');
+    assert.deepEqual(res.warnings, [
+      'The Claude project metadata directory could not be verified; native metadata was skipped. Check read access, then retry.',
+    ]);
+  } finally {
+    lstatMock.mock.restore();
+    openMock.mock.restore();
+    nowMock.mock.restore();
+  }
+});

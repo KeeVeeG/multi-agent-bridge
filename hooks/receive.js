@@ -180,7 +180,7 @@ function schedule($, run, state, delay) {
     try { wait = await receive($, run, state); }
     catch (error) {
       if (run.legacyClaim || (run.disposition && ["invalid_argument", "delivery_unconfirmed", "access_denied"].includes(error?.reason))) {
-        await closeInbox($, run, { action: "hand_off" });
+        await closeInbox($, run, run.unsubmittedId ? { action: "hand_off", id: run.unsubmittedId } : { action: "hand_off" });
       } else run.reconnect = true;
     }
     schedule($, run, state, wait);

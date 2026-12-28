@@ -5,7 +5,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { beforeWrite, monotonicNow, throwIfStopped } from './call-time.mjs';
 import { ensureStateDirectory } from './state-directory.mjs';
 import { defaultStateDir, withStateLockAsync } from './store.mjs';
-import { isWindowsSharingError, parseSnapshotJson, waitForSharingRetry } from './state-files.mjs';
+import { isWindowsSharingError, parseSnapshotJson, syncParentDirSync, waitForSharingRetry } from './state-files.mjs';
 
 const MAX_LEDGER_BYTES = 4 * 1024 * 1024;
 // A single body can take six JSON bytes per UTF-8 byte (escaped control characters).
@@ -38,7 +38,10 @@ export function manualRecordKey(app, sessionId, messageId) {
     : hash(JSON.stringify([app, sessionId, messageId]));
 }
 
-const validOverflowRoute = (paths, key, record) =>
+const validRecordRoute = (paths, key, record) =>
+  keyPattern.test(key) && object(record) &&
+  (record.app === undefined || typeof record.app === 'string') &&
+  (record.app ?? 'claude') === paths.app &&
   typeof record.session_id === 'string' && Boolean(record.session_id.trim()) &&
   Buffer.byteLength(record.session_id) <= 512 &&
   typeof record.message_id === 'string' &&
@@ -265,12 +268,12 @@ async function replaceJson(paths, directories, file, text, signal) {
   try {
     if (signal) beforeWrite(signal);
     assertDirectories(paths, directories);
-    fs.writeFileSync(temporary, text, { flag: 'wx', mode: 0o600 });
+    fs.writeFileSync(temporary, text, { flag: 'wx', mode: 0o600, flush: true });
     const until = monotonicNow() + 1000;
     for (;;) {
       if (signal) beforeWrite(signal);
       assertDirectories(paths, directories);
-      try { fs.renameSync(temporary, file); return; }
+      try { fs.renameSync(temporary, file); break; }
       catch (error) {
         const remaining = until - monotonicNow();
         if (!isWindowsSharingError(error) || remaining <= 0) throw error;
@@ -278,6 +281,7 @@ async function replaceJson(paths, directories, file, text, signal) {
         catch (error) { throwIfStopped(signal); throw error; }
       }
     }
+    syncParentDirSync(file);
   } finally {
     // Temp cleanup cannot turn a committed rename into a failed receipt, or mask the original failure.
     try { fs.unlinkSync(temporary); } catch {}
@@ -520,7 +524,7 @@ export async function visitManualRecords(paths, {
       const { value: metadata, stat: verifiedStat } = metaEntry;
       overflowKeys.add(key);
       const { record, embedded } = metadata;
-      if (sessionId !== undefined && validOverflowRoute(paths, key, record) && record.session_id !== sessionId) return undefined;
+      if (sessionId !== undefined && validRecordRoute(paths, key, record) && record.session_id !== sessionId) return undefined;
       const legacy = records[key];
       return [key, record, legacy, bodyProbe => {
         if (embedded) {
@@ -542,7 +546,7 @@ export async function visitManualRecords(paths, {
   }
   for (const [key, record] of Object.entries(records)) {
     throwIfStopped(signal);
-    if (!overflowKeys.has(key) && (sessionId === undefined || !object(record) || typeof record.session_id !== 'string' || !record.session_id.trim() || record.session_id === sessionId)) {
+    if (!overflowKeys.has(key) && (sessionId === undefined || !validRecordRoute(paths, key, record) || record.session_id === sessionId)) {
       const loadMessage = visit([key, record, undefined, probe => record?.message === undefined ? readBody(paths, directories, key, record, probe) : record.message]);
       if (loadMessage) await read(loadMessage);
     }
@@ -585,7 +589,7 @@ function* readersForSnapshot(paths, directories, records, sessionId, names) {
       const { value: metadata, stat: verifiedStat } = metaEntry;
       overflowKeys.add(key);
       const { record, embedded } = metadata;
-      if (sessionId !== undefined && validOverflowRoute(paths, key, record) && record.session_id !== sessionId) return;
+      if (sessionId !== undefined && validRecordRoute(paths, key, record) && record.session_id !== sessionId) return;
       const legacy = records[key];
       return [key, record, legacy, (bodyProbe = bulk) => {
         if (embedded) {
@@ -599,7 +603,7 @@ function* readersForSnapshot(paths, directories, records, sessionId, names) {
     };
   }
   for (const [key, record] of Object.entries(records)) {
-    if (!overflowKeys.has(key) && (sessionId === undefined || !object(record) || typeof record.session_id !== 'string' || !record.session_id.trim() || record.session_id === sessionId)) {
+    if (!overflowKeys.has(key) && (sessionId === undefined || !validRecordRoute(paths, key, record) || record.session_id === sessionId)) {
       yield () => [key, record, undefined, (probe = bulk) => record?.message === undefined ? readBody(paths, directories, key, record, probe) : record.message];
     }
   }

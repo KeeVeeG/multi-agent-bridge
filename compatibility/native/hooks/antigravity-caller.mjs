@@ -383,7 +383,13 @@ function maybeAutoStartHost({ stateDir, env, spawnImpl, now = Date.now() }) {
     return false;
   }
   const lsKey = computeLsKey(validLsAddress, csrfToken);
-  const reg = inspectAntigravityHostRegistrySync({ stateDir });
+  let reg;
+  try {
+    reg = inspectAntigravityHostRegistrySync({ stateDir });
+  } catch (error) {
+    if (error?.code !== 'HOST_JSON_CORRUPT') throw error;
+    reg = { exists: false, live: [], dead: [] };
+  }
   if (reg.live.some(host => host.lsKey === lsKey && host.callerRoles)) return false;
   if (!claimAutoStartCooldown({ stateDir, lsKey, now })) return false;
   const hostScript = fileURLToPath(HOST_SCRIPT_URL);

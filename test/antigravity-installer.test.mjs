@@ -3752,7 +3752,9 @@ test('R10 C10 P2-3: Antigravity staging destination check uses realpathCanonical
 
   fs.realpathSync.native = target => {
     const resolved = path.resolve(String(target));
-    if (resolved === destResolved) return `\\\\?\\${path.dirname(canonicalRepo)}`;
+    if (resolved === destResolved) {
+      return process.platform === 'win32' ? `\\\\?\\${path.dirname(canonicalRepo)}` : path.dirname(canonicalRepo);
+    }
     return origNative(target);
   };
   fs.realpathSync = Object.assign(target => {
@@ -3770,5 +3772,244 @@ test('R10 C10 P2-3: Antigravity staging destination check uses realpathCanonical
   } finally {
     fs.realpathSync = origRealpath;
     fs.realpathSync.native = origNative;
+  }
+});
+
+test('R11 C10 P1-1: Antigravity delete-pending ENOTEMPTY retries in removeVerifiedTree, resolvePathTypeCollisions, removeTemporaryStage, and scratch rmSync', async t => {
+  // 1. removeVerifiedTree (via backup pruning) retries ENOTEMPTY on subdir & root when readdir lists only expected deleted children,
+  //    and fails closed immediately when an unexpected entry is present.
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.gemini', 'config');
+    const opts = { homeDir, env: {}, log() {}, liveUpgrade: { enabled: true, fileTimeoutMs: 500 } };
+    const first = await main(['--antigravity'], opts);
+    const second = await main(['--antigravity'], opts);
+    assert.ok(second.antigravityBackupDirectory);
+    // Create an older verified backup that pruning will delete via removeVerifiedTree.
+    const olderBackup = path.join(configDir, `.${PLUGIN_NAME}.backup-20000101000000000-00000000-0000-4000-8000-000000000001`);
+    fs.cpSync(second.antigravityBackupDirectory, olderBackup, { recursive: true });
+    const olderSubdir = path.join(olderBackup, 'config');
+    let subdirAttempts = 0;
+    let rootAttempts = 0;
+
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => target => {
+      const resolved = path.resolve(String(target));
+      if (resolved === path.resolve(olderSubdir) && ++subdirAttempts === 1) {
+        throw Object.assign(new Error('delete-pending subdir ENOTEMPTY'), { code: 'ENOTEMPTY' });
+      }
+      if (resolved === path.resolve(olderBackup) && ++rootAttempts === 1) {
+        throw Object.assign(new Error('delete-pending root ENOTEMPTY'), { code: 'ENOTEMPTY' });
+      }
+      return original(target);
+    });
+    const unhookReaddir = hookFs(t, 'readdirSync', original => (target, options) => {
+      const resolved = path.resolve(String(target));
+      if (resolved === path.resolve(olderSubdir) && subdirAttempts === 1) {
+        // Simulate NTFS delete-pending ghost entry (uppercase variant on case-insensitive FS).
+        return [process.platform === 'win32' || process.platform === 'darwin' ? 'PLUGIN-SOURCE.JSON' : 'plugin-source.json'];
+      }
+      if (resolved === path.resolve(olderBackup) && rootAttempts === 1) {
+        return ['.bridge-installed', 'config'];
+      }
+      return original(target, options);
+    });
+
+    const third = await main(['--antigravity'], opts);
+    unhookRmdir();
+    unhookReaddir();
+    assert.equal(third.cleanupPending, undefined, 'transient delete-pending ENOTEMPTY must retry and succeed');
+    assert.equal(subdirAttempts, 2, 'subdir rmdirSync must retry once on expected delete-pending child');
+    assert.equal(rootAttempts, 2, 'root rmdirSync must retry once on expected delete-pending children');
+    assert.equal(fs.existsSync(olderBackup), false, 'older backup must be completely removed');
+
+    // Now simulate an UNEXPECTED entry appearing during ENOTEMPTY -> must fail closed on attempt 1!
+    const strayBackup = path.join(configDir, `.${PLUGIN_NAME}.backup-20000101000000001-00000000-0000-4000-8000-000000000002`);
+    fs.cpSync(third.antigravityBackupDirectory, strayBackup, { recursive: true });
+    const straySubdir = path.join(strayBackup, 'config');
+    let strayAttempts = 0;
+    const unhookStrayRmdir = hookFs(t, 'rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(straySubdir)) {
+        strayAttempts++;
+        fs.writeFileSync(path.join(straySubdir, 'unexpected.txt'), 'keep');
+        throw Object.assign(new Error('unexpected child ENOTEMPTY'), { code: 'ENOTEMPTY' });
+      }
+      return original(target);
+    });
+    const fourth = await main(['--antigravity'], opts);
+    unhookStrayRmdir();
+    assert.equal(fourth.cleanupPending, true, 'unexpected child must fail closed without retrying');
+    assert.equal(strayAttempts, 1, 'unexpected child must abort on attempt 1 (no wait loop)');
+    assert.equal(fs.readFileSync(path.join(straySubdir, 'unexpected.txt'), 'utf8'), 'keep');
+  }
+
+  // 2. resolvePathTypeCollisions retries delete-pending ENOTEMPTY on a colliding directory whose file was just unlinked,
+  //    and removeTemporaryStage retries ENOTEMPTY while rechecking refuseLink on retry.
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.gemini', 'config');
+    const agDestination = path.join(configDir, 'plugins', PLUGIN_NAME);
+    prepareInstallation({ sourceRoot: repoRoot, homeDir, env: {}, codex: false, claude: false, antigravity: true, log() {} });
+
+    // Replace README.md in the existing stage with a directory README.md/nested.txt so upgrade triggers resolvePathTypeCollisions.
+    const collidingDir = path.join(agDestination, 'README.md');
+    fs.unlinkSync(collidingDir);
+    fs.mkdirSync(collidingDir);
+    fs.writeFileSync(path.join(collidingDir, 'nested.txt'), 'old');
+    rewriteStageMarker(agDestination);
+
+    let collideRmdirAttempts = 0;
+    let stageRmAttempts = 0;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('live dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRmdir = hookFs(t, 'rmdirSync', original => target => {
+      if (path.resolve(String(target)) === path.resolve(collidingDir) && ++collideRmdirAttempts === 1) {
+        throw Object.assign(new Error('delete-pending collision ENOTEMPTY'), { code: 'ENOTEMPTY' });
+      }
+      return original(target);
+    });
+    const unhookReaddir = hookFs(t, 'readdirSync', original => (target, options) => {
+      if (path.resolve(String(target)) === path.resolve(collidingDir) && collideRmdirAttempts === 1) {
+        return ['nested.txt'];
+      }
+      return original(target, options);
+    });
+    const unhookRm = hookFs(t, 'rmSync', original => (target, options) => {
+      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.stage-`) && ++stageRmAttempts === 1) {
+        throw Object.assign(new Error('temp stage ENOTEMPTY'), { code: 'ENOTEMPTY' });
+      }
+      return original(target, options);
+    });
+
+    const prepared = prepareInstallation({
+      sourceRoot: repoRoot,
+      homeDir,
+      env: {},
+      codex: false,
+      claude: false,
+      antigravity: true,
+      log() {},
+      liveUpgrade: { enabled: true, dirTimeoutMs: 20, fileTimeoutMs: 500 },
+    });
+    unhookRename();
+    unhookRmdir();
+    unhookReaddir();
+    unhookRm();
+
+    assert.equal(prepared.antigravityInPlaceReplaced, true);
+    assert.equal(collideRmdirAttempts, 2, 'resolvePathTypeCollisions must retry ENOTEMPTY for unlinked child nested.txt');
+    assert.equal(stageRmAttempts, 2, 'removeTemporaryStage must retry ENOTEMPTY when liveUpgrade.enabled=true');
+    assert.equal(fs.lstatSync(collidingDir).isFile(), true, 'colliding directory must be replaced by README.md regular file');
+  }
+
+  // 3. removeTemporaryStage re-checks refuseLink inside the retry loop (swapping stage dir to symlink during ENOTEMPTY retry aborts safely).
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.gemini', 'config');
+    const agDestination = path.join(configDir, 'plugins', PLUGIN_NAME);
+    prepareInstallation({ sourceRoot: repoRoot, homeDir, env: {}, codex: false, claude: false, antigravity: true, log() {} });
+
+    const outsideDir = path.join(homeDir, 'outside-stage-target');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const outsideSentinel = path.join(outsideDir, 'keep.txt');
+    fs.writeFileSync(outsideSentinel, 'do-not-delete');
+
+    let stagePath = null;
+    let swapped = false;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('live dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookRm = hookFs(t, 'rmSync', original => (target, options) => {
+      const targetStr = String(target);
+      if (!swapped && path.basename(targetStr).startsWith(`.${PLUGIN_NAME}.stage-`)) {
+        swapped = true;
+        stagePath = targetStr;
+        const movedAside = `${targetStr}.aside`;
+        fs.renameSync(targetStr, movedAside);
+        fs.symlinkSync(outsideDir, targetStr, process.platform === 'win32' ? 'junction' : 'dir');
+        throw Object.assign(new Error('transient stage rm ENOTEMPTY'), { code: 'ENOTEMPTY' });
+      }
+      return original(target, options);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 20, fileTimeoutMs: 500 },
+      }),
+      /Refusing to replace a symbolic link\./,
+    );
+    unhookRename();
+    unhookRm();
+    assert.equal(swapped, true);
+    assert.ok(stagePath);
+    assert.equal(fs.readFileSync(outsideSentinel, 'utf8'), 'do-not-delete', 'removeTemporaryStage retry must not delete through a swapped symlink');
+  }
+
+  // 4. snapshotDirectory / agBackupDirectory failure-path scratch rmSync retries ENOTEMPTY when liveUpgrade.enabled=true.
+  {
+    const { homeDir } = installerFixture(t);
+    const configDir = path.join(homeDir, '.gemini', 'config');
+    const agDestination = path.join(configDir, 'plugins', PLUGIN_NAME);
+    prepareInstallation({ sourceRoot: repoRoot, homeDir, env: {}, codex: false, claude: false, antigravity: true, log() {} });
+
+    let failedCopy = false;
+    let rmAttempts = 0;
+    const unhookRename = hookFs(t, 'renameSync', original => (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(agDestination) && path.basename(String(to)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        throw Object.assign(new Error('dir lock EBUSY'), { code: 'EBUSY' });
+      }
+      return original(from, to);
+    });
+    const unhookCopy = hookFs(t, 'copyFileSync', original => (src, dst, mode) => {
+      if (!failedCopy && path.resolve(String(src)).startsWith(path.resolve(agDestination)) && path.basename(String(dst)).endsWith('.mjs')) {
+        failedCopy = true;
+        throw Object.assign(new Error('snapshot copy EIO'), { code: 'EIO' });
+      }
+      return original(src, dst, mode);
+    });
+    const unhookRm = hookFs(t, 'rmSync', original => (target, options) => {
+      if (path.basename(String(target)).startsWith(`.${PLUGIN_NAME}.backup-`)) {
+        rmAttempts++;
+        if (rmAttempts === 1) throw Object.assign(new Error('scratch rm ENOTEMPTY'), { code: 'ENOTEMPTY' });
+      }
+      return original(target, options);
+    });
+
+    assert.throws(
+      () => prepareInstallation({
+        sourceRoot: repoRoot,
+        homeDir,
+        env: {},
+        codex: false,
+        claude: false,
+        antigravity: true,
+        log() {},
+        liveUpgrade: { enabled: true, dirTimeoutMs: 20, fileTimeoutMs: 500 },
+      }),
+      /EIO/,
+    );
+    unhookRename();
+    unhookCopy();
+    unhookRm();
+
+    assert.equal(rmAttempts, 2, 'snapshotDirectory failure-path rmSync must retry transient ENOTEMPTY');
+    assert.deepEqual(
+      fs.readdirSync(configDir).filter(name => name.startsWith(`.${PLUGIN_NAME}.backup-`)),
+      [],
+      'failed snapshot backup dir must be removed after ENOTEMPTY retry',
+    );
   }
 });

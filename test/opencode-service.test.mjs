@@ -53,8 +53,41 @@ async function startStubServer(t, handler) {
 
 function makeTempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-svc-'));
+  if (process.platform !== 'win32') fs.chmodSync(dir, 0o700);
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+function win32StateDirShim(realDir) {
+  const virtualDir = 'C:\\opencode-state';
+  const realRoot = fs.realpathSync(realDir);
+  const toReal = target => {
+    const norm = path.win32.normalize(target);
+    if (norm === virtualDir) return realDir;
+    if (norm.startsWith(`${virtualDir}\\`)) {
+      return path.join(realDir, ...norm.slice(virtualDir.length + 1).split('\\'));
+    }
+    return target;
+  };
+  const toVirtual = resolved => {
+    if (resolved === realRoot) return virtualDir;
+    if (resolved.startsWith(`${realRoot}${path.sep}`)) {
+      return path.win32.join(virtualDir, resolved.slice(realRoot.length + 1).split(path.sep).join('\\'));
+    }
+    return resolved;
+  };
+  return {
+    stateDir: virtualDir,
+    fsImpl: {
+      lstatSync: (p, ...args) => fs.lstatSync(toReal(p), ...args),
+      readdirSync: (p, ...args) => fs.readdirSync(toReal(p), ...args),
+      realpathSync: (p, ...args) => toVirtual(fs.realpathSync(toReal(p), ...args)),
+      openSync: (p, ...args) => fs.openSync(toReal(p), ...args),
+      fstatSync: (...args) => fs.fstatSync(...args),
+      readSync: (...args) => fs.readSync(...args),
+      closeSync: (...args) => fs.closeSync(...args),
+    },
+  };
 }
 
 test('validateLoopbackUrl enforces strict loopback http:// URLs and never leaks credentials in errors', () => {
@@ -1090,7 +1123,7 @@ test('R2-C5#2: readServiceRegistrationOnce uses bigint stats, checks 64-bit NTFS
   const root = makeTempDir(t);
   const serviceFile = path.join(root, 'service.json');
   const payload = JSON.stringify({ url: 'http://127.0.0.1:4096', pid: process.pid, version: '2.5.0' });
-  fs.writeFileSync(serviceFile, payload);
+  fs.writeFileSync(serviceFile, payload, { mode: 0o600 });
   const payloadBytes = BigInt(Buffer.byteLength(payload));
   const baseIno = 9007199254740992n; // 2^53: baseIno and baseIno + 1n are indistinguishable as IEEE-754 Number!
 
@@ -1387,6 +1420,7 @@ test('R9 [C7 P2-6]: requestBounded tags pre-dispatch abort/budget errors with de
 test('R10 [C6 P1-1]: sibling registration sorting aligns mixed-case Windows SERVICE-*.json and prefix-sharing channels deterministically', async t => {
   const stateDir = makeTempDir(t);
   const entries = [
+    ['service.json', 4450],
     ['SERVICE-zeta.JSON', 4451],
     ['service-dev.json', 4452],
     ['SERVICE-dev-1.json', 4453],
@@ -1394,18 +1428,35 @@ test('R10 [C6 P1-1]: sibling registration sorting aligns mixed-case Windows SERV
     ['SERVICE-v2.1.JSON', 4455],
     ['service-Beta.json', 4456],
     ['SERVICE-alpha.json', 4457],
+    ['service-default.json', 4458],
   ];
   for (const [name, port] of entries) {
-    fs.writeFileSync(path.join(stateDir, name), JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid }));
+    fs.writeFileSync(
+      path.join(stateDir, name),
+      JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid }),
+      { mode: 0o600 },
+    );
   }
 
-  // Verify both sync and async discovery sort identically on Windows (case-insensitive primary, code-unit tie-break).
+  // Verify both sync and async discovery sort identically on Windows (case-insensitive primary, code-unit tie-break)
+  // and assign distinct sortKey values for service.json ('') vs service-default.json ('service-default.json').
+  const win32 = win32StateDirShim(stateDir);
   for (const discover of [discoverOpenCodeRegistrations, discoverOpenCodeRegistrationsAsync]) {
-    const res = await discover({ env: {}, platform: 'win32', opencode: { stateDir } });
+    const res = await discover({ env: {}, platform: 'win32', opencode: { stateDir: win32.stateDir, fs: win32.fsImpl } });
     assert.equal(res.issues.length, 0);
     assert.deepEqual(
-      res.registrations.map(r => r.channel),
-      ['alpha', 'Beta', 'dev-1', 'dev', 'v2.1', 'v2', 'zeta'],
+      res.registrations.map(r => [r.channel, r.sortKey]),
+      [
+        ['default', ''],
+        ['alpha', 'service-alpha.json'],
+        ['Beta', 'service-Beta.json'],
+        ['default', 'service-default.json'],
+        ['dev-1', 'service-dev-1.json'],
+        ['dev', 'service-dev.json'],
+        ['v2.1', 'service-v2.1.json'],
+        ['v2', 'service-v2.json'],
+        ['zeta', 'service-zeta.json'],
+      ],
     );
   }
 });
@@ -1515,7 +1566,7 @@ test('R10 [C7 P1-1]: preDispatchStopError preserves BRIDGE_OUTPUT_BUSY / server_
 test('R10 [C7 P1-2]: readServiceRegistrationOnce opens with O_NONBLOCK and fails closed immediately if a FIFO is swapped before openSync', async t => {
   const stateDir = makeTempDir(t);
   const serviceFile = path.join(stateDir, 'service.json');
-  fs.writeFileSync(serviceFile, JSON.stringify({ url: 'http://127.0.0.1:4096', pid: process.pid }));
+  fs.writeFileSync(serviceFile, JSON.stringify({ url: 'http://127.0.0.1:4096', pid: process.pid }), { mode: 0o600 });
 
   const expectedFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 
@@ -1580,5 +1631,225 @@ test('R10 [C7 P1-2]: readServiceRegistrationOnce opens with O_NONBLOCK and fails
     assert.equal(closes, 1, 'opened FIFO descriptor must be closed in finally');
     assert.equal(res.registrations.length, 0);
     assert.equal(res.issues[0]?.reason, 'state_unavailable');
+  }
+});
+
+test('R11 [C7 P2-1]: pre-connect aborts/errors/timeouts on mutating requestBounded preserve server_busy/deadline/cancelled with deliveryUnknown=false while post-connect aborts remain delivery_unconfirmed', async t => {
+  // 1. Pre-connect onAbort during pending POST preserves server_busy, deadline, and cancelled (never rewritten to route_unavailable).
+  {
+    const makePendingHttpMock = () => t.mock.method(http, 'request', () => {
+      const req = new EventEmitter();
+      req.destroy = () => {};
+      req.end = () => {};
+      return req;
+    });
+
+    // (a) Frozen BRIDGE_OUTPUT_BUSY abort while POST connect is pending.
+    {
+      const reqMock = makePendingHttpMock();
+      const busyReason = Object.freeze(Object.assign(
+        new Error('The reply stream is busy.'),
+        { code: 'BRIDGE_OUTPUT_BUSY', reason: 'server_busy' },
+      ));
+      const ac = new AbortController();
+      const trigger = setTimeout(() => ac.abort(busyReason), 20);
+      try {
+        let caught;
+        await assert.rejects(
+          requestBounded('http://127.0.0.1:4361/api/session/ses_pre/prompt', {
+            method: 'POST',
+            body: '{}',
+            signal: ac.signal,
+            timeoutMs: 5_000,
+          }),
+          err => { caught = err; return true; },
+        );
+        assert.notEqual(caught, busyReason);
+        assert.equal(caught.code, 'BRIDGE_OUTPUT_BUSY');
+        assert.equal(caught.reason, 'server_busy');
+        assert.equal(caught.deliveryUnknown, false);
+        assert.equal(Object.hasOwn(busyReason, 'deliveryUnknown'), false);
+      } finally {
+        clearTimeout(trigger);
+        reqMock.mock.restore();
+      }
+    }
+
+    // (b) Call deadline (BRIDGE_DEADLINE) firing while POST connect is pending.
+    {
+      const reqMock = makePendingHttpMock();
+      const call = startCall({ deadlineMs: 40 });
+      const keepAlive = setTimeout(() => {}, 2_000);
+      try {
+        await assert.rejects(
+          requestBounded('http://127.0.0.1:4362/api/session/ses_pre/prompt', {
+            method: 'POST',
+            body: '{}',
+            signal: call.signal,
+            timeoutMs: 5_000,
+          }),
+          err => err.code === 'BRIDGE_DEADLINE' && err.reason === 'deadline' && err.deliveryUnknown === false,
+        );
+      } finally {
+        clearTimeout(keepAlive);
+        call.dispose();
+        reqMock.mock.restore();
+      }
+    }
+
+    // (c) User cancel (AbortError) firing while POST connect is pending.
+    {
+      const reqMock = makePendingHttpMock();
+      const ac = new AbortController();
+      const trigger = setTimeout(() => ac.abort(new Error('user-cancel')), 20);
+      try {
+        await assert.rejects(
+          requestBounded('http://127.0.0.1:4363/api/session/ses_pre/prompt', {
+            method: 'POST',
+            body: '{}',
+            signal: ac.signal,
+            timeoutMs: 5_000,
+          }),
+          err => err.name === 'AbortError' && err.reason === 'cancelled' && err.deliveryUnknown === false,
+        );
+      } finally {
+        clearTimeout(trigger);
+        reqMock.mock.restore();
+      }
+    }
+  }
+
+  // 2. Pre-connect req.on('error') when signal is already aborted preserves true stop reason/code and deliveryUnknown=false.
+  {
+    for (const [label, makeAbort] of [
+      ['server_busy', () => {
+        const reason = Object.freeze(Object.assign(new Error('Busy'), { code: 'BRIDGE_OUTPUT_BUSY', reason: 'server_busy' }));
+        return { reason, check: err => err.code === 'BRIDGE_OUTPUT_BUSY' && err.reason === 'server_busy' && err.deliveryUnknown === false };
+      }],
+      ['cancelled', () => ({
+        reason: new Error('cancel'),
+        check: err => err.name === 'AbortError' && err.reason === 'cancelled' && err.deliveryUnknown === false,
+      })],
+    ]) {
+      const { reason, check } = makeAbort();
+      const ac = new AbortController();
+      let reqInstance;
+      // Add an abort listener BEFORE requestBounded's listener so req emits 'error' while signal.aborted is true before onAbort runs.
+      ac.signal.addEventListener('abort', () => {
+        reqInstance?.emit('error', Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }));
+      }, { once: true });
+      const reqMock = t.mock.method(http, 'request', () => {
+        reqInstance = new EventEmitter();
+        reqInstance.destroy = () => {};
+        reqInstance.end = () => {
+          queueMicrotask(() => ac.abort(reason));
+        };
+        return reqInstance;
+      });
+      try {
+        await assert.rejects(
+          requestBounded('http://127.0.0.1:4364/api/session/ses_pre/prompt', {
+            method: 'POST',
+            body: '{}',
+            signal: ac.signal,
+            timeoutMs: 5_000,
+          }),
+          check,
+          `pre-connect req.on('error') with aborted signal (${label}) must preserve true stop error`,
+        );
+      } finally {
+        reqMock.mock.restore();
+      }
+    }
+  }
+
+  // 3. Pre-connect timer firing when signal is already aborted preserves true stop reason/code and deliveryUnknown=false.
+  {
+    const busyReason = Object.freeze(Object.assign(new Error('Busy'), { code: 'BRIDGE_OUTPUT_BUSY', reason: 'server_busy' }));
+    const fakeSignal = {
+      aborted: false,
+      reason: undefined,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const origSetTimeout = globalThis.setTimeout;
+    const reqMock = t.mock.method(http, 'request', () => {
+      const req = new EventEmitter();
+      req.destroy = () => {};
+      req.end = () => {
+        fakeSignal.aborted = true;
+        fakeSignal.reason = busyReason;
+      };
+      return req;
+    });
+    const timerMock = t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => origSetTimeout(fn, Math.min(ms, 20), ...args));
+    const keepAlive = origSetTimeout(() => {}, 2_000);
+    try {
+      await assert.rejects(
+        requestBounded('http://127.0.0.1:4365/api/session/ses_pre/prompt', {
+          method: 'POST',
+          body: '{}',
+          signal: fakeSignal,
+          timeoutMs: 25,
+        }),
+        err => err.code === 'BRIDGE_OUTPUT_BUSY' && err.reason === 'server_busy' && err.deliveryUnknown === false,
+      );
+    } finally {
+      clearTimeout(keepAlive);
+      timerMock.mock.restore();
+      reqMock.mock.restore();
+    }
+  }
+
+  // 4. End-to-end sendOpenCodePrompt: pre-connect abort preserves server_busy (deliveryUnknown=false); post-connect abort remains delivery_unconfirmed (deliveryUnknown=true).
+  {
+    const busyReason = Object.freeze(Object.assign(new Error('Busy'), { code: 'BRIDGE_OUTPUT_BUSY', reason: 'server_busy' }));
+    for (const connectedPost of [false, true]) {
+      const ac = new AbortController();
+      const reqMock = t.mock.method(http, 'request', (options, cb) => {
+        const req = new EventEmitter();
+        req.destroy = () => {};
+        req.end = () => {
+          if (options.method === 'GET' && options.path === '/api/info') {
+            const socket = { remoteAddress: '127.0.0.1' };
+            req.emit('socket', socket);
+            const body = JSON.stringify({ version: '2.5.0', pid: process.pid });
+            const res = new EventEmitter();
+            res.socket = socket;
+            res.statusCode = 200;
+            res.headers = { 'content-length': String(Buffer.byteLength(body)) };
+            res.complete = true;
+            res.destroy = () => {};
+            cb(res);
+            queueMicrotask(() => {
+              res.emit('data', Buffer.from(body));
+              res.emit('end');
+            });
+            return;
+          }
+          if (connectedPost) {
+            req.emit('socket', { remoteAddress: '127.0.0.1' });
+          }
+          queueMicrotask(() => ac.abort(busyReason));
+        };
+        return req;
+      });
+      try {
+        await assert.rejects(
+          sendOpenCodePrompt({
+            sessionId: 'ses_pre_post',
+            messageId: `msg-pre-post-${connectedPost}`,
+            text: 'Check connect boundary',
+            signal: ac.signal,
+            opencode: { url: 'http://127.0.0.1:4366' },
+          }),
+          err => connectedPost
+            ? (err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true)
+            : (err.code === 'BRIDGE_OUTPUT_BUSY' && err.reason === 'server_busy' && err.deliveryUnknown === false),
+        );
+      } finally {
+        reqMock.mock.restore();
+      }
+    }
   }
 });

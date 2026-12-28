@@ -52,6 +52,45 @@ async function startOpenCodeStub(t, handler) {
   return { url: `http://127.0.0.1:${server.address().port}`, requests };
 }
 
+function makePrivateTempDir(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  if (process.platform !== 'win32') fs.chmodSync(dir, 0o700);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function win32StateDirShim(realDir) {
+  const virtualDir = 'C:\\opencode-state';
+  const realRoot = fs.realpathSync(realDir);
+  const toReal = target => {
+    const norm = path.win32.normalize(target);
+    if (norm === virtualDir) return realDir;
+    if (norm.startsWith(`${virtualDir}\\`)) {
+      return path.join(realDir, ...norm.slice(virtualDir.length + 1).split('\\'));
+    }
+    return target;
+  };
+  const toVirtual = resolved => {
+    if (resolved === realRoot) return virtualDir;
+    if (resolved.startsWith(`${realRoot}${path.sep}`)) {
+      return path.win32.join(virtualDir, resolved.slice(realRoot.length + 1).split(path.sep).join('\\'));
+    }
+    return resolved;
+  };
+  return {
+    stateDir: virtualDir,
+    fsImpl: {
+      lstatSync: (p, ...args) => fs.lstatSync(toReal(p), ...args),
+      readdirSync: (p, ...args) => fs.readdirSync(toReal(p), ...args),
+      realpathSync: (p, ...args) => toVirtual(fs.realpathSync(toReal(p), ...args)),
+      openSync: (p, ...args) => fs.openSync(toReal(p), ...args),
+      fstatSync: (...args) => fs.fstatSync(...args),
+      readSync: (...args) => fs.readSync(...args),
+      closeSync: (...args) => fs.closeSync(...args),
+    },
+  };
+}
+
 test('listOpenCodeSessions sends exact v2 query, filters subagents/archived/invalid IDs, merges active status, and normalizes timestamps & cursors', async t => {
   const password = 'LIST_PASSWORD_1';
   const expectedAuth = basicAuthHeader('opencode', password);
@@ -1253,12 +1292,12 @@ test('R9 [C6 P1-1]: fetchSessionsPage bounds /api/session/active below call dead
 });
 
 test('R9 [C6 P1-4]: getOpenCodeSession refreshes disk discovery once on target_unavailable when registrations change and makes zero extra HTTP calls otherwise', async t => {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r9-get-'));
-  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const stateDir = makePrivateTempDir(t, 'bridge-oc-r9-get-');
 
   const writeReg = (file, port, pid = process.pid) => fs.writeFileSync(
     path.join(stateDir, file),
     JSON.stringify({ url: `http://127.0.0.1:${port}`, pid, version: '2.6.0' }),
+    { mode: 0o600 },
   );
   writeReg('service.json', 4301);
 
@@ -1312,7 +1351,7 @@ test('R9 [C6 P1-4]: getOpenCodeSession refreshes disk discovery once on target_u
       if (pathname === '/api/info') return Response.json({ version: '2.6.0', pid: process.pid });
       if (port === '4301' && corruptOnMiss) {
         corruptOnMiss = false;
-        fs.writeFileSync(path.join(stateDir, 'service-corrupt.json'), '{bad-json');
+        fs.writeFileSync(path.join(stateDir, 'service-corrupt.json'), '{bad-json', { mode: 0o600 });
       }
       return new Response(null, { status: 404 });
     },
@@ -1326,11 +1365,10 @@ test('R9 [C6 P1-4]: getOpenCodeSession refreshes disk discovery once on target_u
 test('R9 [C6 P2-1, P2-2, P2-3]: pinned pagination ignores unrelated corrupt siblings, channel-transition cursors survive vanished prior channels, and non-advancing cursors fail with protocol_incompatible', async t => {
   // 1. [C6 P2-1] Unrelated corrupt sibling must not mask serviceChanged stale-cursor or route_unverified timeout on pinned page.
   {
-    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r9-p21-'));
-    t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+    const stateDir = makePrivateTempDir(t, 'bridge-oc-r9-p21-');
     fs.writeFileSync(path.join(stateDir, 'service.json'), JSON.stringify({
       url: 'http://127.0.0.1:4311', pid: process.pid, version: '2.6.0',
-    }));
+    }), { mode: 0o600 });
 
     let infoMode = 'ok';
     const opencode = {
@@ -1341,7 +1379,13 @@ test('R9 [C6 P2-1, P2-2, P2-3]: pinned pagination ignores unrelated corrupt sibl
           if (infoMode === 'changed') return Response.json({ pid: process.pid, version: '2.7.0' });
           if (infoMode === 'timeout') {
             return new Promise((_resolve, reject) => {
-              signal?.addEventListener('abort', () => reject(Object.assign(new Error('timeout'), { name: 'AbortError' })), { once: true });
+              const keepAlive = setTimeout(() => {}, 2_000);
+              const onAbort = () => {
+                clearTimeout(keepAlive);
+                reject(Object.assign(new Error('timeout'), { name: 'AbortError' }));
+              };
+              if (signal?.aborted) onAbort();
+              else signal?.addEventListener('abort', onAbort, { once: true });
             });
           }
           return Response.json({ pid: process.pid, version: '2.6.0' });
@@ -1355,14 +1399,14 @@ test('R9 [C6 P2-1, P2-2, P2-3]: pinned pagination ignores unrelated corrupt sibl
     assert.ok(page1.nextCursor);
 
     // Add unrelated corrupt sibling file before page 2!
-    fs.writeFileSync(path.join(stateDir, 'service-corrupt.json'), '{not-json');
+    fs.writeFileSync(path.join(stateDir, 'service-corrupt.json'), '{not-json', { mode: 0o600 });
 
     // (a) serviceChanged (version mismatch on pinned service): without clearing issues, corrupt sibling would mask as state_unavailable!
     // Write matching version in service.json? Wait: service.json has version '2.6.0' -> probe returns route_unverified on version mismatch.
     // Use no version pin in service.json so expectedService.version check triggers serviceChanged: true!
     fs.writeFileSync(path.join(stateDir, 'service.json'), JSON.stringify({
       url: 'http://127.0.0.1:4311', pid: process.pid,
-    }));
+    }), { mode: 0o600 });
     infoMode = 'changed';
     await assert.rejects(
       listOpenCodeSessions({ env: {}, opencode, cursor: page1.nextCursor }),
@@ -1381,11 +1425,11 @@ test('R9 [C6 P2-1, P2-2, P2-3]: pinned pagination ignores unrelated corrupt sibl
 
   // 2. [C6 P2-2] Channel-transition cursor (!page.cursor) survives disappearance/rotation of exhausted prior disk channel in disk order.
   {
-    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r9-p22-'));
-    t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+    const stateDir = makePrivateTempDir(t, 'bridge-oc-r9-p22-');
     const writeCh = (name, port) => fs.writeFileSync(
       path.join(stateDir, name),
       JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid, version: '2.6.0' }),
+      { mode: 0o600 },
     );
     writeCh('service.json', 4321);
     writeCh('service-alpha.json', 4322);
@@ -1616,11 +1660,11 @@ test('R9 [C7 P1-2]: Transfer-Encoding: identity (and non-final chunked) 409 + TC
 test('R10 [C6 P1-1]: vanished channel pagination uses service-${channel}.json sort keys so prefix-sharing and mixed-case channels never drop or duplicate', async t => {
   // 1. Hyphenated & dotted prefix-sharing channels: service-dev-1.json < service-dev.json and service-v2.1.json < service-v2.json
   {
-    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r10-prefix-'));
-    t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+    const stateDir = makePrivateTempDir(t, 'bridge-oc-r10-prefix-');
     const writeCh = (name, port) => fs.writeFileSync(
       path.join(stateDir, name),
       JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid, version: '2.6.0' }),
+      { mode: 0o600 },
     );
     writeCh('service-dev-1.json', 4401);
     writeCh('service-dev.json', 4402);
@@ -1676,20 +1720,21 @@ test('R10 [C6 P1-1]: vanished channel pagination uses service-${channel}.json so
 
   // 2. Mixed-case Windows SERVICE-*.json filenames align between disk ordering and vanished-channel pagination
   {
-    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r10-case-'));
-    t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+    const realStateDir = makePrivateTempDir(t, 'bridge-oc-r10-case-');
     const files = new Map([
       ['SERVICE-alpha.JSON', JSON.stringify({ url: 'http://127.0.0.1:4411', pid: process.pid, version: '2.6.0' })],
       ['service-Beta.json', JSON.stringify({ url: 'http://127.0.0.1:4412', pid: process.pid, version: '2.6.0' })],
       ['SERVICE-gamma.json', JSON.stringify({ url: 'http://127.0.0.1:4413', pid: process.pid, version: '2.6.0' })],
     ]);
     for (const [name, content] of files) {
-      fs.writeFileSync(path.join(stateDir, name), content);
+      fs.writeFileSync(path.join(realStateDir, name), content, { mode: 0o600 });
     }
 
+    const win32 = win32StateDirShim(realStateDir);
     const visited = [];
     const opencode = {
-      stateDir,
+      stateDir: win32.stateDir,
+      fs: win32.fsImpl,
       fetch: async url => {
         const { port, pathname } = new URL(url);
         if (pathname === '/api/info') return Response.json({ pid: process.pid, version: '2.6.0' });
@@ -1704,14 +1749,14 @@ test('R10 [C6 P1-1]: vanished channel pagination uses service-${channel}.json so
     assert.ok(p1.nextCursor);
 
     // Remove SERVICE-alpha.JSON -> must advance to service-Beta.json (NOT drop mixed-case Beta!)
-    fs.unlinkSync(path.join(stateDir, 'SERVICE-alpha.JSON'));
+    fs.unlinkSync(path.join(realStateDir, 'SERVICE-alpha.JSON'));
     const p2 = await listOpenCodeSessions({ env: {}, opencode, platform: 'win32', cursor: p1.nextCursor });
     assert.deepEqual(p2.conversations.map(c => c.id), ['ses_4412']);
     assert.ok(p2.nextCursor);
 
     // Remove service-Beta.json and restore SERVICE-alpha.JSON -> must skip alpha and advance to SERVICE-gamma.json
-    fs.unlinkSync(path.join(stateDir, 'service-Beta.json'));
-    fs.writeFileSync(path.join(stateDir, 'SERVICE-alpha.JSON'), files.get('SERVICE-alpha.JSON'));
+    fs.unlinkSync(path.join(realStateDir, 'service-Beta.json'));
+    fs.writeFileSync(path.join(realStateDir, 'SERVICE-alpha.JSON'), files.get('SERVICE-alpha.JSON'), { mode: 0o600 });
     const p3 = await listOpenCodeSessions({ env: {}, opencode, platform: 'win32', cursor: p2.nextCursor });
     assert.deepEqual(p3.conversations.map(c => c.id), ['ses_4413']);
     assert.equal(p3.nextCursor, null);
@@ -1720,17 +1765,17 @@ test('R10 [C6 P1-1]: vanished channel pagination uses service-${channel}.json so
 });
 
 test('R10 [C6 P2-1]: initial paginated listing warns when sibling registrations are damaged and listPanelCatalog forwards only allowlisted warnings', async t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r10-issues-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const root = makePrivateTempDir(t, 'bridge-oc-r10-issues-');
   const ocDir = path.join(root, 'opencode');
-  fs.mkdirSync(ocDir, { recursive: true });
+  fs.mkdirSync(ocDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') fs.chmodSync(ocDir, 0o700);
   fs.writeFileSync(path.join(ocDir, 'service.json'), JSON.stringify({
     url: 'http://127.0.0.1:4421', pid: process.pid, version: '2.6.0',
-  }));
+  }), { mode: 0o600 });
   fs.writeFileSync(path.join(ocDir, 'service-beta.json'), JSON.stringify({
     url: 'http://127.0.0.1:4422', pid: process.pid, version: '2.6.0',
-  }));
-  fs.writeFileSync(path.join(ocDir, 'service-corrupt.json'), '{not-valid-json');
+  }), { mode: 0o600 });
+  fs.writeFileSync(path.join(ocDir, 'service-corrupt.json'), '{not-valid-json', { mode: 0o600 });
 
   const fetch = async url => {
     const { port, pathname } = new URL(url);
@@ -1786,4 +1831,181 @@ test('R10 [C6 P2-1]: initial paginated listing warns when sibling registrations 
   });
   assert.deepEqual(seamPanel.warnings, [OPENCODE_REGISTRATION_ISSUES_WARNING]);
   assert.deepEqual(seamPanel.publicWarnings, [OPENCODE_REGISTRATION_ISSUES_WARNING]);
+});
+
+test('R11 [C6 P1-3]: multi-channel session lookup continues past channel-1 503/401/timeout errors to healthy channel 2, and reports failures instead of false target_unavailable when no channel owns the session', async t => {
+  const stateDir = makePrivateTempDir(t, 'bridge-oc-r11-p13-');
+  const writeReg = (file, port) => fs.writeFileSync(
+    path.join(stateDir, file),
+    JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid, version: '2.6.0' }),
+    { mode: 0o600 },
+  );
+  writeReg('service.json', 4461);
+  writeReg('service-beta.json', 4462);
+
+  for (const [mode, expectedReason] of [
+    ['503', 'route_unavailable'],
+    ['401', 'route_unverified'],
+    ['timeout', 'route_unverified'],
+  ]) {
+    let channel2HasSession = true;
+    const seen = [];
+    const opencode = {
+      stateDir,
+      fetch: async (url, { signal }) => {
+        const { port, pathname } = new URL(url);
+        seen.push(`${port}${pathname}`);
+        if (pathname === '/api/info') return Response.json({ pid: process.pid, version: '2.6.0' });
+        if (port === '4461') {
+          if (mode === '503') return new Response('starting', { status: 503 });
+          if (mode === '401') return new Response('unauthorized', { status: 401 });
+          return new Promise((_resolve, reject) => {
+            const keepAlive = setTimeout(() => {}, 2_000);
+            const onAbort = () => {
+              clearTimeout(keepAlive);
+              reject(Object.assign(new Error('timeout'), { name: 'AbortError' }));
+            };
+            if (signal?.aborted) onAbort();
+            else signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        }
+        if (channel2HasSession) {
+          return Response.json({ data: { id: 'ses_on_ch2', title: `Found after ${mode}` } });
+        }
+        return new Response(null, { status: 404 });
+      },
+    };
+
+    // 1. Healthy channel 2 owns the session -> resolves despite channel 1 failing /api/session/:id.
+    const found = await getOpenCodeSession({ env: {}, sessionId: 'ses_on_ch2', opencode, timeoutMs: 80 });
+    assert.equal(found.session.id, 'ses_on_ch2', `${mode}: must resolve session on channel 2`);
+    assert.equal(found.serviceIdentity.channel, 'beta');
+    assert.ok(seen.includes('4461/api/session/ses_on_ch2'));
+    assert.ok(seen.includes('4462/api/session/ses_on_ch2'));
+
+    // 2. Neither channel owns the session -> reports channel 1 failure rather than false target_unavailable.
+    seen.length = 0;
+    channel2HasSession = false;
+    await assert.rejects(
+      getOpenCodeSession({ env: {}, sessionId: 'ses_absent', opencode, timeoutMs: 80 }),
+      err => err.reason === expectedReason && err.liveServiceError === true,
+      `${mode}: must report ${expectedReason} instead of false target_unavailable when channel 2 returns 404`,
+    );
+    assert.ok(seen.includes('4461/api/session/ses_absent'));
+    assert.ok(seen.includes('4462/api/session/ses_absent'));
+  }
+
+  // 3. access_denied from readSession still aborts immediately without probing channel 2.
+  const { resolveLiveOpenCodeService } = await import('../lib/providers/opencode/service.mjs');
+  const probed = [];
+  await assert.rejects(
+    resolveLiveOpenCodeService({
+      env: {},
+      opencode: {
+        stateDir,
+        fetch: async url => {
+          const { port } = new URL(url);
+          probed.push(port);
+          return Response.json({ pid: process.pid, version: '2.6.0' });
+        },
+      },
+      readSession: async () => {
+        const err = new Error('blocked');
+        err.reason = 'access_denied';
+        throw err;
+      },
+    }),
+    err => err.reason === 'access_denied',
+  );
+  assert.deepEqual(probed, ['4461']);
+});
+
+test('R11 [C6 P2-1]: primary service.json and sibling service-default.json keep distinct sortKeys and never collide during pagination or vanished-channel recovery', async t => {
+  // 1. Both service.json and service-default.json present alongside alpha & gamma — normal + vanished-channel pagination.
+  {
+    const stateDir = makePrivateTempDir(t, 'bridge-oc-r11-default-');
+    const writeCh = (name, port) => fs.writeFileSync(
+      path.join(stateDir, name),
+      JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid, version: '2.6.0' }),
+      { mode: 0o600 },
+    );
+    writeCh('service.json', 4471);
+    writeCh('service-alpha.json', 4472);
+    writeCh('service-default.json', 4473);
+    writeCh('service-gamma.json', 4474);
+
+    const visited = [];
+    const opencode = {
+      stateDir,
+      fetch: async url => {
+        const { port, pathname } = new URL(url);
+        if (pathname === '/api/info') return Response.json({ pid: process.pid, version: '2.6.0' });
+        if (pathname === '/api/session/active') return Response.json({});
+        visited.push(port);
+        return Response.json({ data: [{ id: `ses_${port}` }], cursor: { next: null } });
+      },
+    };
+
+    // Page 1: primary service.json (sortKey: '').
+    const p1 = await listOpenCodeSessions({ env: {}, opencode });
+    assert.deepEqual(p1.conversations.map(c => c.id), ['ses_4471']);
+    assert.ok(p1.nextCursor);
+
+    // Vanish service.json before Page 2 -> must advance to alpha (and retain service-default.json downstream!).
+    fs.unlinkSync(path.join(stateDir, 'service.json'));
+    const p2 = await listOpenCodeSessions({ env: {}, opencode, cursor: p1.nextCursor });
+    assert.deepEqual(p2.conversations.map(c => c.id), ['ses_4472']);
+    assert.ok(p2.nextCursor);
+
+    // Vanish service-alpha.json before Page 3 -> must advance to service-default.json (NOT drop it!).
+    fs.unlinkSync(path.join(stateDir, 'service-alpha.json'));
+    const p3 = await listOpenCodeSessions({ env: {}, opencode, cursor: p2.nextCursor });
+    assert.deepEqual(p3.conversations.map(c => c.id), ['ses_4473']);
+    assert.ok(p3.nextCursor);
+
+    // Vanish service-default.json AND restore service.json + service-alpha.json -> must skip both and advance strictly to gamma!
+    fs.unlinkSync(path.join(stateDir, 'service-default.json'));
+    writeCh('service.json', 4471);
+    writeCh('service-alpha.json', 4472);
+    const p4 = await listOpenCodeSessions({ env: {}, opencode, cursor: p3.nextCursor });
+    assert.deepEqual(p4.conversations.map(c => c.id), ['ses_4474']);
+    assert.equal(p4.nextCursor, null);
+    assert.deepEqual(visited, ['4471', '4472', '4473', '4474']);
+  }
+
+  // 2. Even if service.json and service-default.json share the exact same origin & pid, registrationIndex distinguishes them via sortKey.
+  {
+    const stateDir = makePrivateTempDir(t, 'bridge-oc-r11-same-origin-');
+    const writeCh = (name, port) => fs.writeFileSync(
+      path.join(stateDir, name),
+      JSON.stringify({ url: `http://127.0.0.1:${port}`, pid: process.pid, version: '2.6.0' }),
+      { mode: 0o600 },
+    );
+    writeCh('service.json', 4481);
+    writeCh('service-alpha.json', 4482);
+    writeCh('service-default.json', 4481);
+
+    const visited = [];
+    const opencode = {
+      stateDir,
+      fetch: async url => {
+        const { port, pathname } = new URL(url);
+        if (pathname === '/api/info') return Response.json({ pid: process.pid, version: '2.6.0' });
+        if (pathname === '/api/session/active') return Response.json({});
+        visited.push(port);
+        return Response.json({ data: [{ id: `ses_${port}` }], cursor: { next: null } });
+      },
+    };
+
+    const p1 = await listOpenCodeSessions({ env: {}, opencode });
+    assert.deepEqual(p1.conversations.map(c => c.id), ['ses_4481']);
+    assert.ok(p1.nextCursor, 'service.json must not collide with trailing service-default.json');
+    const p2 = await listOpenCodeSessions({ env: {}, opencode, cursor: p1.nextCursor });
+    assert.deepEqual(p2.conversations.map(c => c.id), ['ses_4482']);
+    assert.ok(p2.nextCursor);
+    const p3 = await listOpenCodeSessions({ env: {}, opencode, cursor: p2.nextCursor });
+    assert.deepEqual(p3.conversations.map(c => c.id), ['ses_4481']);
+    assert.equal(p3.nextCursor, null);
+    assert.deepEqual(visited, ['4481', '4482', '4481']);
+  }
 });

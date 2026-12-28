@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { main, installApplications, prepareInstallation, parseToml, CLAUDE_SEND_PERMISSION, PLUGIN_NAME } from '../scripts/install.mjs';
+import { main, installApplications, migrateLegacyInstallation, prepareInstallation, parseToml, CLAUDE_SEND_PERMISSION, PLUGIN_NAME } from '../scripts/install.mjs';
+import { legacyStage } from './fixtures/legacy-stage.mjs';
 
 // Updates over an existing installation: fake application CLIs in a temporary home, never a real profile.
 const root = path.resolve(import.meta.dirname, '..');
@@ -667,5 +668,226 @@ test('R10 C10 P2-2: installSelected propagates liveUpgrade to serveRetained rena
       /EBUSY/,
     );
     assert.equal(linkAttempts, 1, 'liveUpgrade.enabled=false must reach grantClaudeSendPermission without retrying');
+  });
+});
+
+test('R11 C10 P2-1 & P2-2: legacy catalog cleanup guards non-object/missing catalogs & parent links, forwards liveUpgrade to migrateLegacyInstallation, and guards checkAdd/migrate catalog plugins', async t => {
+  const oldPlugin = 'codex-claude-desktop-bridge';
+  const oldLocal = 'codex-claude-desktop-local';
+  const oldPrefix = `mcp__plugin_${oldPlugin}_${oldPlugin}`;
+
+  // 1. installSelected legacy Codex catalog cleanup guards missing (previous === null) and malformed JSON catalogs without TypeError.
+  for (const [label, mutateCatalog, expectPending, expectPreserved] of [
+    ['removed externally (previous === null)', file => fs.unlinkSync(file), false, null],
+    ['replaced with JSON array', file => fs.writeFileSync(file, '[]\n'), true, '[]\n'],
+    ['replaced with JSON null', file => fs.writeFileSync(file, 'null\n'), true, 'null\n'],
+    ['replaced with non-array plugins', file => fs.writeFileSync(file, '{"plugins":"not-an-array"}\n'), true, '{"plugins":"not-an-array"}\n'],
+  ]) {
+    await t.test(`legacy catalog cleanup: ${label}`, async sub => {
+      const f = fixture(sub);
+      const origExecute = f.options.execute;
+      const prepared = await main(['--codex'], {
+        ...f.options,
+        execute(app, args) {
+          const out = origExecute(app, args);
+          if (app === 'codex' && args[1] === 'add') mutateCatalog(f.catalog);
+          return out;
+        },
+      });
+      assert.equal(Boolean(prepared.cleanupPending), expectPending);
+      if (expectPreserved !== null) {
+        assert.equal(read(f.catalog), expectPreserved);
+        assert.ok(f.logs.some(line => line.includes('The bridge marketplace entry changed externally and was preserved.')));
+      } else {
+        assert.equal(fs.existsSync(f.catalog), false);
+      }
+    });
+  }
+
+  // 2. installSelected legacy Codex catalog cleanup refuses symlinked .agents/plugins via checkAgentsParent without writing through it.
+  await t.test('legacy catalog cleanup refuses symlinked .agents/plugins', async sub => {
+    const f = fixture(sub);
+    legacyStage(f.homeDir);
+    write(f.catalog, JSON.stringify({
+      name: 'personal',
+      plugins: [{ name: oldPlugin, source: { source: 'local', path: `./plugins/${oldPlugin}` } }],
+    }));
+    const outsideDir = path.join(f.homeDir, 'outside-legacy-agents');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const outsideCatalog = path.join(outsideDir, 'marketplace.json');
+    const origExecute = f.options.execute;
+    const prepared = await main(['--codex'], {
+      ...f.options,
+      execute(app, args) {
+        const out = origExecute(app, args);
+        if (app === 'codex' && args[1] === 'add') {
+          fs.writeFileSync(outsideCatalog, read(f.catalog));
+          fs.rmSync(path.dirname(f.catalog), { recursive: true, force: true });
+          fs.symlinkSync(outsideDir, path.dirname(f.catalog), process.platform === 'win32' ? 'junction' : 'dir');
+        }
+        return out;
+      },
+    });
+    assert.equal(prepared.cleanupPending, true);
+    assert.ok(f.logs.some(line => line.includes('Refusing to replace a symbolic link.')));
+    assert.ok(JSON.parse(read(outsideCatalog)).plugins.some(entry => entry.name === oldPlugin), 'must not modify marketplace.json through symlink');
+  });
+
+  // 3. installSelected propagates liveUpgrade to legacy catalog writeJsonAtomic, migrateClaudeSettings, and setCodexPluginEnabled.
+  for (const enabled of [false, true]) {
+    await t.test(`legacy cleanup liveUpgrade.enabled=${enabled}`, async sub => {
+      const f = fixture(sub);
+      const oldStageDir = legacyStage(f.homeDir);
+      write(f.catalog, JSON.stringify({
+        name: 'personal',
+        plugins: [{ name: oldPlugin, source: { source: 'local', path: `./plugins/${oldPlugin}` } }],
+      }));
+      write(f.config, `[plugins."${oldPlugin}@personal"]\nenabled = true\n`);
+      f.state.codex.add(`${oldPlugin}@personal`);
+      const settingsPath = path.join(f.homeDir, '.claude', 'settings.json');
+      write(settingsPath, JSON.stringify({
+        permissions: { allow: [`${oldPrefix}__send_to_codex`, CLAUDE_SEND_PERMISSION] },
+      }));
+
+      let catalogRenameAttempts = 0;
+      let settingsRenameAttempts = 0;
+      let codexConfigRenameAttempts = 0;
+      let legacyRemoveFailed = false;
+      const origExecute = f.options.execute;
+      const execute = (app, args) => {
+        if (app === 'codex' && args[1] === 'remove' && args[2] === `${oldPlugin}@personal`) {
+          legacyRemoveFailed = true;
+          throw new Error('codex remove busy');
+        }
+        if (app === 'claude' && args[1] === 'list') {
+          return JSON.stringify([{ id: `${oldPlugin}@${oldLocal}`, scope: 'user' }]);
+        }
+        if (app === 'claude' && args[1] === 'marketplace' && args[2] === 'list') {
+          return JSON.stringify([{ name: oldLocal, source: { source: 'directory', path: oldStageDir } }]);
+        }
+        return origExecute(app, args);
+      };
+
+      let inLegacyPhase = false;
+      hook(sub, 'renameSync', original => (from, to) => {
+        const dest = path.resolve(String(to));
+        if (inLegacyPhase && dest === path.resolve(f.config) && !String(from).endsWith('.prev')) {
+          codexConfigRenameAttempts++;
+          if (codexConfigRenameAttempts === 1) throw Object.assign(new Error('config.toml EBUSY'), { code: 'EBUSY' });
+        }
+        if (inLegacyPhase && dest === path.resolve(settingsPath) && !String(from).endsWith('.prev')) {
+          settingsRenameAttempts++;
+          if (settingsRenameAttempts === 1) throw Object.assign(new Error('settings.json EBUSY'), { code: 'EBUSY' });
+        }
+        if (inLegacyPhase && dest === path.resolve(f.catalog) && !String(from).endsWith('.prev')) {
+          catalogRenameAttempts++;
+          if (catalogRenameAttempts === 1) throw Object.assign(new Error('marketplace.json EBUSY'), { code: 'EBUSY' });
+        }
+        return original(from, to);
+      });
+
+      const prepared = await main([], {
+        ...f.options,
+        liveUpgrade: { enabled, fileTimeoutMs: 500 },
+        execute(app, args) {
+          const out = execute(app, args);
+          if (app === 'claude' && args[1] === 'install') inLegacyPhase = true;
+          return out;
+        },
+      });
+      assert.equal(legacyRemoveFailed, true);
+      if (!enabled) {
+        assert.equal(codexConfigRenameAttempts, 1, 'setCodexPluginEnabled must not retry when liveUpgrade.enabled=false');
+        assert.equal(prepared.cleanupPending, true);
+      } else {
+        assert.equal(codexConfigRenameAttempts, 2, 'setCodexPluginEnabled must retry transient EBUSY when liveUpgrade.enabled=true');
+        assert.equal(settingsRenameAttempts, 2, 'migrateClaudeSettings must retry transient EBUSY when liveUpgrade.enabled=true');
+        assert.match(read(f.config), /enabled = false/);
+        assert.deepEqual(JSON.parse(read(settingsPath)).permissions.allow, [CLAUDE_SEND_PERMISSION]);
+      }
+
+      // Separately verify legacy catalog writeJsonAtomic retry with liveUpgrade (when legacy Codex plugin was removed cleanly).
+      const f2 = fixture(sub);
+      legacyStage(f2.homeDir);
+      write(f2.catalog, JSON.stringify({
+        name: 'personal',
+        plugins: [{ name: oldPlugin, source: { source: 'local', path: `./plugins/${oldPlugin}` } }],
+      }));
+      let phase2 = false;
+      catalogRenameAttempts = 0;
+      const orig2 = f2.options.execute;
+      hook(sub, 'renameSync', original => (from, to) => {
+        if (phase2 && path.resolve(String(to)) === path.resolve(f2.catalog) && !String(from).endsWith('.prev')) {
+          catalogRenameAttempts++;
+          if (catalogRenameAttempts === 1) throw Object.assign(new Error('legacy catalog EBUSY'), { code: 'EBUSY' });
+        }
+        return original(from, to);
+      });
+      const prepared2 = await main(['--codex'], {
+        ...f2.options,
+        liveUpgrade: { enabled, fileTimeoutMs: 500 },
+        execute(app, args) {
+          const out = orig2(app, args);
+          if (app === 'codex' && args[1] === 'add') phase2 = true;
+          return out;
+        },
+      });
+      if (!enabled) {
+        assert.equal(catalogRenameAttempts, 1, 'legacy catalog cleanup must not retry when liveUpgrade.enabled=false');
+        assert.equal(prepared2.cleanupPending, true);
+      } else {
+        assert.equal(catalogRenameAttempts, 2, 'legacy catalog cleanup must retry transient EBUSY when liveUpgrade.enabled=true');
+        assert.deepEqual(JSON.parse(read(f2.catalog)).plugins.map(row => row.name), [PLUGIN_NAME]);
+      }
+    });
+  }
+
+  // 4. installApplications checkAdd (restoring) guards non-array catalog.plugins, null entries, and symlinked .agents/plugins & marketplacePath.
+  for (const [label, tamper, expectedPattern] of [
+    ['non-array catalog.plugins', file => fs.writeFileSync(file, '{"name":"personal","plugins":"bad"}\n'), /The current Codex marketplace does not select the verified stage\./],
+    ['null element in catalog.plugins', file => fs.writeFileSync(file, '{"name":"personal","plugins":[null]}\n'), /The current Codex marketplace does not select the verified stage\./],
+    ['symlinked .agents/plugins', (file, homeDir) => {
+      const outsideDir = path.join(homeDir, 'outside-checkadd-agents');
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.writeFileSync(path.join(outsideDir, 'marketplace.json'), read(file));
+      fs.rmSync(path.dirname(file), { recursive: true, force: true });
+      fs.symlinkSync(outsideDir, path.dirname(file), process.platform === 'win32' ? 'junction' : 'dir');
+    }, /Refusing to replace a symbolic link\./],
+    ['symlinked marketplacePath', (file, _homeDir, sub) => {
+      hook(sub, 'lstatSync', original => (target, opts) => {
+        if (path.resolve(String(target)) === path.resolve(file)) {
+          return { isSymbolicLink: () => true, isDirectory: () => false, isFile: () => false };
+        }
+        return original(target, opts);
+      });
+    }, /Refusing to replace a symbolic link\./],
+  ]) {
+    await t.test(`checkAdd restoring guard: ${label}`, async sub => {
+      const f = clientFixture(sub);
+      const older = await f.installOlder();
+      f.c.refuse = true;
+      f.c.onRefuse = () => tamper(f.catalog, f.homeDir, sub);
+      const err = await main([], f.options).then(() => assert.fail('must fail'), e => e);
+      assert.match(err.message, expectedPattern);
+      assert.doesNotMatch(err.message, /TypeError/);
+      assert.ok(older);
+    });
+  }
+
+  // 5. migrateLegacyInstallation guards non-array catalog.plugins at :2046 without throwing TypeError.
+  await t.test('migrateLegacyInstallation guards non-array catalog.plugins', async sub => {
+    const f = fixture(sub);
+    legacyStage(f.homeDir);
+    write(f.catalog, '{"name":"personal","plugins":"not-an-array"}\n');
+    write(f.config, `[plugins."${oldPlugin}@personal"]\nenabled = true\n`);
+    let pendingCalled = false;
+    migrateLegacyInstallation({
+      ...f.options,
+      claude: false,
+      codex: true,
+      onPending: () => { pendingCalled = true; },
+    });
+    assert.equal(pendingCalled, true, 'non-array catalog.plugins must mark pending without crashing with TypeError');
+    assert.match(read(f.config), /enabled = true/, 'unverified legacy Codex registration must be preserved');
   });
 });

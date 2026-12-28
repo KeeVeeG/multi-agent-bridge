@@ -392,7 +392,7 @@ test('R8 C3-P1-2: post-upgrade SSH stdin error fails promptly and ended/destroye
   const fixture = await nativeFixture(t);
   fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
 
-  // 1. Post-upgrade child.stdin error during read fails immediately as route_unavailable (not hanging until timeout).
+  // 1. Post-upgrade child.stdin error during read fails promptly via the 250 ms grace timer as route_unavailable (not hanging until timeout).
   const readErr = makeCustomSshSpawn({
     onRequest(req, child) {
       if (req.method === 'thread/read') {
@@ -404,7 +404,7 @@ test('R8 C3-P1-2: post-upgrade SSH stdin error fails promptly and ended/destroye
   const tRead = performance.now();
   await assert.rejects(
     sendSshCodex({ sshHostAlias: 'codex-test-host', threadId: 't-read', message: 'hello', messageId: 'm-1', spawnImpl: readErr.spawnImpl, timeoutMs: 5000 }),
-    err => err.reason === 'route_unavailable' && !err.deliveryUnknown && /Could not write/.test(err.message),
+    err => err.reason === 'route_unavailable' && !err.deliveryUnknown && /closed before replying/.test(err.message),
   );
   assert.ok(performance.now() - tRead < 1500, 'post-upgrade stdin error must fail promptly');
 
@@ -545,4 +545,124 @@ test('R8 C3-P2-5: SSH classifies HTTP 401/403 upgrade refusals and WebSocket Clo
     sendSshCodex({ sshHostAlias: 'codex-test-host', threadId: 't-1000', message: 'hi', messageId: 'm-1000', spawnImpl: readClosed.spawnImpl, timeoutMs: 2000 }),
     err => err.reason === 'route_unavailable' && !err.deliveryUnknown,
   );
+});
+
+test('R11 C4-P1-1: post-upgrade SSH stdin error and post-exit ping let buffered turn/start receipts drain cleanly while failing promptly when no receipt arrives', async () => {
+  const pingFrame = Buffer.concat([Buffer.from([0x89, 4]), Buffer.from('ping')]);
+
+  // (a1) Post-exit ping + buffered turn/start receipt resolves cleanly instead of deliveryUnknown.
+  const postExitPing = makeCustomSshSpawn({
+    onRequest(req, child, wsTextFrame) {
+      if (req.method === 'turn/start') {
+        child.exitCode = 0;
+        child.emit('exit', 0, null);
+        // After child exit triggers scheduleEndGrace() (ending child.stdin), stdout still drains ping + turn/start receipt.
+        setTimeout(() => {
+          child.stdout.write(Buffer.concat([
+            pingFrame,
+            wsTextFrame({ id: req.id, result: { turn: { id: 'turn-post-exit' } } }),
+          ]));
+        }, 15);
+        return false;
+      }
+    },
+  });
+  const postExitReceipt = await sendSshCodex({
+    sshHostAlias: 'codex-test-host',
+    threadId: 't-post-exit',
+    message: 'hello',
+    messageId: 'm-r11-exit-ping',
+    spawnImpl: postExitPing.spawnImpl,
+    timeoutMs: 5000,
+  });
+  assert.deepEqual(postExitReceipt, {
+    transport: 'ssh-app-server',
+    turnId: 'turn-post-exit',
+    threadId: 't-post-exit',
+  });
+
+  // (a2) Post-upgrade stdin EPIPE followed by ping + buffered turn/start receipt resolves cleanly instead of deliveryUnknown.
+  const stdinEpipeReceipt = makeCustomSshSpawn({
+    onRequest(req, child, wsTextFrame) {
+      if (req.method === 'turn/start') {
+        queueMicrotask(() => {
+          child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+          setTimeout(() => {
+            child.stdout.write(Buffer.concat([
+              pingFrame,
+              wsTextFrame({ id: req.id, result: { turn: { id: 'turn-after-epipe' } } }),
+            ]));
+          }, 15);
+        });
+        return false;
+      }
+    },
+  });
+  const epipeReceipt = await sendSshCodex({
+    sshHostAlias: 'codex-test-host',
+    threadId: 't-epipe-drain',
+    message: 'hello',
+    messageId: 'm-r11-epipe-drain',
+    spawnImpl: stdinEpipeReceipt.spawnImpl,
+    timeoutMs: 5000,
+  });
+  assert.deepEqual(epipeReceipt, {
+    transport: 'ssh-app-server',
+    turnId: 'turn-after-epipe',
+    threadId: 't-epipe-drain',
+  });
+
+  // (a3) Synchronous error thrown during Pong write on an open stdin does not abort a buffered turn/start receipt in the same chunk.
+  const syncPongThrow = makeCustomSshSpawn({
+    onRequest(req, child, wsTextFrame) {
+      if (req.method === 'turn/start') {
+        child.stdin.write = () => {
+          child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+          throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+        };
+        child.stdout.write(Buffer.concat([
+          pingFrame,
+          wsTextFrame({ id: req.id, result: { turn: { id: 'turn-sync-pong-err' } } }),
+        ]));
+        return false;
+      }
+    },
+  });
+  const syncPongReceipt = await sendSshCodex({
+    sshHostAlias: 'codex-test-host',
+    threadId: 't-sync-pong',
+    message: 'hello',
+    messageId: 'm-r11-sync-pong',
+    spawnImpl: syncPongThrow.spawnImpl,
+    timeoutMs: 5000,
+  });
+  assert.deepEqual(syncPongReceipt, {
+    transport: 'ssh-app-server',
+    turnId: 'turn-sync-pong-err',
+    threadId: 't-sync-pong',
+  });
+
+  // (b) Post-upgrade stdin error with no receipt still fails promptly (<= 500 ms) with route_unavailable.
+  const noReceipt = makeCustomSshSpawn({
+    onRequest(req, child) {
+      if (req.method === 'thread/read') {
+        queueMicrotask(() => child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })));
+        return false;
+      }
+    },
+  });
+  const started = performance.now();
+  await assert.rejects(
+    sendSshCodex({
+      sshHostAlias: 'codex-test-host',
+      threadId: 't-no-receipt',
+      message: 'hello',
+      messageId: 'm-r11-no-receipt',
+      spawnImpl: noReceipt.spawnImpl,
+      timeoutMs: 5000,
+    }),
+    err => err.reason === 'route_unavailable' && !err.deliveryUnknown,
+  );
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed <= 500, `post-upgrade stdin error with no receipt must fail promptly (<= 500 ms); took ${Math.round(elapsed)} ms`);
 });

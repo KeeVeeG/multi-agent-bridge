@@ -392,17 +392,19 @@ test('OpenCode partial 404 preserves live or damaged sibling failures and ignore
   await assert.rejects(caller(), { reason: 'state_unavailable' });
 });
 
-test('OpenCode exact session lookup follows only a 404 and pins delivery to the verified channel', async t => {
+test('OpenCode exact session lookup continues past channel-1 errors to healthy channel 2, fails closed when no channel owns the session, and pins delivery to the verified channel', async t => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-channels-'));
+  if (process.platform !== 'win32') fs.chmodSync(stateDir, 0o700);
   t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
   for (const [file, port] of [['service.json', '4096'], ['service-beta.json', '4097']]) {
     fs.writeFileSync(path.join(stateDir, file), JSON.stringify({
       url: 'http://127.0.0.1:' + port, pid: process.pid, password: port,
-    }));
+    }), { mode: 0o600 });
   }
   const sessionId = 'ses_beta';
   const requests = [];
   let defaultStatus = 404;
+  let betaMissing = false;
   let child = false;
   const opencode = {
     stateDir,
@@ -413,6 +415,7 @@ test('OpenCode exact session lookup follows only a 404 and pins delivery to the 
       requests.push(method + ' ' + port);
       if (method === 'POST') return Response.json({ id: JSON.parse(body).id, sessionID: sessionId });
       if (port === '4096') return new Response(null, { status: defaultStatus });
+      if (betaMissing) return new Response(null, { status: 404 });
       return Response.json({ id: sessionId, ...(child ? { parentID: 'ses_main' } : {}) });
     },
   };
@@ -431,8 +434,13 @@ test('OpenCode exact session lookup follows only a 404 and pins delivery to the 
   assert.deepEqual(requests.splice(0), ['GET 4096', 'GET 4097']);
   child = false;
   defaultStatus = 403;
+  assert.deepEqual(await caller(), { kind: 'opencode', sessionId, standalone: false });
+  assert.deepEqual(requests.splice(0), ['GET 4096', 'GET 4097']);
+
+  betaMissing = true;
   await assert.rejects(caller(), error => error.reason === 'caller_unverified');
-  assert.deepEqual(requests.splice(0), ['GET 4096']);
+  assert.deepEqual(requests.splice(0), ['GET 4096', 'GET 4097']);
+  betaMissing = false;
 
   defaultStatus = 404;
   await assert.rejects(deliver(dispatch => {
@@ -500,7 +508,8 @@ test('R9 [C6 P1-4]: resolveOpenCodeCaller refreshes disk discovery once when a n
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-r9-caller-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const ocDir = path.join(root, 'opencode');
-  fs.mkdirSync(ocDir, { recursive: true });
+  fs.mkdirSync(ocDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') fs.chmodSync(ocDir, 0o700);
 
   let defaultHits = 0;
   let betaHits = 0;
@@ -566,10 +575,10 @@ test('R9 [C6 P1-4]: resolveOpenCodeCaller refreshes disk discovery once when a n
 
   fs.writeFileSync(path.join(ocDir, 'service.json'), JSON.stringify({
     url: defaultUrl, pid: process.pid, version: '2.5.0',
-  }));
+  }), { mode: 0o600 });
   const registerBeta = () => fs.writeFileSync(path.join(ocDir, 'service-beta.json'), JSON.stringify({
     url: betaUrl, pid: process.pid, version: '2.5.0',
-  }));
+  }), { mode: 0o600 });
 
   // 1. Initial discovery in resolveOpenCodeCaller sees only service.json; service-beta.json appears during 404 -> retry finds caller!
   triggerWrite = registerBeta;

@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import * as store from './store.mjs';
 import { failure, outcome } from './outcome.mjs';
 import { remainingMs, throwIfStopped, waitForSettlement } from './call-time.mjs';
-import { isWindowsSharingError } from './state-files.mjs';
+import { isWindowsSharingError, syncParentDirSync } from './state-files.mjs';
 
 let worker, startup, workerFailure, sequence = 0;
 const jobs = new Map();
@@ -88,11 +88,12 @@ export async function saveJson(file, state, { signal, check = () => throwIfStopp
     const until = performance.now() + 1000;
     for (;;) {
       check();
-      try { fs.renameSync(tmp, file); return; } catch (error) {
+      try { fs.renameSync(tmp, file); break; } catch (error) {
         if (!isWindowsSharingError(error) || performance.now() >= until) throw error;
         await delay(15, undefined, { signal }).catch(e => { throwIfStopped(signal); throw e; });
       }
     }
+    syncParentDirSync(file);
   } finally { try { fs.unlinkSync(tmp); } catch {} }
 }
 const unlocked = (_, fn) => fn();

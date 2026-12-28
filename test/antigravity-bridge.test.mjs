@@ -6168,3 +6168,302 @@ test('R10 C1 P2-3 / P2-4 & C2 P1-2 / P2-1 / P2-2 / P2-3: dangling host symlink r
     }
   }
 });
+
+test('R11 C2 P1-1 / P2-1 & C1 P2-1: corrupt-host autostart recovery, onBeforeClaim ptu preservation, and caller readEnvLast + platform forwarding', async t => {
+  // 1. C2 P1-1 / C1 P2-3: maybeAutoStartHost treats HOST_JSON_CORRUPT as empty registry (spawning once under 30s cooldown)
+  //    while rethrowing state_busy, future schemaVersion, oversized, and symlink errors (0 spawns, hook still fails open).
+  {
+    const lsAddress = '127.0.0.1:49997';
+    const csrfToken = 'csrf-r11-autostart-corrupt';
+    const now = Date.now();
+
+    // 1a. Corrupt JSON -> spawns sidecar once, then 30s cooldown suppresses immediate re-spawn!
+    const fixCorrupt = await nativeFixture(t);
+    fs.mkdirSync(fixCorrupt.stateDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(fixCorrupt.stateDir, 'antigravity-host.json'), '{truncated-corrupt-json');
+    const envCorrupt = {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixCorrupt.stateDir,
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    };
+    let corruptSpawns = 0;
+    await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r11-corrupt-1' }, envCorrupt, [], {
+      now,
+      spawnImpl: () => { corruptSpawns++; return { on() {}, unref() {} }; },
+    });
+    assert.equal(corruptSpawns, 1, 'HOST_JSON_CORRUPT must trigger self-healing sidecar spawn');
+    await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r11-corrupt-1' }, envCorrupt, [], {
+      now: now + 5_000,
+      spawnImpl: () => { corruptSpawns++; return { on() {}, unref() {} }; },
+    });
+    assert.equal(corruptSpawns, 1, '30s autostart cooldown must prevent duplicate spawns while corrupt host heals');
+
+    // 1b. Future schemaVersion -> rethrown, 0 spawns, hook still fails open!
+    const fixSchema = await nativeFixture(t);
+    fs.mkdirSync(fixSchema.stateDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(fixSchema.stateDir, 'antigravity-host.json'), JSON.stringify({
+      schemaVersion: 2,
+      pid: process.pid,
+      port: 65111,
+      generation: crypto.randomUUID(),
+      token: crypto.randomBytes(16).toString('hex'),
+      publishedAt: now,
+    }));
+    let nonCorruptSpawns = 0;
+    const outSchema = await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r11-schema' }, {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixSchema.stateDir,
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    }, [], {
+      now,
+      spawnImpl: () => { nonCorruptSpawns++; return { on() {}, unref() {} }; },
+    });
+    assert.equal(outSchema, '{}\n');
+    assert.equal(nonCorruptSpawns, 0, 'future schemaVersion must not trigger autostart spawn');
+
+    // 1c. Oversized antigravity-host.json -> rethrown, 0 spawns!
+    const fixOversized = await nativeFixture(t);
+    fs.mkdirSync(fixOversized.stateDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(fixOversized.stateDir, 'antigravity-host.json'), ' '.repeat(20_000));
+    await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r11-oversized' }, {
+      MULTI_AGENT_BRIDGE_STATE_DIR: fixOversized.stateDir,
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+    }, [], {
+      now,
+      spawnImpl: () => { nonCorruptSpawns++; return { on() {}, unref() {} }; },
+    });
+    assert.equal(nonCorruptSpawns, 0, 'oversized antigravity-host.json must not trigger autostart spawn');
+
+    // 1d. Symlink at antigravity-host.json -> rethrown, 0 spawns!
+    const fixSymlink = await nativeFixture(t);
+    fs.mkdirSync(fixSymlink.stateDir, { recursive: true, mode: 0o700 });
+    const symlinkHostFile = path.join(fixSymlink.stateDir, 'antigravity-host.json');
+    fs.writeFileSync(symlinkHostFile, '{}');
+    const origLstat = fs.lstatSync;
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      if (path.resolve(String(target)) === path.resolve(symlinkHostFile)) {
+        return {
+          isFile: () => false,
+          isDirectory: () => false,
+          isSymbolicLink: () => true,
+          size: 0n,
+        };
+      }
+      return origLstat(target, opts);
+    });
+    try {
+      await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r11-symlink' }, {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixSymlink.stateDir,
+        ANTIGRAVITY_LS_ADDRESS: lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+      }, [], {
+        now,
+        spawnImpl: () => { nonCorruptSpawns++; return { on() {}, unref() {} }; },
+      });
+      assert.equal(nonCorruptSpawns, 0, 'symlink host registry must not trigger autostart spawn');
+    } finally {
+      t.mock.restoreAll();
+    }
+
+    // 1e. state_busy (exhausted read retries) -> rethrown, 0 spawns!
+    const fixBusy = await nativeFixture(t);
+    fs.mkdirSync(fixBusy.stateDir, { recursive: true, mode: 0o700 });
+    const busyHostFile = path.join(fixBusy.stateDir, 'antigravity-host.json');
+    fs.writeFileSync(busyHostFile, JSON.stringify({
+      schemaVersion: 1,
+      pid: process.pid,
+      port: 65112,
+      generation: crypto.randomUUID(),
+      token: crypto.randomBytes(16).toString('hex'),
+      publishedAt: now,
+    }));
+    const origLstatBusy = fs.lstatSync;
+    let fakeNowBusy = 1_000;
+    t.mock.method(performance, 'now', () => {
+      fakeNowBusy += 5_000;
+      return fakeNowBusy;
+    });
+    t.mock.method(fs, 'lstatSync', (target, opts) => {
+      const stat = origLstatBusy(target, opts);
+      if (path.resolve(String(target)) === path.resolve(busyHostFile) && opts?.bigint) {
+        return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { mtimeNs: stat.mtimeNs + BigInt(fakeNowBusy) });
+      }
+      return stat;
+    });
+    try {
+      await runHookRaw({ hookEventName: 'SessionStart', conversationId: 'ag-r11-busy' }, {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixBusy.stateDir,
+        ANTIGRAVITY_LS_ADDRESS: lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+      }, [], {
+        now,
+        spawnImpl: () => { nonCorruptSpawns++; return { on() {}, unref() {} }; },
+      });
+      assert.equal(nonCorruptSpawns, 0, 'state_busy must not trigger autostart spawn');
+    } finally {
+      t.mock.restoreAll();
+    }
+  }
+
+  // 2. C2 P2-1: onBeforeClaim rejects conflicting ANTIGRAVITY_CONVERSATION_ID BEFORE consuming another conversation's ptu-*.json!
+  {
+    const fixture = await nativeFixture(t);
+    const now = Date.now();
+    const callersDir = path.join(fixture.stateDir, 'antigravity-callers');
+    const args = { app: 'claude', target_id: 'c-r11', message: 'hello' };
+    const argsHash = hashAntigravityArgs(args);
+
+    // 2a. Exact toolCallId match path (matchExactToolCallId).
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'ag-r11-owner',
+      event: 'PreToolUse',
+      toolName: 'send',
+      toolCallId: 'tc-r11-preserve',
+      argsHash,
+      now,
+    });
+    const listPtuFiles = () => fs.readdirSync(callersDir).filter(name => name.startsWith('ptu-'));
+    assert.equal(listPtuFiles().length, 1);
+
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: { toolCallId: 'tc-r11-preserve' },
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'ag-r11-other' },
+        toolName: 'send',
+        args,
+        now,
+      }),
+      err => err?.reason === 'caller_unverified',
+    );
+    assert.equal(listPtuFiles().length, 1, 'conflicting ANTIGRAVITY_CONVERSATION_ID must NOT consume exact toolCallId ptu-*.json');
+
+    const ownerExact = await resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: { toolCallId: 'tc-r11-preserve' },
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'ag-r11-owner' },
+      toolName: 'send',
+      args,
+      now,
+    });
+    assert.equal(ownerExact.conversationId, 'ag-r11-owner');
+    assert.equal(ownerExact.source, 'hook');
+    assert.equal(listPtuFiles().length, 0, 'legitimate owner call consumes its ptu-*.json');
+
+    // 2b. Step 2 toolArgs match path (lookupAntigravityCaller).
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'ag-r11-owner',
+      event: 'PreToolUse',
+      toolName: 'send',
+      argsHash,
+      now,
+    });
+    assert.equal(listPtuFiles().length, 1);
+
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: {},
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'ag-r11-other' },
+        toolName: 'send',
+        args,
+        now,
+      }),
+      err => err?.reason === 'caller_unverified',
+    );
+    assert.equal(listPtuFiles().length, 1, 'conflicting ANTIGRAVITY_CONVERSATION_ID must NOT consume Step 2 toolArgs ptu-*.json');
+
+    const ownerArgs = await resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: {},
+      env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'ag-r11-owner' },
+      toolName: 'send',
+      args,
+      now,
+    });
+    assert.equal(ownerArgs.conversationId, 'ag-r11-owner');
+    assert.equal(ownerArgs.source, 'hook');
+    assert.equal(listPtuFiles().length, 0);
+
+    // 2c. Step 3 non-consuming session match still rejects conflicting ANTIGRAVITY_CONVERSATION_ID.
+    recordAntigravityCaller({
+      stateDir: fixture.stateDir,
+      conversationId: 'ag-r11-owner',
+      event: 'SessionStart',
+      now,
+    });
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: {},
+        env: { MULTI_AGENT_BRIDGE_CLIENT: 'antigravity', ANTIGRAVITY_CONVERSATION_ID: 'ag-r11-other' },
+        toolName: 'list_conversations',
+        args: {},
+        now,
+      }),
+      err => err?.reason === 'caller_unverified',
+    );
+  }
+
+  // 3. C1 P2-1 (caller.mjs side): readEnvLast(env, name, platform) + forwarding platform to getAntigravityConversation.
+  {
+    const fixture = await nativeFixture(t);
+    const csrfToken = 'csrf-r11-caller-win';
+    const ls = await mockLsServer(t, {
+      csrfToken,
+      conversations: new Map([
+        ['ag-r11-win-main', { conversationId: 'ag-r11-win-main', annotations: { title: 'Win Main' }, state: { runState: 'RUN_STATE_IDLE' } }],
+        ['ag-r11-win-sub', { conversationId: 'ag-r11-win-sub', metadata: { parentConversationId: 'ag-r11-win-main' }, state: { runState: 'RUN_STATE_IDLE' } }],
+      ]),
+    });
+
+    const winEnv = {
+      MULTI_AGENT_BRIDGE_CLIENT: 'claude',
+      multi_agent_bridge_client: 'antigravity',
+      ANTIGRAVITY_CONVERSATION_ID: 'ag-r11-stale-first',
+      antigravity_conversation_id: 'ag-r11-win-main',
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
+      antigravity_ls_address: ls.lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: 'wrong-first',
+      antigravity_csrf_token: csrfToken,
+    };
+    const resolvedWin = await resolveAntigravityCaller({
+      stateDir: fixture.stateDir,
+      metadata: {},
+      env: winEnv,
+      toolName: 'list_conversations',
+      verify: true,
+      platform: 'win32',
+    });
+    assert.equal(resolvedWin.conversationId, 'ag-r11-win-main');
+    assert.equal(resolvedWin.source, 'env');
+
+    // Live subagent check succeeds via forwarded platform: 'win32' -> lowercase direct LS env!
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: {},
+        env: { ...winEnv, antigravity_conversation_id: 'ag-r11-win-sub' },
+        toolName: 'list_conversations',
+        verify: false,
+        platform: 'win32',
+      }),
+      err => err?.reason === 'access_denied' && err?.subagent === true,
+    );
+
+    // On platform: 'linux', lowercase antigravity_conversation_id is ignored!
+    await assert.rejects(
+      resolveAntigravityCaller({
+        stateDir: fixture.stateDir,
+        metadata: {},
+        env: { antigravity_conversation_id: 'ag-r11-win-main' },
+        toolName: 'list_conversations',
+        platform: 'linux',
+      }),
+      err => err?.reason === 'caller_invalid',
+    );
+  }
+});

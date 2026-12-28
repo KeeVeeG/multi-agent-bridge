@@ -251,13 +251,15 @@ function resolveLiveUpgradeOptions(options = {}) {
   return { enabled: Boolean(enabled), dirTimeoutMs, fileTimeoutMs };
 }
 
-function retryOnSharingError(operation, { timeoutMs = 5000, enabled = process.platform === 'win32', checkParent } = {}) {
+function retryOnSharingError(operation, { timeoutMs = 5000, enabled = process.platform === 'win32', checkParent, retryOnNotEmpty = false } = {}) {
   const until = performance.now() + timeoutMs;
   for (;;) {
     try { checkParent?.(); return operation(); }
     catch (error) {
-      if (!isSharingLockError(error, enabled)) throw error;
-      if (process.platform === 'win32') {
+      const sharing = isSharingLockError(error, enabled);
+      const retryable = sharing || (Boolean(enabled) && Boolean(retryOnNotEmpty) && error?.code === 'ENOTEMPTY');
+      if (!retryable) throw error;
+      if (process.platform === 'win32' && sharing) {
         if (!waitForSharingRetry(error, until)) throw error;
       } else {
         const remaining = until - performance.now();
@@ -268,15 +270,83 @@ function retryOnSharingError(operation, { timeoutMs = 5000, enabled = process.pl
   }
 }
 
+function rmdirWithDeletePendingRetry(dirPath, allowedChildNames, retryOptions, { beforeRemove } = {}) {
+  const enabled = retryOptions?.enabled ?? (process.platform === 'win32');
+  const until = performance.now() + (retryOptions?.timeoutMs ?? 5000);
+  const allowedFolded = new Set(allowedChildNames ? [...allowedChildNames].map(fold) : []);
+  for (;;) {
+    try {
+      retryOptions?.checkParent?.();
+      if (beforeRemove) {
+        if (beforeRemove() === false) return;
+      } else {
+        refuseLink(dirPath);
+      }
+      try { fs.rmdirSync(dirPath); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      return;
+    } catch (error) {
+      const sharing = isSharingLockError(error, enabled);
+      let retryable = sharing;
+      if (!retryable && enabled && error?.code === 'ENOTEMPTY') {
+        let remainingEntries;
+        try {
+          retryOptions?.checkParent?.();
+          if (beforeRemove) {
+            if (beforeRemove() === false) return;
+          } else {
+            refuseLink(dirPath);
+          }
+          remainingEntries = fs.readdirSync(dirPath);
+        } catch (readErr) {
+          if (readErr instanceof InstallerError) throw readErr;
+          if (readErr.code === 'ENOENT') return;
+          if (isSharingLockError(readErr, enabled)) remainingEntries = [];
+          else throw error;
+        }
+        if (remainingEntries.length === 0 || remainingEntries.every(name => allowedFolded.has(fold(name)))) {
+          retryable = true;
+        }
+      }
+      if (!retryable) throw error;
+      if (process.platform === 'win32' && sharing) {
+        if (!waitForSharingRetry(error, until)) throw error;
+      } else {
+        const remaining = until - performance.now();
+        if (remaining <= 0) throw error;
+        Atomics.wait(sharingRetrySleep, 0, 0, Math.min(25, remaining));
+      }
+    }
+  }
+}
+
+function collectDirChildren(relPaths) {
+  const byDir = new Map();
+  const add = (dirRel, childName) => {
+    const key = dirRel === '.' ? '' : fold(dirRel);
+    let set = byDir.get(key);
+    if (!set) { set = new Set(); byDir.set(key, set); }
+    set.add(childName);
+  };
+  for (const rel of relPaths) {
+    for (let cur = rel; cur && cur !== '.'; cur = path.posix.dirname(cur)) {
+      add(path.posix.dirname(cur), path.posix.basename(cur));
+    }
+  }
+  return byDir;
+}
+
 function renameDirectoryWithRetry(source, destination, options) {
   retryOnSharingError(() => fs.renameSync(source, destination), options);
 }
 
 // Verify the full tree once before starting deletion, then delete files individually
 // (re-verifying each file's bytes on every sharing retry), remove verified subdirectories
-// bottom-up without tolerating non-empty dirs, and rmdirSync the root (failing closed on ENOTEMPTY).
+// bottom-up without tolerating non-empty dirs, and rmdirSync the root (retrying Windows
+// delete-pending ENOTEMPTY only for expected child names, failing closed on any unexpected entry).
 function removeVerifiedTree(dir, expectedTree, retryOptions, onChanged) {
   const mapChanged = error => (onChanged && error instanceof InstallerError && error.message === stageChanged().message ? onChanged() : error);
+  const allowedChildrenByDir = collectDirChildren([...expectedTree.files.keys(), ...expectedTree.dirs]);
   const { regular, triggers } = partitionSyncFiles(expectedTree.files.keys());
   const nonMarkerTriggers = triggers.filter(rel => rel !== stageMarker).reverse();
   const markerFiles = triggers.filter(rel => rel === stageMarker);
@@ -287,13 +357,9 @@ function removeVerifiedTree(dir, expectedTree, retryOptions, onChanged) {
       throw mapChanged(error);
     }
   }
-  removeObsoleteDirs(dir, [...expectedTree.dirs], retryOptions, { tolerateLockedEmpty: false });
+  removeObsoleteDirs(dir, [...expectedTree.dirs], retryOptions, { tolerateLockedEmpty: false, allowedChildrenByDir });
   try {
-    retryOnSharingError(() => {
-      refuseLink(dir);
-      try { fs.rmdirSync(dir); }
-      catch (error) { if (error.code !== 'ENOENT') throw error; }
-    }, retryOptions);
+    rmdirWithDeletePendingRetry(dir, allowedChildrenByDir.get(''), retryOptions);
   } catch (error) {
     throw attachLockedPath(error, dir);
   }
@@ -436,7 +502,7 @@ function snapshotDirectory(sourceDir, backupDir, retryOptions) {
           retryOnSharingError(() => {
             refuseLink(backupDir);
             fs.rmSync(backupDir, { recursive: true, force: true });
-          }, retryOptions);
+          }, { ...retryOptions, retryOnNotEmpty: true });
         }
       } catch { /* best-effort cleanup of failed snapshot */ }
     }
@@ -605,14 +671,12 @@ function removeVacantDirectory(destination, retryOptions) {
     return { removed: false, changed: true, error: null };
   }
   const dirRetry = { ...retryOptions, timeoutMs: Math.min(retryOptions.timeoutMs ?? 1200, 300) };
+  const allowedChildrenByDir = collectDirChildren(tree.dirs);
   try {
     if (tree.dirs.size > 0) {
-      removeObsoleteDirs(destination, [...tree.dirs], dirRetry, { tolerateLockedEmpty: false });
+      removeObsoleteDirs(destination, [...tree.dirs], dirRetry, { tolerateLockedEmpty: false, allowedChildrenByDir });
     }
-    retryOnSharingError(() => {
-      try { fs.rmdirSync(destination); }
-      catch (error) { if (error.code !== 'ENOENT') throw error; }
-    }, dirRetry);
+    rmdirWithDeletePendingRetry(destination, allowedChildrenByDir.get(''), dirRetry);
     return { removed: !fs.existsSync(destination), changed: false, error: null };
   } catch (error) {
     if (['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(error?.code) && isVacantDirectory(destination)) {
@@ -622,7 +686,7 @@ function removeVacantDirectory(destination, retryOptions) {
   }
 }
 
-function removeObsoleteDirs(baseDir, obsoleteDirs, retryOptions, { tolerateLockedEmpty = true } = {}) {
+function removeObsoleteDirs(baseDir, obsoleteDirs, retryOptions, { tolerateLockedEmpty = true, allowedChildrenByDir = null } = {}) {
   const ordered = [...obsoleteDirs].sort((a, b) => {
     const depthDiff = b.split('/').length - a.split('/').length;
     if (depthDiff !== 0) return depthDiff;
@@ -632,18 +696,26 @@ function removeObsoleteDirs(baseDir, obsoleteDirs, retryOptions, { tolerateLocke
   for (const rel of ordered) {
     const full = path.join(baseDir, rel);
     if (!contained(baseDir, full)) throw new InstallerError('Invalid obsolete directory path.');
+    const beforeRemove = () => {
+      if (!verifyAncestorsNoLinks(baseDir, rel, { allowMissing: true })) return false;
+      let stat;
+      try { stat = fs.lstatSync(full); }
+      catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new InstallerError('Refusing to remove symbolic link or non-directory.');
+      }
+      return true;
+    };
     try {
-      retryOnSharingError(() => {
-        if (!verifyAncestorsNoLinks(baseDir, rel, { allowMissing: true })) return;
-        let stat;
-        try { stat = fs.lstatSync(full); }
-        catch (error) { if (error.code === 'ENOENT') return; throw error; }
-        if (stat.isSymbolicLink() || !stat.isDirectory()) {
-          throw new InstallerError('Refusing to remove symbolic link or non-directory.');
-        }
-        try { fs.rmdirSync(full); }
-        catch (error) { if (error.code !== 'ENOENT') throw error; }
-      }, dirRetry);
+      if (tolerateLockedEmpty) {
+        retryOnSharingError(() => {
+          if (!beforeRemove()) return;
+          try { fs.rmdirSync(full); }
+          catch (error) { if (error.code !== 'ENOENT') throw error; }
+        }, dirRetry);
+      } else {
+        rmdirWithDeletePendingRetry(full, allowedChildrenByDir?.get(fold(rel)), dirRetry, { beforeRemove });
+      }
     } catch (error) {
       if (tolerateLockedEmpty && ['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(error?.code) && directoryHasOnlyEmptySubdirs(full)) {
         continue;
@@ -689,12 +761,15 @@ function resolvePathTypeCollisions(srcTree, destTree, destination, retryOptions)
     if (!destTree.dirs.has(dirRel)) continue;
     const foldedDir = fold(dirRel);
     const foldedPrefix = `${foldedDir}/`;
+    const removedPaths = [];
     for (const fileRel of [...destTree.files.keys()]) {
       if (!fold(fileRel).startsWith(foldedPrefix)) continue;
       unlinkStageFile(destination, fileRel, destTree, retryOptions);
+      removedPaths.push(fileRel);
     }
     const subDirs = [...destTree.dirs].filter(candidate => fold(candidate) === foldedDir || fold(candidate).startsWith(foldedPrefix));
-    removeObsoleteDirs(destination, subDirs, retryOptions, { tolerateLockedEmpty: false });
+    const allowedChildrenByDir = collectDirChildren([...removedPaths, ...subDirs]);
+    removeObsoleteDirs(destination, subDirs, retryOptions, { tolerateLockedEmpty: false, allowedChildrenByDir });
     for (const removed of subDirs) destTree.dirs.delete(removed);
   }
 }
@@ -872,12 +947,16 @@ function removeStageInPlace(destination, destTree, retryOptions) {
 }
 
 function removeTemporaryStage(temporary, retryOptions) {
+  retryOptions?.checkParent?.();
   refuseLink(temporary);
   if (!path.basename(temporary).startsWith(`.${PLUGIN_NAME}.stage-`) ||
       !contained(realpathCanonical(path.dirname(temporary)), realpathCanonical(temporary))) {
     throw new InstallerError('Refusing cleanup outside the staging directory.');
   }
-  retryOnSharingError(() => fs.rmSync(temporary, { recursive: true, force: true }), retryOptions);
+  retryOnSharingError(() => {
+    refuseLink(temporary);
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }, { ...retryOptions, retryOnNotEmpty: true });
 }
 
 function readStageTree(directory, allowedFiles) {
@@ -904,7 +983,7 @@ function inPlacePublisher(sourceDir, destination, fileRetryOptions, checkParent)
   let cleanupAttempted = false;
   const cleanup = () => {
     if (cleanupAttempted || !fs.existsSync(sourceDir)) return;
-    removeTemporaryStage(sourceDir, fileRetryOptions);
+    removeTemporaryStage(sourceDir, { ...fileRetryOptions, checkParent });
     cleanupAttempted = true;
   };
   return {
@@ -961,11 +1040,9 @@ function inPlacePublisher(sourceDir, destination, fileRetryOptions, checkParent)
         if (fs.existsSync(scratchDir)) {
           try {
             retryOnSharingError(() => {
-              checkParent();
-              refuseLink(sourceDir);
               refuseLink(scratchDir);
               fs.rmSync(scratchDir, { recursive: true, force: true });
-            }, fileRetryOptions);
+            }, { ...retryOptions, retryOnNotEmpty: true });
           } catch { /* best-effort: do not mask restore outcome */ }
         }
       }
@@ -1701,12 +1778,17 @@ function mapLegacyPermissionRule(rule) {
 }
 
 /** Migrate user choices before applying the normal narrow send grant. */
-function migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired, saveBackup = true }) {
+function migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired, saveBackup = true, liveUpgrade }) {
+  const liveUpgradeOptions = resolveLiveUpgradeOptions(liveUpgrade);
+  const fileRetryOptions = { timeoutMs: liveUpgradeOptions.fileTimeoutMs, enabled: liveUpgradeOptions.enabled };
   const configDir = claudeConfigDir(homeDir, env);
-  refuseLink(configDir);
+  const checkParent = () => refuseLink(configDir);
+  checkParent();
   const filename = path.join(configDir, 'settings.json');
   if (!fs.existsSync(filename)) return;
   withInstallerLock(path.join(configDir, `.${PLUGIN_NAME}-permissions-lock`), 'Claude settings.json', () => {
+    checkParent();
+    refuseLink(filename);
     const previous = readRawIfPresent(filename);
     if (previous === null) return;
     const settings = parseInstallerJson(previous, 'Claude settings.json');
@@ -1748,7 +1830,13 @@ function migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired, 
       }
     }
     if (!changed) return;
-    const backup = writeJsonAtomic(filename, settings, { expectedPrevious: previous, label: 'Claude settings', saveBackup });
+    const backup = writeJsonAtomic(filename, settings, {
+      expectedPrevious: previous,
+      label: 'Claude settings',
+      saveBackup,
+      checkParent,
+      retryOptions: fileRetryOptions,
+    });
     log('Migrated Claude bridge permission rules and enabled-plugin entries in settings.json.');
     if (backup) log(`Previous Claude settings backup: ${backupFolder}/settings.json.previous`);
   });
@@ -1939,13 +2027,24 @@ function codexConfig({ homeDir, env }) {
 }
 
 /** Rewrite only the boolean token of one plugin's `enabled` key. Returns null when the plugin is absent or already set. */
-function setCodexPluginEnabled({ homeDir, env, id, enabled, saveBackup = true }) {
+function setCodexPluginEnabled({ homeDir, env, id, enabled, saveBackup = true, liveUpgrade }) {
+  const liveUpgradeOptions = resolveLiveUpgradeOptions(liveUpgrade);
+  const fileRetryOptions = { timeoutMs: liveUpgradeOptions.fileTimeoutMs, enabled: liveUpgradeOptions.enabled };
+  const codexDir = installerCodexHome({ env, homeDir });
+  const checkCodexParent = () => refuseLink(codexDir);
+  checkCodexParent();
   const config = codexConfig({ homeDir, env }), plugin = config.plugins.get(id);
   if (!plugin || plugin.enabled === enabled) return null;
   const span = tomlSpans.get(plugin.table).enabled;
   if (!span) throw new InstallerError(`Cannot locate the boolean enabled key of the legacy bridge plugin in config.toml. Turn it ${enabled ? 'on' : 'off'} in Codex; the configuration was not changed.`);
   const next = config.text.slice(0, span.start) + String(enabled) + config.text.slice(span.end);
-  return writeTextAtomic(config.filename, next, { expectedPrevious: config.text, label: 'Codex configuration', saveBackup });
+  return writeTextAtomic(config.filename, next, {
+    expectedPrevious: config.text,
+    label: 'Codex configuration',
+    saveBackup,
+    checkParent: checkCodexParent,
+    retryOptions: fileRetryOptions,
+  });
 }
 
 function matchesRepos(source, repos) {
@@ -1979,7 +2078,7 @@ const pluginSelector = entry => entry.id || entry.pluginId || (entry.name?.inclu
 
 /** Retire verified user registrations from 0.x and 1.x releases only. An unknown source, scope, or dependent keeps its registration. */
 export function migrateLegacyInstallation({ homeDir = os.homedir(), env = process.env,
-  execute = clientRunner(env), log = console.log, claude = true, codex = true, saveSettingsBackup = true, onPending = () => {} } = {}) {
+  execute = clientRunner(env), log = console.log, claude = true, codex = true, saveSettingsBackup = true, onPending = () => {}, liveUpgrade } = {}) {
   checkEnvironment(env);
   if (!claude && !codex) return;
   for (const app of ['claude', 'codex']) if (app === 'claude' ? claude : codex) execute(app, ['--version']);
@@ -2037,13 +2136,20 @@ export function migrateLegacyInstallation({ homeDir = os.homedir(), env = proces
   }
   if (codex) {
     const config = codexConfig({ homeDir, env });
-    const catalog = optionalJson(path.join(homeDir, '.agents', 'plugins', 'marketplace.json'));
+    const agentsDir = path.resolve(homeDir, '.agents');
+    const agentsPluginsDir = path.join(agentsDir, 'plugins');
+    const marketplacePath = path.join(agentsPluginsDir, 'marketplace.json');
+    refuseLink(agentsDir);
+    refuseLink(agentsPluginsDir);
+    refuseLink(marketplacePath);
+    const catalog = optionalJson(marketplacePath);
+    const catalogPlugins = Array.isArray(catalog?.plugins) ? catalog.plugins : null;
     const personalByPlugin = new Map();
     const officialByMarket = new Map();
     for (const legacy of LEGACY_RELEASES) {
       const local = localStages.get(legacy.plugin);
-      if (local && catalog?.plugins?.filter(row => row?.name === legacy.plugin).length === 1 &&
-          catalog.plugins.some(row => releasedPersonalRow(row, legacy.plugin))) {
+      if (local && catalogPlugins && catalogPlugins.filter(row => row?.name === legacy.plugin).length === 1 &&
+          catalogPlugins.some(row => releasedPersonalRow(row, legacy.plugin))) {
         personalByPlugin.set(legacy.plugin, catalog.name);
       }
       const official = officialCodexMarket(config.marketplaces, legacy);
@@ -2066,7 +2172,7 @@ export function migrateLegacyInstallation({ homeDir = os.homedir(), env = proces
       }
       removals.push({ app: 'codex', args: ['plugin', 'remove', id, '--json'], done: `Removed codex plugin ${publicPluginLabel(id)}`,
         fallback() {
-          const backup = setCodexPluginEnabled({ homeDir, env, id, enabled: false }); pending = true;
+          const backup = setCodexPluginEnabled({ homeDir, env, id, enabled: false, liveUpgrade }); pending = true;
           if (market) retainedMarkets.add(market);
           log(`Turned off codex plugin ${publicPluginLabel(id)}. Codex could not remove it. Restart Codex and run the installer again to remove it.`);
           if (backup) log(`Previous Codex configuration backup: ${backupFolder}/config.toml.previous`);
@@ -2095,7 +2201,7 @@ export function migrateLegacyInstallation({ homeDir = os.homedir(), env = proces
     const keepLegacyPlugins = new Set(LEGACY_RELEASES
       .filter(legacy => retainedLegacyPlugins.has(legacy.plugin) || !retiredPlugins.has(legacy.plugin))
       .map(legacy => legacy.plugin));
-    migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired, saveBackup: saveSettingsBackup });
+    migrateClaudeSettings({ homeDir, env, log, keepLegacyPlugins, retired, saveBackup: saveSettingsBackup, liveUpgrade });
   }
   if (pending) { onPending(); log('Legacy cleanup is incomplete. Unverified registrations or other scopes were preserved; review them in the owning application.'); }
   // Legacy releases may have unmarked directories. Removing registrations does not prove ownership of source or backups.
@@ -2186,39 +2292,8 @@ function removeInstallerBackupDirIfEmpty(backupDir, retryOptions) {
           if (e.code !== 'ENOENT') throw e;
         }
       }, retryOptions);
-      const enabled = retryOptions?.enabled ?? (process.platform === 'win32');
-      const until = performance.now() + (retryOptions?.timeoutMs ?? 5000);
       try {
-        for (;;) {
-          try {
-            retryOptions?.checkParent?.();
-            refuseLink(backupDir);
-            try { fs.rmdirSync(backupDir); }
-            catch (e) { if (e.code !== 'ENOENT') throw e; }
-            break;
-          } catch (e) {
-            let retryable = isSharingLockError(e, enabled);
-            if (!retryable && enabled && e?.code === 'ENOTEMPTY') {
-              let remainingEntries;
-              try {
-                refuseLink(backupDir);
-                remainingEntries = fs.readdirSync(backupDir);
-              } catch (readErr) {
-                if (readErr instanceof InstallerError) throw readErr;
-                if (readErr.code === 'ENOENT') break;
-                if (isSharingLockError(readErr, enabled)) remainingEntries = [];
-                else throw e;
-              }
-              if (remainingEntries.length === 0 || (remainingEntries.length === 1 && remainingEntries[0] === stageMarker)) {
-                retryable = true;
-              }
-            }
-            if (!retryable) throw e;
-            const remaining = until - performance.now();
-            if (remaining <= 0) throw e;
-            Atomics.wait(sharingRetrySleep, 0, 0, Math.min(25, remaining));
-          }
-        }
+        rmdirWithDeletePendingRetry(backupDir, [stageMarker], retryOptions);
       } catch (error) {
         if (markerUnlinked) {
           try {
@@ -2620,7 +2695,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
                 retryOnSharingError(() => {
                   refuseLink(ocBackupDirectory);
                   fs.rmSync(ocBackupDirectory, { recursive: true, force: true });
-                }, snapshotRetryOptions);
+                }, { ...snapshotRetryOptions, retryOnNotEmpty: true });
               }
             } catch { /* best-effort */ }
             ocBackupDirectory = null;
@@ -2721,7 +2796,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       inPlace.restore(ocBackupDirectory);
       let cleanupError = null;
       if (fs.existsSync(ocTemporary)) {
-        try { removeTemporaryStage(ocTemporary, fileRetryOptions); } catch (error) { cleanupError = error; }
+        try { removeTemporaryStage(ocTemporary, { ...fileRetryOptions, checkParent: checkConfigParent }); } catch (error) { cleanupError = error; }
       }
       let discardError = null;
       if (contained(configDir, ocBackupDirectory) && namedBackup(path.basename(ocBackupDirectory))) {
@@ -3045,7 +3120,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
                 retryOnSharingError(() => {
                   refuseLink(agBackupDirectory);
                   fs.rmSync(agBackupDirectory, { recursive: true, force: true });
-                }, snapshotRetryOptions);
+                }, { ...snapshotRetryOptions, retryOnNotEmpty: true });
               }
             } catch { /* best-effort */ }
             agBackupDirectory = null;
@@ -3135,7 +3210,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       inPlace.restore(agBackupDirectory);
       let cleanupError = null;
       if (fs.existsSync(agTemporary)) {
-        try { removeTemporaryStage(agTemporary, fileRetryOptions); } catch (error) { cleanupError = error; }
+        try { removeTemporaryStage(agTemporary, { ...fileRetryOptions, checkParent: checkStageParent }); } catch (error) { cleanupError = error; }
       }
       let discardError = null;
       if (contained(configDir, agBackupDirectory) && namedBackup(path.basename(agBackupDirectory))) {
@@ -3465,10 +3540,11 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
       throw error;
     } finally {
       if (!preserveTemporary && fs.existsSync(temporary)) {
+        const tempRetryOptions = { ...fileRetryOptions, checkParent: () => refuseLink(pluginsDir) };
         if (stagingFailed) {
-          try { removeTemporaryStage(temporary, fileRetryOptions); } catch { /* do not mask the staging error */ }
+          try { removeTemporaryStage(temporary, tempRetryOptions); } catch { /* do not mask the staging error */ }
         } else {
-          removeTemporaryStage(temporary, fileRetryOptions);
+          removeTemporaryStage(temporary, tempRetryOptions);
         }
       }
     }
@@ -3829,7 +3905,11 @@ export function installApplications(prepared, { homeDir = os.homedir(), env = pr
     const checkAdd = (expected, restoring = false) => {
       verifyCache();
       if (restoring) {
-        const catalog = optionalJson(prepared.marketplacePath), rows = catalog?.plugins?.filter(row => row.name === PLUGIN_NAME);
+        refuseLink(path.resolve(homeDir, '.agents'));
+        refuseLink(path.resolve(homeDir, '.agents', 'plugins'));
+        refuseLink(prepared.marketplacePath);
+        const catalog = optionalJson(prepared.marketplacePath);
+        const rows = Array.isArray(catalog?.plugins) ? catalog.plugins.filter(row => row?.name === PLUGIN_NAME) : null;
         if (catalog?.name !== prepared.marketplaceName || rows?.length !== 1 || rows[0].source?.source !== 'local' || rows[0].source?.path !== `./plugins/${PLUGIN_NAME}`) {
           throw new InstallerError('The current Codex marketplace does not select the verified stage. Codex was not refreshed.');
         }
@@ -4181,28 +4261,52 @@ function installSelected(args, { homeDir, env, execute, log, selection, liveUpgr
       }
       // Cut over only after the replacement works. A cleanup failure is not a failed installation.
       try {
-        migrateLegacyInstallation({ homeDir, env, execute, log, claude: prepared.claude, codex: prepared.codex, saveSettingsBackup: !prepared.settingsBackup, onPending: () => { prepared.cleanupPending = true; } });
-        if (prepared.codex) withInstallerLock(path.join(path.dirname(prepared.marketplacePath), `.${PLUGIN_NAME}-marketplace-lock`), '~/.agents/plugins/marketplace.json', () => {
-          const previous = readRawIfPresent(prepared.marketplacePath), catalog = parseInstallerJson(previous, 'the personal marketplace');
-          const removed = [];
-          let keep = catalog.plugins;
-          for (const legacy of LEGACY_RELEASES) {
-            const rows = keep.filter(entry => entry?.name === legacy.plugin);
-            if (!rows.length) continue;
-            if (rows.length !== 1 || !releasedPersonalRow(rows[0], legacy.plugin) || !legacyLocalStage(homeDir, legacy) || codexConfig({ homeDir, env }).plugins.has(`${legacy.plugin}@${catalog.name}`)) {
-              prepared.cleanupPending = true;
-              log(`The old personal catalog entry for ${legacy.plugin} was preserved. Review it in Codex before removing it.`);
-              continue;
+        migrateLegacyInstallation({ homeDir, env, execute, log, claude: prepared.claude, codex: prepared.codex, saveSettingsBackup: !prepared.settingsBackup, onPending: () => { prepared.cleanupPending = true; }, liveUpgrade });
+        if (prepared.codex) {
+          const liveUpgradeOptions = resolveLiveUpgradeOptions(liveUpgrade);
+          const fileRetryOptions = { timeoutMs: liveUpgradeOptions.fileTimeoutMs, enabled: liveUpgradeOptions.enabled };
+          const agentsDir = path.resolve(homeDir, '.agents');
+          const agentsPluginsDir = path.join(agentsDir, 'plugins');
+          const checkAgentsParent = () => {
+            refuseLink(agentsDir);
+            refuseLink(agentsPluginsDir);
+          };
+          checkAgentsParent();
+          refuseLink(prepared.marketplacePath);
+          withInstallerLock(path.join(path.dirname(prepared.marketplacePath), `.${PLUGIN_NAME}-marketplace-lock`), '~/.agents/plugins/marketplace.json', () => {
+            checkAgentsParent();
+            refuseLink(prepared.marketplacePath);
+            const previous = readRawIfPresent(prepared.marketplacePath);
+            if (previous === null) return;
+            const catalog = parseInstallerJson(previous, 'the personal marketplace');
+            if (!object(catalog) || !Array.isArray(catalog.plugins)) {
+              throw new InstallerError('The bridge marketplace entry changed externally and was preserved.');
             }
-            keep = keep.filter(entry => entry !== rows[0]);
-            removed.push(legacy.plugin);
-          }
-          if (!removed.length) return;
-          catalog.plugins = keep;
-          const backup = writeJsonAtomic(prepared.marketplacePath, catalog, { expectedPrevious: previous, saveBackup: !prepared.marketplaceBackup });
-          prepared.marketplaceBackup ??= backup;
-          log(`Removed old bridge ${removed.length === 1 ? 'entry' : 'entries'} (${removed.join(', ')}) from the personal marketplace`);
-        });
+            const removed = [];
+            let keep = catalog.plugins;
+            for (const legacy of LEGACY_RELEASES) {
+              const rows = keep.filter(entry => entry?.name === legacy.plugin);
+              if (!rows.length) continue;
+              if (rows.length !== 1 || !releasedPersonalRow(rows[0], legacy.plugin) || !legacyLocalStage(homeDir, legacy) || codexConfig({ homeDir, env }).plugins.has(`${legacy.plugin}@${catalog.name}`)) {
+                prepared.cleanupPending = true;
+                log(`The old personal catalog entry for ${legacy.plugin} was preserved. Review it in Codex before removing it.`);
+                continue;
+              }
+              keep = keep.filter(entry => entry !== rows[0]);
+              removed.push(legacy.plugin);
+            }
+            if (!removed.length) return;
+            catalog.plugins = keep;
+            const backup = writeJsonAtomic(prepared.marketplacePath, catalog, {
+              expectedPrevious: previous,
+              saveBackup: !prepared.marketplaceBackup,
+              checkParent: checkAgentsParent,
+              retryOptions: fileRetryOptions,
+            });
+            prepared.marketplaceBackup ??= backup;
+            log(`Removed old bridge ${removed.length === 1 ? 'entry' : 'entries'} (${removed.join(', ')}) from the personal marketplace`);
+          });
+        }
       } catch (error) { prepared.cleanupPending = true; log(`Bridge installed; legacy cleanup is incomplete. ${installerMessage(error)}`); }
     }
     if (prepared.claude) log('In Claude CLI, run /reload-plugins and check /mcp. If it warns that the conversation would be re-read, the reload is held: run /reload-plugins --force. In Claude Desktop, fully quit and reopen the app when convenient so its MCP process loads this version.');

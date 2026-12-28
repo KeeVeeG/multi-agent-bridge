@@ -11,7 +11,7 @@ import { setImmediate as turn } from 'node:timers/promises';
 import test from 'node:test';
 import { WRITE_RESERVE_MS } from '../lib/call-time.mjs';
 import { outcome } from '../lib/outcome.mjs';
-import { runMcpServer } from '../scripts/mcp.mjs';
+import { readEnvLast, runMcpServer } from '../scripts/mcp.mjs';
 
 // Promise.withResolvers is not available on the supported Node 20 runtime.
 function deferred() {
@@ -25,7 +25,7 @@ const notification = (method, params) => request(undefined, method, params);
 const tool = (id, name, args, extra) => request(id, 'tools/call', { name, arguments: args, ...extra });
 const send = id => tool(id, 'send', { app: 'codex', target_id: 'fixture', message: String(id) });
 
-function server(t, executor = () => assert.fail('unexpected executor call'), { holdOutput = false, env = { MULTI_AGENT_BRIDGE_LOG: 'off', CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), randomUUID()) } } = {}) {
+function server(t, executor = () => assert.fail('unexpected executor call'), { holdOutput = false, env = { MULTI_AGENT_BRIDGE_LOG: 'off', CLAUDE_CONFIG_DIR: path.join(os.tmpdir(), randomUUID()) }, platform } = {}) {
   const input = new PassThrough();
   const replies = [];
   let buffer = '';
@@ -47,7 +47,7 @@ function server(t, executor = () => assert.fail('unexpected executor call'), { h
     if (holdNext) { holdNext = false; release = consume; }
     else consume();
   } });
-  const done = runMcpServer({ input, output, executor, env: { MULTI_AGENT_BRIDGE_LOG: 'off', ...env } });
+  const done = runMcpServer({ input, output, executor, env: { MULTI_AGENT_BRIDGE_LOG: 'off', ...env }, ...(platform !== undefined ? { platform } : {}) });
   t.after(async () => {
     if (input.listenerCount('error')) input.destroy(new Error('test teardown'));
     await done;
@@ -882,5 +882,184 @@ test('C9-P1-5: stop() pauses input and absorbs mid-shutdown stdin/stdout errors 
     await turn();
 
     assert.equal(fs.existsSync(hostFile), false, 'antigravityHost.close() must still complete cleanly');
+  }
+});
+
+test('R11 C1 P2-1: readEnvLast honors win32 last-key case-insensitive overrides across initialize, host publishing, and caller checks', async t => {
+  // 1. Direct unit checks for readEnvLast across win32 and POSIX platforms.
+  assert.equal(readEnvLast(null, 'FOO', 'win32'), undefined);
+  assert.equal(readEnvLast(undefined, 'FOO', 'linux'), undefined);
+  assert.equal(readEnvLast({ MULTI_AGENT_BRIDGE_CLIENT: 'codex', multi_agent_bridge_client: 'antigravity' }, 'MULTI_AGENT_BRIDGE_CLIENT', 'win32'), 'antigravity');
+  assert.equal(readEnvLast({ ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42001', antigravity_ls_address: '' }, 'ANTIGRAVITY_LS_ADDRESS', 'win32'), '');
+  assert.equal(readEnvLast({ MULTI_AGENT_BRIDGE_CLIENT: 'codex', multi_agent_bridge_client: 'antigravity' }, 'MULTI_AGENT_BRIDGE_CLIENT', 'linux'), 'codex');
+  assert.equal(readEnvLast({ multi_agent_bridge_client: 'antigravity' }, 'MULTI_AGENT_BRIDGE_CLIENT', 'linux'), undefined);
+
+  // 2. startAntigravityHostOnInitialize uses lowercase win32 keys to start host and respects lowercase 'off' override.
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+
+    const client = server(t, undefined, {
+      platform: 'win32',
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        MULTI_AGENT_BRIDGE_CLIENT: 'opencode',
+        multi_agent_bridge_client: 'antigravity',
+        antigravity_ls_address: '127.0.0.1:42201',
+        antigravity_csrf_token: 'r11-c1-p2-1-lowercase-token',
+        CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+      },
+    });
+    await client.initialize();
+    assert.equal(fs.existsSync(hostFile), true, 'lowercase antigravity_* + last-key client override must start Antigravity host on win32');
+    client.input.end();
+    await client.done;
+    assert.equal(fs.existsSync(hostFile), false);
+  }
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+
+    const client = server(t, undefined, {
+      platform: 'win32',
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST: 'on',
+        multi_agent_bridge_antigravity_host: 'off',
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42202',
+        ANTIGRAVITY_CSRF_TOKEN: 'r11-c1-p2-1-off-token',
+        CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+      },
+    });
+    client.write(
+      request('init', 'initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'antigravity-client', version: '1' } }),
+      notification('notifications/initialized'),
+    );
+    await client.response('init');
+    assert.equal(fs.existsSync(hostFile), false, 'lowercase multi_agent_bridge_antigravity_host=off must disable Antigravity host on win32');
+    client.input.end();
+    await client.done;
+  }
+  {
+    // Lowercase codex_thread_id blocks ambient Antigravity host start when client is not explicitly antigravity.
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
+
+    const client = server(t, undefined, {
+      platform: 'win32',
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        antigravity_ls_address: '127.0.0.1:42203',
+        antigravity_csrf_token: 'r11-c1-p2-1-codex-blocked',
+        codex_thread_id: 'codex-thread-lowercase',
+        CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+      },
+    });
+    await client.initialize();
+    assert.equal(fs.existsSync(hostFile), false, 'lowercase codex_thread_id must block ambient Antigravity host start on win32');
+    client.input.end();
+    await client.done;
+  }
+
+  // 3. publishHostOnInitialize honors lowercase codex_app_tools_pipe_path / codex_thread_id and suppresses on lowercase client/socket overrides.
+  {
+    const fixture = await nativeFixture(t);
+    fs.mkdirSync(fixture.stateDir, { recursive: true, mode: 0o700 });
+    const codexHostFile = path.join(fixture.stateDir, 'codex-host.json');
+    const suppressedPipe = process.platform === 'win32' ? '\\\\.\\pipe\\codex-r11-suppressed' : path.join(fixture.root, 'codex-r11-suppressed.sock');
+    const okPipe = process.platform === 'win32' ? '\\\\.\\pipe\\codex-r11-ok' : path.join(fixture.root, 'codex-r11-ok.sock');
+
+    const suppressed = server(t, undefined, {
+      platform: 'win32',
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        codex_app_tools_pipe_path: suppressedPipe,
+        codex_thread_id: 'thread-r11-suppressed',
+        multi_agent_bridge_client: 'opencode',
+        CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+      },
+    });
+    await suppressed.initialize();
+    assert.equal(fs.existsSync(codexHostFile), false, 'lowercase multi_agent_bridge_client=opencode must suppress publishHostOnInitialize');
+    suppressed.input.end();
+    await suppressed.done;
+
+    const published = server(t, undefined, {
+      platform: 'win32',
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        codex_app_tools_pipe_path: okPipe,
+        codex_thread_id: 'thread-r11-ok',
+        CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+      },
+    });
+    await published.initialize();
+    assert.equal(fs.existsSync(codexHostFile), true, 'lowercase codex_app_tools_pipe_path + codex_thread_id must publish Codex host on win32');
+    const hosts = JSON.parse(fs.readFileSync(codexHostFile, 'utf8'));
+    assert.ok(JSON.stringify(hosts).includes('thread-r11-ok'));
+    published.input.end();
+    await published.done;
+  }
+
+  // 4. claude_mod_inbox refuses calls and receive skips Claude callerSessionId lookup when lowercase multi_agent_bridge_client sets antigravity or opencode.
+  for (const explicitApp of ['antigravity', 'opencode']) {
+    const fixture = await nativeFixture(t);
+    const sessionsDir = path.join(fixture.root, 'claude', 'sessions');
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.writeFileSync(path.join(sessionsDir, `${process.ppid}.json`), JSON.stringify({
+      sessionId: 'parent-claude-session',
+      pid: process.ppid,
+    }));
+    const seenContexts = [];
+    const client = server(t, async (_name, _args, ctx) => {
+      seenContexts.push(ctx);
+      return { application: explicitApp, sender_id: 'ok', deliveries: [] };
+    }, {
+      platform: 'win32',
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        MULTI_AGENT_BRIDGE_CLIENT: 'codex',
+        multi_agent_bridge_client: explicitApp,
+        CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+      },
+    });
+    // Check explicitNonClaude in receive() (without claude-code clientInfo): must not capture parent Claude sessionId.
+    await client.initialize();
+    client.write(tool('ld', 'list_deliveries', {}));
+    const ldReply = await client.response('ld');
+    assert.equal(ldReply.result.isError, undefined);
+    assert.equal(seenContexts.length, 1);
+    assert.equal(seenContexts[0].callerSessionId, undefined, `lowercase multi_agent_bridge_client=${explicitApp} must treat caller as explicitNonClaude`);
+    client.input.end();
+    await client.done;
+
+    // Check claude_mod_inbox access_denied even if claude-code clientInfo initialized the connection.
+    const modClient = server(t, undefined, {
+      platform: 'win32',
+      env: {
+        MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
+        MULTI_AGENT_BRIDGE_CLIENT: 'claude',
+        multi_agent_bridge_client: explicitApp,
+        CLAUDE_CONFIG_DIR: path.join(fixture.root, 'claude'),
+      },
+    });
+    modClient.write(
+      request('init', 'initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'claude-code', version: '1' } }),
+      notification('notifications/initialized'),
+    );
+    await modClient.response('init');
+    modClient.write(tool('mod', 'claude_mod_inbox', {
+      action: 'take',
+      session_id: 'parent-claude-session',
+      instance: '00000000-0000-4000-8000-000000000001',
+    }));
+    const modReply = await modClient.response('mod');
+    assert.equal(modReply.result.isError, true);
+    assert.equal(modReply.result._meta['multi-agent-bridge/outcome'].outcome.reason, 'access_denied');
+    modClient.input.end();
+    await modClient.done;
   }
 });

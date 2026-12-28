@@ -259,13 +259,16 @@ function writeLsExitedMarker(stateDir, now = Date.now()) {
 
 function unlinkWithSharingRetry(targetPath, budgetMs) {
   const until = performance.now() + budgetMs;
+  let attempts = 0;
   for (;;) {
+    attempts++;
     try {
       fs.unlinkSync(targetPath);
       return;
     } catch (error) {
       if (error.code === 'ENOENT') return;
-      if (waitForSharingRetry(error, until)) continue;
+      const retryUntil = attempts <= 2 ? Math.max(until, performance.now() + 25) : until;
+      if (waitForSharingRetry(error, retryUntil)) continue;
       throw error;
     }
   }
@@ -307,14 +310,17 @@ export function claimAntigravityHostLsExitedOnce({ stateDir } = {}) {
   if (!parsed) return false;
   const claimedPath = path.join(dir, `.used-ls-exited-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
   const until = performance.now() + 250;
+  let attempts = 0;
   for (;;) {
+    attempts++;
     try {
       fs.renameSync(file, claimedPath);
       try { fs.unlinkSync(claimedPath); } catch { /* best effort */ }
       return true;
     } catch (error) {
       if (error.code === 'ENOENT') return false;
-      if (waitForSharingRetry(error, until)) continue;
+      const retryUntil = attempts <= 2 ? Math.max(until, performance.now() + 25) : until;
+      if (waitForSharingRetry(error, retryUntil)) continue;
       return false;
     }
   }
@@ -381,6 +387,7 @@ function readRawHosts({ stateDir, signal } = {}) {
     throw error;
   }
   const until = performance.now() + 1000;
+  let attempts = 0;
   let observedFile = false;
   const checks = {
     found: () => { observedFile = true; },
@@ -399,15 +406,18 @@ function readRawHosts({ stateDir, signal } = {}) {
   };
   const read = () => {
     throwIfStopped(signal);
+    attempts++;
     try {
       return readBoundedJson(file, MAX_HOST_BYTES, checks);
     } catch (error) {
       const changed = error.code === 'HOST_CHANGED' || (error.code === 'ENOENT' && observedFile);
       if (changed || isWindowsSharingError(error)) {
-        if (signal && performance.now() < until) {
+        if (signal && (attempts <= 2 || performance.now() < until)) {
+          throwIfStopped(signal);
           return delay(10, undefined, { signal }).then(read, e => { throwIfStopped(signal); throw e; });
         }
-        if (!signal && (changed ? retryChanged(until) : waitForSharingRetry(error, until))) return read();
+        const retryUntil = attempts <= 2 ? Math.max(until, performance.now() + (changed ? 10 : 25)) : until;
+        if (!signal && (changed ? retryChanged(retryUntil) : waitForSharingRetry(error, retryUntil))) return read();
         if (error.code === 'ENOENT') return [];
         throw failure('Antigravity host registry is temporarily busy; retry.', 'state_busy', {
           ...(typeof error.code === 'string' ? { code: error.code } : {}),
@@ -446,22 +456,82 @@ export async function getAntigravityHosts({ stateDir, signal } = {}) {
   return live;
 }
 
+async function probeHostsConcurrently(hosts, { signal, timeoutMs, isMatch }) {
+  throwIfStopped(signal);
+  if (hosts.length === 0) return { matched: null, fallbackHealth: null, lastError: null };
+  const effectiveTimeoutMs = Math.max(1, Math.min(timeoutMs, remainingMs(signal)));
+  const probeController = new AbortController();
+  const EARLY_STOP = Symbol('early_probe_stop');
+  const onParentAbort = () => probeController.abort(signal.reason);
+  if (signal) {
+    signal.addEventListener('abort', onParentAbort, { once: true });
+    if (signal.aborted) onParentAbort();
+  }
+  const outcomes = new Array(hosts.length).fill(null);
+  let matched = null;
+  const checkPriorityWinner = () => {
+    if (matched || signal?.aborted) return;
+    for (let i = 0; i < outcomes.length; i++) {
+      const entry = outcomes[i];
+      if (!entry) return;
+      if (entry.ok && entry.matched) {
+        matched = entry;
+        probeController.abort(EARLY_STOP);
+        return;
+      }
+    }
+  };
+  try {
+    await Promise.all(hosts.map(async (host, index) => {
+      try {
+        const health = await requestAntigravityHost(host, '/health', {}, {
+          signal: probeController.signal,
+          timeoutMs: effectiveTimeoutMs,
+        });
+        outcomes[index] = { ok: true, host, health, matched: Boolean(isMatch(health, host)) };
+      } catch (error) {
+        outcomes[index] = { ok: false, host, error };
+      }
+      checkPriorityWinner();
+    }));
+  } finally {
+    signal?.removeEventListener('abort', onParentAbort);
+    if (!probeController.signal.aborted) probeController.abort(EARLY_STOP);
+  }
+  throwIfStopped(signal);
+  let fallbackHealth = null;
+  let lastError = null;
+  if (!matched) {
+    for (const entry of outcomes) {
+      if (!entry) continue;
+      if (entry.ok) {
+        if (entry.matched) {
+          matched = entry;
+          break;
+        }
+        fallbackHealth ??= entry.health;
+      } else {
+        lastError = entry.error;
+      }
+    }
+  }
+  return { matched, fallbackHealth, lastError };
+}
+
 export async function findLiveAntigravityHostForLs({ stateDir, lsAddress, csrfToken, signal, timeoutMs = 10_000 } = {}) {
   throwIfStopped(signal);
   const { address } = validateLoopbackAddress(lsAddress);
   const validToken = validateCsrfToken(csrfToken);
   const lsKey = computeLsKey(address, validToken);
   const hosts = await getAntigravityHosts({ stateDir, signal });
-  for (const host of hosts) {
-    if (host.lsKey !== lsKey) continue;
-    try {
-      const health = await requestAntigravityHost(host, '/health', {}, { signal, timeoutMs });
-      if (health?.ok === true && health.callerRoles === true && (health.lsReachable === true || health.lsReason === 'route_unverified')) {
-        return { ...host, version: validVersion(health.version) };
-      }
-    } catch {
-      throwIfStopped(signal);
-    }
+  const matching = hosts.filter(host => host.lsKey === lsKey);
+  const { matched } = await probeHostsConcurrently(matching, {
+    signal,
+    timeoutMs,
+    isMatch: health => health?.ok === true && health.callerRoles === true && (health.lsReachable === true || health.lsReason === 'route_unverified'),
+  });
+  if (matched) {
+    return { ...matched.host, version: validVersion(matched.health.version) };
   }
   return null;
 }
@@ -595,6 +665,7 @@ export async function startAntigravityHostServer({
   unref = true,
   backgroundIndex = false,
   dedupLsKey = false,
+  platform = process.platform,
 } = {}) {
   throwIfStopped(signal);
   if (hasUnsafeNodeDebug()) {
@@ -607,7 +678,7 @@ export async function startAntigravityHostServer({
   const token = crypto.randomBytes(16).toString('hex');
   const pskKey = Buffer.from(token, 'hex');
   const sockets = new Set();
-  const resolveBinary = () => binary ?? resolveAntigravityExecutable({ env });
+  const resolveBinary = () => binary ?? resolveAntigravityExecutable({ env, platform });
   const { directory, file } = registryPaths(stateDir);
 
   const server = https.createServer({
@@ -811,6 +882,7 @@ export async function startAntigravityHostServer({
       listState,
       waitForIdle: waitForSendIdle,
       onMetrics: metrics => { lastMetrics = metrics; },
+      platform,
     }).catch(() => null).finally(() => {
       activeListControllers.delete(controller);
       if (warmupController === controller) warmupController = null;
@@ -852,6 +924,7 @@ export async function startAntigravityHostServer({
         listState,
         waitForIdle: waitForSendIdle,
         onMetrics: metrics => { lastMetrics = metrics; },
+        platform,
       }).finally(() => {
         activeForegroundLists = Math.max(0, activeForegroundLists - 1);
         activeListControllers.delete(controller);
@@ -1086,6 +1159,7 @@ export async function startAntigravityHostServer({
             execFileImpl,
             diagComp: 'ag_host',
             targetStatus: target.status,
+            platform,
           });
           if (!target.isSubagent) listState.recordKnownRoot(target.conversation_id);
           annotateDiag({ http_status: 200, ok: true, delivered: true });
@@ -1665,6 +1739,7 @@ export async function listAntigravityConversations({ stateDir, env = process.env
       env,
       stateDir,
       listState: getDirectListState(lsAddress, csrfToken),
+      platform,
     });
     return otherGroups.length ? listFromHostGroups(otherGroups, { limit, signal, direct }) : direct;
   }
@@ -1749,7 +1824,9 @@ async function resolveWithDirectLs({ stateDir, env, conversationId, signal, forC
     if (forCaller || preferredDirect) return { target: direct, host: null };
   } catch (error) {
     throwIfStopped(signal);
-    if (!['target_unavailable', 'route_unavailable', 'access_denied'].includes(error.reason)) throw error;
+    const fallbackAllowed = ['target_unavailable', 'route_unavailable', 'access_denied'].includes(error.reason) ||
+      (error.reason === 'route_unverified' && error.code !== 'ANTIGRAVITY_NON_LOOPBACK');
+    if (!fallbackAllowed) throw error;
     if (forCaller && (error.archived || error.isSubagent)) throw error;
     directError = error;
   }
@@ -1771,6 +1848,9 @@ async function resolveWithDirectLs({ stateDir, env, conversationId, signal, forC
   if (found.result) return { target: found.result, host: found.host };
   if (found.archivedError) throw found.archivedError;
   if (forCaller && directError.reason !== 'route_unavailable') throw directError;
+  if (directError.reason === 'route_unverified') {
+    throw found.lastError ?? failedPreferredError ?? directError;
+  }
   if (directError.reason !== 'target_unavailable' && found.targetMissingError) found.targetMissingError.viaSharedHost = true;
   throw found.lastError ?? failedPreferredError ?? found.targetMissingError ?? directError;
 }
@@ -1879,6 +1959,7 @@ export async function sendToAntigravity({
       signal,
       execFileImpl,
       targetStatus: target.status,
+      platform,
     });
     return { ...sent, targetStatus: target.status };
   }
@@ -1935,7 +2016,7 @@ export async function probeAntigravityHost({ stateDir, env = process.env, signal
   }
   if (hasDirectEnv(env, platform)) {
     const { lsAddress, csrfToken } = readDirectEnv(env, platform);
-    const binaryAvailable = Boolean(binary ?? resolveAntigravityExecutable({ env }));
+    const binaryAvailable = Boolean(binary ?? resolveAntigravityExecutable({ env, platform }));
     const directState = getDirectListState(lsAddress, csrfToken);
     try {
       await probeAntigravityLsHealth({
@@ -1964,25 +2045,24 @@ export async function probeAntigravityHost({ stateDir, env = process.env, signal
           csrfToken,
           signal,
         });
-        for (const host of otherGroups.flat()) {
-          try {
-            const health = await requestAntigravityHost(host, '/health', {}, { signal, timeoutMs: 6500 });
-            if (health.lsReachable) {
-              return {
-                configured: true,
-                reachable: true,
-                mode: 'host',
-                hostVersion: validVersion(health.version),
-                binaryAvailable: Boolean(health.binaryAvailable),
-                detail: health.binaryAvailable
-                  ? 'A registered Antigravity host is reachable and its CLI executable is available.'
-                  : 'A registered Antigravity host reached the Language Server, but the agy/agentapi executable was not found.',
-                reason: health.binaryAvailable ? undefined : 'route_unavailable',
-              };
-            }
-          } catch {
-            throwIfStopped(signal);
-          }
+        const { matched } = await probeHostsConcurrently(otherGroups.flat(), {
+          signal,
+          timeoutMs: 6500,
+          isMatch: health => Boolean(health?.lsReachable),
+        });
+        if (matched) {
+          const { health } = matched;
+          return {
+            configured: true,
+            reachable: true,
+            mode: 'host',
+            hostVersion: validVersion(health.version),
+            binaryAvailable: Boolean(health.binaryAvailable),
+            detail: health.binaryAvailable
+              ? 'A registered Antigravity host is reachable and its CLI executable is available.'
+              : 'A registered Antigravity host reached the Language Server, but the agy/agentapi executable was not found.',
+            reason: health.binaryAvailable ? undefined : 'route_unavailable',
+          };
         }
       }
       const directReason = error.reason ?? 'route_unavailable';
@@ -2019,7 +2099,7 @@ export async function probeAntigravityHost({ stateDir, env = process.env, signal
         reachable: false,
         mode: 'host',
         hostState: 'state_busy',
-        binaryAvailable: Boolean(binary ?? resolveAntigravityExecutable({ env })),
+        binaryAvailable: Boolean(binary ?? resolveAntigravityExecutable({ env, platform })),
         detail: 'The Antigravity host registry was temporarily busy.',
         reason: 'state_busy',
       };
@@ -2029,7 +2109,7 @@ export async function probeAntigravityHost({ stateDir, env = process.env, signal
       reachable: false,
       mode: 'host',
       hostState: 'state_unavailable',
-      binaryAvailable: Boolean(binary ?? resolveAntigravityExecutable({ env })),
+      binaryAvailable: Boolean(binary ?? resolveAntigravityExecutable({ env, platform })),
       detail: 'Saved Antigravity host records are malformed or unreadable.',
       reason: error.reason ?? 'state_unavailable',
     };
@@ -2045,7 +2125,7 @@ export async function probeAntigravityHost({ stateDir, env = process.env, signal
       mode: 'none',
       hostState: deadCount > 0 ? 'exited' : 'absent',
       deadHostCount: deadCount,
-      binaryAvailable: Boolean(binary ?? resolveAntigravityExecutable({ env })),
+      binaryAvailable: Boolean(binary ?? resolveAntigravityExecutable({ env, platform })),
       detail: deadCount > 0
         ? `No live Antigravity host is registered in this bridge’s state directory (${deadCount} exited/stale host ${noun} found in state).`
         : 'No live Antigravity host is registered in this bridge’s state directory (no host registration file found).',
@@ -2053,29 +2133,24 @@ export async function probeAntigravityHost({ stateDir, env = process.env, signal
     };
   }
 
-  let fallbackHealth = null;
-  let lastError = null;
-  for (const host of hosts) {
-    try {
-      const health = await requestAntigravityHost(host, '/health', {}, { signal, timeoutMs: 6500 });
-      if (health.lsReachable) {
-        return {
-          configured: true,
-          reachable: true,
-          mode: 'host',
-          hostVersion: validVersion(health.version),
-          binaryAvailable: Boolean(health.binaryAvailable),
-          detail: health.binaryAvailable
-            ? 'A registered Antigravity host is reachable and its CLI executable is available.'
-            : 'A registered Antigravity host reached the Language Server, but the agy/agentapi executable was not found.',
-          reason: health.binaryAvailable ? undefined : 'route_unavailable',
-        };
-      }
-      fallbackHealth ??= health;
-    } catch (error) {
-      throwIfStopped(signal);
-      lastError = error;
-    }
+  const { matched, fallbackHealth, lastError } = await probeHostsConcurrently(hosts, {
+    signal,
+    timeoutMs: 6500,
+    isMatch: health => Boolean(health?.lsReachable),
+  });
+  if (matched) {
+    const { health } = matched;
+    return {
+      configured: true,
+      reachable: true,
+      mode: 'host',
+      hostVersion: validVersion(health.version),
+      binaryAvailable: Boolean(health.binaryAvailable),
+      detail: health.binaryAvailable
+        ? 'A registered Antigravity host is reachable and its CLI executable is available.'
+        : 'A registered Antigravity host reached the Language Server, but the agy/agentapi executable was not found.',
+      reason: health.binaryAvailable ? undefined : 'route_unavailable',
+    };
   }
 
   if (fallbackHealth) {
@@ -2152,7 +2227,7 @@ export async function probeAntigravityHost({ stateDir, env = process.env, signal
           : finalReason === 'access_denied'
             ? 'access_denied'
             : 'unreachable',
-    binaryAvailable: Boolean(binary ?? resolveAntigravityExecutable({ env })),
+    binaryAvailable: Boolean(binary ?? resolveAntigravityExecutable({ env, platform })),
     detail: probeErrorDetail(lastError, 'Registered Antigravity host endpoints did not answer.'),
     reason: finalReason,
   };

@@ -157,8 +157,8 @@ export function shouldReportTerminalUnavailable(error, desktopSucceeded) {
 
 export function classifyError(error) {
   if (error instanceof TerminalNotLoadedError) return 'target_unavailable';
-  if (error?.code === 'ENDPOINT_GONE' || error instanceof DaemonUnavailableError) return 'route_unavailable';
   if (error?.code === 'DESKTOP_TIMEOUT' || error?.code === 'DAEMON_TIMEOUT') return 'route_unverified';
+  if (error?.code === 'ENDPOINT_GONE' || error instanceof DaemonUnavailableError) return 'route_unavailable';
   return null;
 }
 
@@ -222,6 +222,7 @@ function daemonInquiry(config, signal, action, { keep, onAttempt, attemptMs: req
     try { return await withDaemon(config, attempt.signal, connection => action(connection, attempt), { timeoutMs: attempt.timeoutMs, keep, optional }); }
     catch (error) {
       if (error.code === 'DAEMON_TIMEOUT') error.transient = true;
+      else if (error instanceof DaemonUnavailableError && !error.reason) error.reason = 'route_unavailable';
       throw error;
     }
   }, { signal, attemptMs, until });

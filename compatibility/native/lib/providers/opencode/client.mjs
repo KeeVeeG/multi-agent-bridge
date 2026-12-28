@@ -6,7 +6,6 @@ import { failure } from '../../outcome.mjs';
 import { sanitizeSingleLine } from '../../peer-framing.mjs';
 import {
   assertSafeNodeDebug,
-  channelSortKey,
   compareChannelSortKeys,
   discoverOpenCodeRegistrationsAsync,
   hasLiveOrDamagedRegistration,
@@ -100,8 +99,8 @@ function visibleSessions(rawItems, activeMap, limit) {
   return conversations;
 }
 
-function serviceIdentity({ origin, address, pid, version, source, channel }) {
-  return { origin, address, pid, version, source, channel };
+function serviceIdentity({ origin, address, pid, version, source, channel, sortKey }) {
+  return { origin, address, pid, version, source, channel, ...(sortKey !== undefined ? { sortKey } : {}) };
 }
 
 function buildHeaders(service, { jsonBody = false } = {}) {
@@ -173,6 +172,7 @@ function rememberPage(service, cursor) {
 function registrationIndex(registrations, service) {
   return registrations.findLastIndex(reg => reg.origin === service.origin &&
     reg.source === service.source && reg.channel === service.channel &&
+    reg.sortKey === service.sortKey &&
     (reg.pid === undefined || reg.pid === service.pid));
 }
 
@@ -189,11 +189,10 @@ async function resolveListPage({ discovery, cursor, ...options }) {
   if (page) {
     const index = registrationIndex(all, page.service);
     if (index < 0) {
-      if (page.cursor || page.service.source !== 'disk') throw stale();
+      if (page.cursor || page.service.source !== 'disk' || page.service.sortKey === undefined) throw stale();
       candidates = all.filter(
-        r => r.source === 'disk' && r.channel !== 'default' &&
-          (page.service.channel === 'default' ||
-            compareChannelSortKeys(channelSortKey(r.channel), channelSortKey(page.service.channel)) > 0),
+        r => r.source === 'disk' && typeof r.sortKey === 'string' && r.sortKey !== '' &&
+          (page.service.sortKey === '' || compareChannelSortKeys(r.sortKey, page.service.sortKey) > 0),
       );
     } else {
       // Exhaust the selected service's own cursor before advancing to a sibling with no cursor.
@@ -571,7 +570,7 @@ export async function listOpenCodeSessions({
 
 function registrationFingerprint(discovered) {
   const regs = (discovered?.registrations ?? []).map(
-    reg => `${reg.origin}|${reg.source}|${reg.channel}|${reg.pid ?? ''}`,
+    reg => `${reg.origin}|${reg.source}|${reg.channel}|${reg.sortKey ?? ''}|${reg.pid ?? ''}`,
   );
   return `${discovered?.issues?.length ?? 0}\n${regs.join('\n')}`;
 }

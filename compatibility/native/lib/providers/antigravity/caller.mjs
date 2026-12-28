@@ -783,7 +783,7 @@ function exactToolMatches(entries, toolCallId, toolName) {
   return matches.sort((left, right) => right.recordedAt - left.recordedAt || right.filename.localeCompare(left.filename));
 }
 
-function matchExactToolCallId(ptuEntries, requestedToolCallId, toolName, consume, signal) {
+function matchExactToolCallId(ptuEntries, requestedToolCallId, toolName, consume, signal, onBeforeClaim) {
   const matches = exactToolMatches(ptuEntries, requestedToolCallId, toolName);
   const distinct = [...new Set(matches.map(entry => entry.conversationId))];
   if (distinct.length > 1) {
@@ -794,6 +794,7 @@ function matchExactToolCallId(ptuEntries, requestedToolCallId, toolName, consume
     if (!consume) {
       return { matched: { conversationId, match: 'toolCallId' }, consumedByRace: false };
     }
+    onBeforeClaim?.(conversationId);
     for (const candidate of matches) {
       if (claimPtuFile(candidate.filePath, signal)) {
         return { matched: { conversationId, match: 'toolCallId' }, consumedByRace: false };
@@ -885,6 +886,7 @@ export function lookupAntigravityCaller({
   allowSessionFallback = true,
   consume = true,
   throwOnClaimRace = false,
+  onBeforeClaim,
 } = {}) {
   throwIfStopped(signal);
   const entries = callerEntriesAtReceipt(stateDir, signal, now, receivedAt, allowSessionFallback ? 'all' : 'ptu');
@@ -900,7 +902,7 @@ export function lookupAntigravityCaller({
       if (consume) stripDenialToolArgs(exactDenials);
       throw subagentDenied();
     }
-    const exactResult = matchExactToolCallId(ptuEntries, requestedToolCallId, toolName, consume, signal);
+    const exactResult = matchExactToolCallId(ptuEntries, requestedToolCallId, toolName, consume, signal, onBeforeClaim);
     if (exactResult.matched) return exactResult.matched;
     if (exactResult.consumedByRace) {
       if (throwOnClaimRace) {
@@ -937,12 +939,14 @@ export function lookupAntigravityCaller({
       throw failure('Multiple Antigravity conversations matched the same tool call arguments; caller is ambiguous.', 'caller_unverified', { application: 'antigravity' });
     }
     if (distinct.length === 1) {
+      const conversationId = validateConversationOwner(distinct[0]);
       if (!consume) {
-        return { conversationId: validateConversationOwner(distinct[0]), match: 'toolArgs' };
+        return { conversationId, match: 'toolArgs' };
       }
+      onBeforeClaim?.(conversationId);
       for (const candidate of matches) {
         if (claimPtuFile(candidate.filePath, signal)) {
-          return { conversationId: validateConversationOwner(distinct[0]), match: 'toolArgs' };
+          return { conversationId, match: 'toolArgs' };
         }
       }
       // Every matching file was already consumed by a concurrent call; fail closed.
@@ -1115,10 +1119,19 @@ function consumeMatchingDeniedCall({ stateDir, toolCallId, toolName, argsHash, n
   return resolveToolArgsDenialCollision(matchingDenials, matchingPtu, true, signal);
 }
 
-function assertHookMatchesEnvId(env, conversationId) {
-  if (!env.ANTIGRAVITY_CONVERSATION_ID) return;
+function readEnvLast(env, name, platform = process.platform) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (platform !== 'win32') return Object.hasOwn(env, name) ? env[name] : undefined;
+  const upper = name.toUpperCase();
+  const match = Object.keys(env).findLast(key => key.toUpperCase() === upper);
+  return match !== undefined ? env[match] : undefined;
+}
+
+function assertHookMatchesEnvId(env, conversationId, platform = process.platform) {
+  const rawEnvId = readEnvLast(env, 'ANTIGRAVITY_CONVERSATION_ID', platform);
+  if (!rawEnvId) return;
   const envId = validateConversationOwner(
-    env.ANTIGRAVITY_CONVERSATION_ID,
+    rawEnvId,
     'Invalid ANTIGRAVITY_CONVERSATION_ID environment variable.',
   );
   if (envId !== conversationId) {
@@ -1143,6 +1156,7 @@ export async function resolveAntigravityCaller({
   allowSessionFallback,
   now = Date.now(),
   receivedAt,
+  platform = process.platform,
 } = {}) {
   throwIfStopped(signal);
   assertNotAntigravitySubagent(metadata);
@@ -1162,9 +1176,14 @@ export async function resolveAntigravityCaller({
       : (args === undefined || args === null ? hashAntigravityArgs({}) : undefined))
     : undefined;
   const effectiveSessionFallback = allowSessionFallback ?? !SESSION_FALLBACK_DISALLOWED_TOOLS.has(toolName);
+  const envClient = readEnvLast(env, 'MULTI_AGENT_BRIDGE_CLIENT', platform);
+  const envLsAddress = readEnvLast(env, 'ANTIGRAVITY_LS_ADDRESS', platform);
+  const envCsrfToken = readEnvLast(env, 'ANTIGRAVITY_CSRF_TOKEN', platform);
+  const envConversationId = readEnvLast(env, 'ANTIGRAVITY_CONVERSATION_ID', platform);
+  const checkEnvId = id => assertHookMatchesEnvId(env, id, platform);
 
   // Priority 2: Hook correlation store (only when explicitly configured as Antigravity client or LS env present)
-  const allowHookStore = Boolean(antigravityClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity' || env.ANTIGRAVITY_LS_ADDRESS);
+  const allowHookStore = Boolean(antigravityClient || envClient === 'antigravity' || envLsAddress);
 
   // When a non-denied toolCallId is present, check for an exact toolCallId match in ptu-*.json FIRST
   // before falling back to (toolName, argsHash) denial matching, so an unrelated subagent denied-*.json
@@ -1184,12 +1203,12 @@ export async function resolveAntigravityCaller({
     });
     exactMetaToolCallVerified = metaExact.verified;
     exactToolCallConsumedByRace = metaExact.consumedByRace;
-  } else if (!conversationId && toolCallId && (allowHookStore || env.ANTIGRAVITY_CONVERSATION_ID)) {
+  } else if (!conversationId && toolCallId && (allowHookStore || envConversationId)) {
     const ptuEntries = callerEntriesAtReceipt(stateDir, signal, now, receivedAt, 'ptu')
       .filter(entry => entry.kind === 'ptu');
-    const exactResult = matchExactToolCallId(ptuEntries, toolCallId, toolName, true, signal);
+    const exactResult = matchExactToolCallId(ptuEntries, toolCallId, toolName, true, signal, checkEnvId);
     if (exactResult.matched) {
-      assertHookMatchesEnvId(env, exactResult.matched.conversationId);
+      checkEnvId(exactResult.matched.conversationId);
       if (allowHookStore) {
         conversationId = exactResult.matched.conversationId;
         source = 'hook';
@@ -1244,17 +1263,18 @@ export async function resolveAntigravityCaller({
       signal,
       allowSessionFallback: effectiveSessionFallback,
       throwOnClaimRace: true,
+      onBeforeClaim: checkEnvId,
     });
     if (matched) {
       // Check env.ANTIGRAVITY_CONVERSATION_ID conflict across ALL hook match modes (toolCallId, toolArgs, AND session).
-      assertHookMatchesEnvId(env, matched.conversationId);
+      checkEnvId(matched.conversationId);
       conversationId = matched.conversationId;
       source = 'hook';
-    } else if (!effectiveSessionFallback && env.ANTIGRAVITY_CONVERSATION_ID) {
+    } else if (!effectiveSessionFallback && envConversationId) {
       // Even when session fallback is disallowed for send/list_deliveries, a conflicting fresh hook session
       // must still refuse a mismatched startup ANTIGRAVITY_CONVERSATION_ID instead of silently trusting env.
       const envId = validateConversationOwner(
-        env.ANTIGRAVITY_CONVERSATION_ID,
+        envConversationId,
         'Invalid ANTIGRAVITY_CONVERSATION_ID environment variable.',
       );
       const sessionMatch = lookupAntigravityCaller({
@@ -1276,9 +1296,9 @@ export async function resolveAntigravityCaller({
   }
 
   // Priority 3: Explicit env.ANTIGRAVITY_CONVERSATION_ID
-  if (!conversationId && env.ANTIGRAVITY_CONVERSATION_ID) {
+  if (!conversationId && envConversationId) {
     conversationId = validateConversationOwner(
-      env.ANTIGRAVITY_CONVERSATION_ID,
+      envConversationId,
       'Invalid ANTIGRAVITY_CONVERSATION_ID environment variable.',
     );
     source = 'env';
@@ -1307,7 +1327,7 @@ export async function resolveAntigravityCaller({
   // Live subagent enforcement runs whenever an LS/host endpoint exists (even when verify is false);
   // strict existence/archive verification applies only when verify is true.
   const hasDirectAuthoritative = Boolean(antigravity?.get) ||
-    Boolean(env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN);
+    Boolean(envLsAddress && envCsrfToken);
   const hasEndpoint = hasDirectAuthoritative ||
     (await getAntigravityHosts({ stateDir, signal }).catch(() => {
       throwIfStopped(signal);
@@ -1315,7 +1335,7 @@ export async function resolveAntigravityCaller({
     })).length > 0;
   if (hasEndpoint) {
     try {
-      const conv = await getAntigravityConversation({ stateDir, env, conversationId, signal, antigravity, forCaller: true });
+      const conv = await getAntigravityConversation({ stateDir, env, conversationId, signal, antigravity, forCaller: true, platform });
       if (conv?.isSubagent) {
         throw subagentDenied();
       }

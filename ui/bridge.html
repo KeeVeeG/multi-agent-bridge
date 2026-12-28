@@ -723,7 +723,7 @@
       else window.sessionStorage.removeItem(storeKey);
     } catch { /* leave the original snapshot in inspection mode */ }
   }
-  const keepChat = key => key === state.selected || Boolean(state.drafts.get(key)) || state.sends.has(key);
+  const keepChat = key => key === state.selected || Boolean(state.drafts.get(key)) || state.sends.has(key) || Boolean(state.outbox.get(key)?.size);
   function applyCatalog(pages, cursor, mode) {
     if (state.stopped || state.ownerChanged) return;
     const seen = new Map();
@@ -742,14 +742,20 @@
     const latestPage = pages[pages.length - 1];
     const pagePendingApps = Array.isArray(latestPage?.pendingCursorApps) ? latestPage.pendingCursorApps : null;
     for (const [key, chat] of state.chats) {
-      if (next.has(key)) continue;
-      if (mode === 'append') { next.set(key, chat); continue; }
-      // Providers with paginates_live can hold live sessions on page 2+; preserve unseen
-      // live rows only while that specific provider still has a pending continuation cursor
-      // (falling back to !complete only when an older server omits pending_cursor_apps).
+      // Providers with paginates_live can hold live sessions on page 2+; preserve unseen or
+      // contact-stubbed live rows only while that specific provider still has a pending
+      // continuation cursor (falling back to !complete only when an older server omits pending_cursor_apps).
       const provider = providerFor(chat.app);
       const preserveLive = chat.live && provider.paginates_live === true &&
         (pagePendingApps !== null ? pagePendingApps.includes(chat.app) : !complete);
+      if (next.has(key)) {
+        const incoming = next.get(key);
+        if (mode !== 'append' && preserveLive && !incoming.live) {
+          next.set(key, { ...chat, last_contact_at: incoming.last_contact_at ?? chat.last_contact_at });
+        }
+        continue;
+      }
+      if (mode === 'append') { next.set(key, chat); continue; }
       if (!complete || keepChat(key)) next.set(key, chat.live && !preserveLive ? { ...chat, live: false } : chat);
     }
     const liveChanged = next.get(state.selected)?.live !== state.chats.get(state.selected)?.live;
@@ -880,7 +886,7 @@
     const all = [...state.chats.values()];
     const multiProvider = state.providers.size > 1;
     const chats = all.filter(chat => {
-      if (state.tab !== 'all' && !timestamp(chat.last_contact_at) && !state.contacted.has(chat.key) && !state.drafts.get(chat.key) && !state.sends.has(chat.key)) return false;
+      if (state.tab !== 'all' && !timestamp(chat.last_contact_at) && !state.contacted.has(chat.key) && !state.drafts.get(chat.key) && !state.sends.has(chat.key) && !state.outbox.get(chat.key)?.size) return false;
       if (state.providerFilter !== 'all' && chat.app !== state.providerFilter) return false;
       if (!query) return true;
       const p = providerFor(chat.app);
@@ -1121,9 +1127,10 @@
       if (!more) {
         changed = setRows(cache, page) || cache.hasMore;
         cache.cursor = null; cache.hasMore = false; cache.expanded = false; replaced = true;
-      } else if (cache.restart || !cache.rows.length || first < 0) {
-        // Nothing shown, or a gap: start over from this page; earlier pages load again on request.
-        changed = setRows(cache, page) || cache.cursor !== next;
+      } else if (cache.restart || !cache.rows.length || first < 0 || (first === 0 && (!cache.hasMore || cache.cursor !== next))) {
+        // Nothing shown, a gap, or a newly present/changed older-page cursor at index 0:
+        // start over from this page; earlier pages load again on request.
+        changed = setRows(cache, page) || cache.cursor !== next || !cache.hasMore;
         cache.cursor = next; cache.hasMore = true; cache.generation++; cache.expanded = false; replaced = true;
       } else {
         const merged = cache.rows.slice(0, first).filter(row => !keys.has(keyOf(row))).concat(page);

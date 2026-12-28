@@ -2127,3 +2127,191 @@ test('R10 C8-P2-1: receiptMatches, settle catch read-back, and doManualSend unse
     assert.equal(f.notices.length, 1);
   });
 });
+
+test('R11 C8-P1-1: originalMessage projects interrupted primary sending to uncertain, newRecord preserves primary senderPid, and read-only fallback reconciles uncertain primary onto sending shadow', windowsOnly, async t => {
+  const fault = code => Object.assign(new Error(`Simulated ${code}`), { code });
+  const primaryRouteFor = f => ({ from: { kind: 'codex', id: f.owner }, to: { kind: 'claude', id: f.args.session_id } });
+
+  // 1. Interrupted primary 'sending' (dead senderPid) with NO shadow ->
+  //    projects to 'uncertain', persists send_status: 'uncertain' AND preserves dead senderPid in shadow.
+  await t.test('interrupted primary sending without shadow reconstructs as uncertain preserving primary senderPid', async sub => {
+    const f = await setup(sub);
+    const deadPid = 2_147_483_647;
+    const primarySession = createSession({ stateDir: f.stateDir, threadId: f.owner, cwd: f.cwd });
+    recordMessage(primarySession, {
+      id: f.args.message_id,
+      direction: 'to_claude',
+      message: f.args.message,
+      route: primaryRouteFor(f),
+      manual: true,
+    });
+    const state = JSON.parse(fs.readFileSync(primarySession.stateFile, 'utf8'));
+    const [pKey] = Object.keys(state.messages);
+    state.messages[pKey].senderPid = deadPid;
+    fs.writeFileSync(primarySession.stateFile, JSON.stringify(state, null, 2) + '\n');
+
+    const res = await manualSend(f.args, f.context);
+    assert.equal(res.delivery.status, 'uncertain');
+    assert.equal(res.outcome.reason, 'prior_uncertain');
+    assert.equal(res.outcome.delivered, 'unknown');
+    assert.equal(userFrames(f.claude).length, 0);
+    assert.equal(f.notices.length, 0);
+    const shadow = readShadow(f);
+    assert.equal(shadow.send_status, 'uncertain');
+    assert.equal(shadow.sender_pid, deadPid, 'newRecord must preserve primary senderPid instead of stamping process.pid');
+  });
+
+  // 2. Live primary 'sending' owned by another live PID (process.ppid) with NO shadow ->
+  //    newRecord preserves primary senderPid (process.ppid) so shadow is not stamped with process.pid.
+  await t.test('live primary sending without shadow preserves primary senderPid in reconstructed shadow', async sub => {
+    const f = await setup(sub);
+    const otherLivePid = process.ppid;
+    const primarySession = createSession({ stateDir: f.stateDir, threadId: f.owner, cwd: f.cwd });
+    recordMessage(primarySession, {
+      id: f.args.message_id,
+      direction: 'to_claude',
+      message: f.args.message,
+      route: primaryRouteFor(f),
+      manual: true,
+    });
+    const state = JSON.parse(fs.readFileSync(primarySession.stateFile, 'utf8'));
+    const [pKey] = Object.keys(state.messages);
+    state.messages[pKey].senderPid = otherLivePid;
+    fs.writeFileSync(primarySession.stateFile, JSON.stringify(state, null, 2) + '\n');
+
+    const res = await manualSend(f.args, f.context);
+    assert.equal(res.delivery.status, 'sending');
+    assert.equal(res.outcome.reason, 'in_flight');
+    assert.equal(userFrames(f.claude).length, 0);
+    const shadow = readShadow(f);
+    assert.equal(shadow.send_status, 'sending');
+    assert.equal(shadow.sender_pid, otherLivePid, 'newRecord must preserve live primary senderPid');
+  });
+
+  // 3. Shadow has send_status:'sending' with live sender_pid while primary is 'sending' and interrupted (stale startedTick > 60s) ->
+  //    both read-only fallback (EROFS on shadow lock) AND writable replay return 'uncertain' / 'prior_uncertain' (never 'in_flight').
+  await t.test('sending shadow with live PID reconciles to uncertain when primary is interrupted in both read-only and writable paths', async sub => {
+    const f = await setup(sub);
+    const route = primaryRouteFor(f);
+    const primarySession = createSession({ stateDir: f.stateDir, threadId: f.owner, cwd: f.cwd });
+    recordMessage(primarySession, {
+      id: f.args.message_id,
+      direction: 'to_claude',
+      message: f.args.message,
+      route,
+      manual: true,
+    });
+    const state = JSON.parse(fs.readFileSync(primarySession.stateFile, 'utf8'));
+    const [pKey] = Object.keys(state.messages);
+    // Keep live senderPid on both primary and shadow (simulating recycled PID), but expire primary's startedTick (> 60s).
+    state.messages[pKey].startedTick = Math.max(0, Number(process.hrtime.bigint() / 1000000n) - 120_000);
+    if (Number(process.hrtime.bigint() / 1000000n) - state.messages[pKey].startedTick <= 60_000) {
+      state.messages[pKey].startedTick = -1000;
+    }
+    fs.writeFileSync(primarySession.stateFile, JSON.stringify(state, null, 2) + '\n');
+
+    const fp = hash(JSON.stringify({ direction: 'to_claude', message: f.args.message, route }));
+    const now = Date.now();
+    fs.mkdirSync(path.dirname(f.ledgerFile), { recursive: true });
+    fs.writeFileSync(f.ledgerFile, JSON.stringify({
+      schemaVersion: 1,
+      owner_thread_id: f.owner,
+      records: {
+        [recordKey(f.args)]: {
+          message_id: f.args.message_id,
+          session_id: f.args.session_id,
+          fingerprint: fp,
+          manual: true,
+          send_status: 'sending',
+          notice_status: 'pending',
+          notice_attempted: false,
+          notice_retryable: false,
+          sender_pid: process.pid,
+          writer_id: randomUUID(),
+          attempt_id: randomUUID(),
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+    }, null, 2) + '\n');
+
+    // 3a. Read-only fallback when manual lock fails with EROFS:
+    const lockDir = path.dirname(f.ledgerFile);
+    const origLink = fs.linkSync;
+    const mock = sub.mock.method(fs, 'linkSync', (src, dst) => {
+      if (path.dirname(dst) === lockDir) throw fault('EROFS');
+      return origLink(src, dst);
+    });
+    const roReplay = await manualSend(f.args, f.context);
+    mock.mock.restore();
+    assert.equal(roReplay.delivery.status, 'uncertain');
+    assert.equal(roReplay.outcome.reason, 'prior_uncertain');
+    assert.equal(roReplay.outcome.record.status, 'uncertain');
+    assert.equal(userFrames(f.claude).length, 0);
+
+    // 3b. Writable replay reconciles and persists send_status: 'uncertain':
+    const rwReplay = await manualSend(f.args, f.context);
+    assert.equal(rwReplay.delivery.status, 'uncertain');
+    assert.equal(rwReplay.outcome.reason, 'prior_uncertain');
+    assert.equal(readShadow(f).send_status, 'uncertain');
+    assert.equal(userFrames(f.claude).length, 0);
+  });
+});
+
+test('R11 C9-P2-1: doManualSend pre-primary failures return consistent primaryOutcome with record while post-primary unsettled failures keep primary.record and retry:inspect', windowsOnly, async t => {
+  // 1. Pre-primary failure (missing Claude key -> target_unavailable before primary reservation):
+  //    fresh call returns outcome WITH record: { message_id, status: 'failed' } matching replay.
+  {
+    const f = await setup(t);
+    fs.unlinkSync(f.keyPath);
+    const fresh = await manualSend(f.args, f.context);
+    assert.equal(fresh.delivery.status, 'failed');
+    assert.deepEqual(fresh.outcome, {
+      delivered: false,
+      retry: 'after_fix',
+      reason: 'target_unavailable',
+      record: { message_id: f.args.message_id, status: 'failed' },
+    });
+    const replay = await manualSend(f.args, f.context);
+    assert.deepEqual(replay.outcome, fresh.outcome, 'fresh pre-primary failure outcome must match replay exactly');
+    assert.equal(userFrames(f.claude).length, 0);
+  }
+
+  // 2. Post-primary failure whose primary settlement failed -> primary.record is { status: 'sending' } and retry is 'inspect'
+  //    MUST NOT be replaced by primaryOutcome (preserves primary's stricter inspect verdict).
+  {
+    const f = await setup(t);
+    const primaryFile = path.join(f.stateDir, hash(f.owner), 'state.json');
+    const origRename = fs.renameSync;
+    let primaryReserved = false;
+    t.mock.method(fs, 'renameSync', (src, dst) => {
+      if (dst === primaryFile) {
+        const candidate = JSON.parse(fs.readFileSync(src, 'utf8'));
+        const row = Object.values(candidate.messages || {}).find(m => m.id === f.args.message_id);
+        if (row?.status === 'sending') primaryReserved = true;
+        else if (row?.status === 'failed') throw fault('EROFS');
+      }
+      return origRename(src, dst);
+    });
+    // Fail transport pre-write AFTER primary reservation via a transient final processProbe failure -> target_unverified.
+    const origProbe = f.context.processProbe;
+    let probeCount = 0;
+    f.context.processProbe = async (...args) => {
+      probeCount++;
+      if (probeCount >= 2) throw Object.assign(new Error('Final probe failed before write'), { transient: true });
+      return origProbe(...args);
+    };
+
+    const res = await manualSend(f.args, f.context);
+    t.mock.restoreAll();
+    assert.equal(primaryReserved, true);
+    assert.equal(res.delivery.status, 'failed');
+    assert.deepEqual(res.outcome, {
+      delivered: false,
+      retry: 'inspect',
+      reason: 'target_unverified',
+      record: { message_id: f.args.message_id, status: 'sending' },
+    });
+    assert.equal(userFrames(f.claude).length, 0);
+  }
+});

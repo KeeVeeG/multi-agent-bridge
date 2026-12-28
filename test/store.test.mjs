@@ -12,7 +12,7 @@ import {
 import * as calls from '../lib/call-store.mjs';
 import { startCall } from '../lib/call-time.mjs';
 import { reasonOf } from '../lib/outcome.mjs';
-import { readBoundedJson, replaceTextSync } from '../lib/state-files.mjs';
+import { readBoundedJson, replaceTextSync, syncParentDirSync } from '../lib/state-files.mjs';
 import { isLocalAbsolutePath, pinnedPowerShellPath, scrubChildEnv } from '../lib/child-env.mjs';
 import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.mjs';
 import { formatSenderLabel, truncateEscaped } from '../lib/peer-framing.mjs';
@@ -1366,5 +1366,137 @@ test('R10 C7-P2-2: readBoundedJson converts openSync ELOOP and EISDIR TOCTOU swa
     } finally {
       fs.openSync.mock.restore();
     }
+  }
+});
+
+test('R11 C7-P2-2 & C8-P2-1: syncParentDirSync fsyncs parent dir on POSIX after atomic rename in replaceTextSync and saveJson, swallows errors, and no-ops on win32', async t => {
+  const setup = await fixture(t);
+  const targetDir = path.join(setup.root, 'durability');
+  fs.mkdirSync(targetDir, { recursive: true });
+  const targetFile = path.join(targetDir, 'state.json');
+  const origPlatformDesc = Object.getOwnPropertyDescriptor(process, 'platform');
+  const setPlatform = value => Object.defineProperty(process, 'platform', { value, configurable: true });
+  t.after(() => Object.defineProperty(process, 'platform', origPlatformDesc));
+
+  // 1. On win32, syncParentDirSync is a no-op (never opens or fsyncs parent directory).
+  {
+    setPlatform('win32');
+    let opens = 0;
+    let fsyncs = 0;
+    const origOpen = fs.openSync;
+    const origFsync = fs.fsyncSync;
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      if (target === targetDir) opens++;
+      return origOpen(target, ...args);
+    });
+    t.mock.method(fs, 'fsyncSync', fd => {
+      fsyncs++;
+      return origFsync(fd);
+    });
+    syncParentDirSync(targetFile);
+    assert.deepEqual([opens, fsyncs], [0, 0]);
+    t.mock.restoreAll();
+  }
+
+  // 2. On POSIX, replaceTextSync and call-store saveJson call openSync(dir) -> fsyncSync(fd) -> closeSync(fd) immediately after renameSync.
+  {
+    setPlatform('darwin');
+    const fakeFd = 424242;
+    const expectedFlags = fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0);
+    const events = [];
+    const origRename = fs.renameSync;
+    const origOpen = fs.openSync;
+    const origFsync = fs.fsyncSync;
+    const origClose = fs.closeSync;
+
+    t.mock.method(fs, 'renameSync', (src, dst) => {
+      events.push(['rename', dst]);
+      return origRename(src, dst);
+    });
+    t.mock.method(fs, 'openSync', (target, flags, ...rest) => {
+      if (target === targetDir) {
+        events.push(['open', target, flags]);
+        return fakeFd;
+      }
+      return origOpen(target, flags, ...rest);
+    });
+    t.mock.method(fs, 'fsyncSync', fd => {
+      if (fd === fakeFd) {
+        events.push(['fsync', fd]);
+        return;
+      }
+      return origFsync(fd);
+    });
+    t.mock.method(fs, 'closeSync', fd => {
+      if (fd === fakeFd) {
+        events.push(['close', fd]);
+        return;
+      }
+      return origClose(fd);
+    });
+
+    replaceTextSync(targetFile, '{"ok":1}\n');
+    assert.deepEqual(events, [
+      ['rename', targetFile],
+      ['open', targetDir, expectedFlags],
+      ['fsync', fakeFd],
+      ['close', fakeFd],
+    ]);
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), '{"ok":1}\n');
+
+    events.length = 0;
+    await calls.saveJson(targetFile, { ok: 2 });
+    assert.deepEqual(events, [
+      ['rename', targetFile],
+      ['open', targetDir, expectedFlags],
+      ['fsync', fakeFd],
+      ['close', fakeFd],
+    ]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(targetFile, 'utf8')), { ok: 2 });
+    t.mock.restoreAll();
+  }
+
+  // 3. Best-effort error swallowing: openSync or fsyncSync failures never fail a committed rename, and fd still closes in finally.
+  {
+    setPlatform('linux');
+    const fakeFd = 525252;
+    let closed = 0;
+    const origOpen = fs.openSync;
+    const origFsync = fs.fsyncSync;
+    const origClose = fs.closeSync;
+
+    // 3a. fsyncSync throws EINVAL -> swallowed, fd still closed, file committed.
+    t.mock.method(fs, 'openSync', (target, ...args) => (target === targetDir ? fakeFd : origOpen(target, ...args)));
+    t.mock.method(fs, 'fsyncSync', fd => {
+      if (fd === fakeFd) throw Object.assign(new Error('EINVAL'), { code: 'EINVAL' });
+      return origFsync(fd);
+    });
+    t.mock.method(fs, 'closeSync', fd => {
+      if (fd === fakeFd) { closed++; return; }
+      return origClose(fd);
+    });
+    assert.doesNotThrow(() => replaceTextSync(targetFile, '{"ok":3}\n'));
+    assert.equal(closed, 1);
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), '{"ok":3}\n');
+
+    await assert.doesNotReject(calls.saveJson(targetFile, { ok: 4 }));
+    assert.equal(closed, 2);
+    assert.deepEqual(JSON.parse(fs.readFileSync(targetFile, 'utf8')), { ok: 4 });
+    t.mock.restoreAll();
+
+    // 3b. openSync throws EACCES -> swallowed, closeSync not called, file committed.
+    closed = 0;
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      if (target === targetDir) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return origOpen(target, ...args);
+    });
+    t.mock.method(fs, 'closeSync', fd => {
+      if (fd === fakeFd) { closed++; return; }
+      return origClose(fd);
+    });
+    assert.doesNotThrow(() => replaceTextSync(targetFile, '{"ok":5}\n'));
+    assert.equal(closed, 0);
+    assert.equal(fs.readFileSync(targetFile, 'utf8'), '{"ok":5}\n');
+    t.mock.restoreAll();
   }
 });

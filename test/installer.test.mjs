@@ -1891,7 +1891,9 @@ test('R10 C10 P2-3: primary staging checks use realpathCanonical (normalizing Wi
   const destResolved = path.resolve(destination);
   const canonicalRepo = origNative(root);
   fs.realpathSync.native = target => {
-    if (path.resolve(String(target)) === destResolved) return `\\\\?\\${path.dirname(canonicalRepo)}`;
+    if (path.resolve(String(target)) === destResolved) {
+      return process.platform === 'win32' ? `\\\\?\\${path.dirname(canonicalRepo)}` : path.dirname(canonicalRepo);
+    }
     return origNative(target);
   };
   fs.realpathSync = Object.assign(target => {

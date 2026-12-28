@@ -26,15 +26,26 @@ export { codexIdentity, hasCodexCallerMetadata, shouldReportTerminalUnavailable 
 /** Result metadata key for the panel's full catalog; MCP hosts give `_meta` to the UI, not the model. */
 export const PANEL_CATALOG = 'multi-agent-bridge/catalog';
 
+function readEnvLast(env, name, platform = process.platform) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (platform !== 'win32') return Object.hasOwn(env, name) ? env[name] : undefined;
+  const upper = name.toUpperCase();
+  const match = Object.keys(env).findLast(key => key.toUpperCase() === upper);
+  return match !== undefined ? env[match] : undefined;
+}
+
 function settings(context) {
   const env = context.env || process.env;
+  const platform = context.platform ?? process.platform;
+  const registryDirOverride = readEnvLast(env, 'MULTI_AGENT_BRIDGE_REGISTRY_DIR', platform);
+  const claudeConfigDir = readEnvLast(env, 'CLAUDE_CONFIG_DIR', platform);
   return {
     env,
     sshSpawn: context.sshSpawn,
-    platform: context.platform ?? process.platform,
-    stateDir: context.stateDir || defaultStateDir({ env }),
-    registryDir: context.registryDir || env.MULTI_AGENT_BRIDGE_REGISTRY_DIR ||
-      (env.CLAUDE_CONFIG_DIR ? path.join(env.CLAUDE_CONFIG_DIR, 'sessions') : undefined),
+    platform,
+    stateDir: context.stateDir || defaultStateDir({ env, platform }),
+    registryDir: context.registryDir || registryDirOverride ||
+      (claudeConfigDir ? path.join(claudeConfigDir, 'sessions') : undefined),
     daemon: context.daemon,
     daemonVersion: context.daemonVersion,
     desktop: context.desktop,
@@ -54,10 +65,14 @@ const invalidAppError = () => failure(`app must be ${formatQuotedApps(PROVIDER_I
 
 // An inherited pipe or startup thread ID is a diagnostic hint only. Neither identifies the conversation.
 const missingCodexContext = 'No per-call Codex task context, verified Claude Code parent, Antigravity conversation, or OpenCode session identity identifies this call. Open the bridge in the intended conversation and run the tool there.';
-const codexHint = env => !env.CLAUDE_CODE_MESSAGING_SOCKET && Boolean(env.CODEX_APP_TOOLS_PIPE_PATH || env.CODEX_THREAD_ID);
-const ambientAntigravityHint = env => !env.CLAUDE_CODE_MESSAGING_SOCKET && Boolean(
-  env.ANTIGRAVITY_CONVERSATION_ID || (env.ANTIGRAVITY_LS_ADDRESS && env.ANTIGRAVITY_CSRF_TOKEN),
-);
+const codexHint = (env, platform = process.platform) =>
+  !readEnvLast(env, 'CLAUDE_CODE_MESSAGING_SOCKET', platform) &&
+  Boolean(readEnvLast(env, 'CODEX_APP_TOOLS_PIPE_PATH', platform) || readEnvLast(env, 'CODEX_THREAD_ID', platform));
+const ambientAntigravityHint = (env, platform = process.platform) =>
+  !readEnvLast(env, 'CLAUDE_CODE_MESSAGING_SOCKET', platform) && Boolean(
+    readEnvLast(env, 'ANTIGRAVITY_CONVERSATION_ID', platform) ||
+    (readEnvLast(env, 'ANTIGRAVITY_LS_ADDRESS', platform) && readEnvLast(env, 'ANTIGRAVITY_CSRF_TOKEN', platform)),
+  );
 function hasExplicitAntigravityCaller(meta, env, context = {}, platform = context?.platform ?? process.platform) {
   let hasAgMeta = false;
   try { hasAgMeta = hasAntigravityCallerMetadata(meta); } catch { hasAgMeta = true; }
@@ -70,7 +85,7 @@ function hasExplicitOpenCodeCaller(meta, env, context = {}, platform = context?.
 }
 function hasRegisteredClaudeParent(context, config) {
   return context.claudeClient === true ||
-    Boolean(config.env.CLAUDE_CODE_MESSAGING_SOCKET) ||
+    Boolean(readEnvLast(config.env, 'CLAUDE_CODE_MESSAGING_SOCKET', config.platform)) ||
     context.callerSessionId != null ||
     callerSessionId({ registryDir: config.registryDir, parentPid: context.parentPid ?? process.ppid }) !== null;
 }
@@ -83,14 +98,14 @@ function isExplicitClient(context, env, client, platform = context?.platform ?? 
 // A nested MCP client can inherit its launcher's Claude messaging socket.
 export function usesClaudeIdentity(context, env) {
   const platform = context?.platform ?? process.platform;
-  return context.claudeClient === true || Boolean(env.CLAUDE_CODE_MESSAGING_SOCKET &&
+  return context.claudeClient === true || Boolean(readEnvLast(env, 'CLAUDE_CODE_MESSAGING_SOCKET', platform) &&
     !isExplicitClient(context, env, 'antigravity', platform) && !isExplicitClient(context, env, 'opencode', platform));
 }
 function shouldUseAntigravityCaller(context, config, meta) {
   if (usesClaudeIdentity(context, config.env)) return false;
   if (isExplicitClient(context, config.env, 'opencode', config.platform)) return false;
   if (hasExplicitAntigravityCaller(meta, config.env, context, config.platform)) return true;
-  return ambientAntigravityHint(config.env) && !codexHint(config.env) && !hasRegisteredClaudeParent(context, config);
+  return ambientAntigravityHint(config.env, config.platform) && !codexHint(config.env, config.platform) && !hasRegisteredClaudeParent(context, config);
 }
 function shouldUseOpenCodeCaller(context, config, meta) {
   if (usesClaudeIdentity(context, config.env)) return false;
@@ -107,7 +122,7 @@ function callerRouting(context, config) {
   }
   const hasCodexMetadata = hasCodexCallerMetadata(meta);
   const notClaude = !usesClaudeIdentity(context, config.env);
-  const explicitNonCodex = isExplicitClient(context, config.env, 'opencode') || isExplicitClient(context, config.env, 'antigravity');
+  const explicitNonCodex = isExplicitClient(context, config.env, 'opencode', config.platform) || isExplicitClient(context, config.env, 'antigravity', config.platform);
   const allowCodexMeta = notClaude && !explicitNonCodex && hasCodexMetadata;
   const isAgCaller = notClaude && !allowCodexMeta && shouldUseAntigravityCaller(context, config, meta);
   // Another app's metadata must not mask a subagent marker. On the Antigravity route
@@ -121,9 +136,10 @@ async function identifyCaller(context, config, toolCallInfo) {
   setCallPhase(context.signal, 'caller');
   return diagSpan({ comp: 'service', phase: 'caller' }, async span => {
     const { meta, hasCodexMetadata, allowCodexMeta, isAgCaller, isOcCaller } = callerRouting(context, config);
+    const codexPipePath = readEnvLast(config.env, 'CODEX_APP_TOOLS_PIPE_PATH', config.platform);
     let who;
-    if (allowCodexMeta && config.env.CODEX_APP_TOOLS_PIPE_PATH) {
-      who = { kind: 'codex', transport: 'desktop', ...codexIdentity(meta, config.env) };
+    if (allowCodexMeta && codexPipePath) {
+      who = { kind: 'codex', transport: 'desktop', ...codexIdentity(meta, { ...config.env, CODEX_APP_TOOLS_PIPE_PATH: codexPipePath }) };
     } else if (allowCodexMeta) {
       const threadId = codexThreadId(meta);
       // The host supplies identity per call. Historical originator/source fields and
@@ -133,6 +149,7 @@ async function identifyCaller(context, config, toolCallInfo) {
       who = await resolveAntigravityCaller({
         metadata: meta,
         env: config.env,
+        platform: config.platform,
         stateDir: config.stateDir,
         toolName: toolCallInfo?.name,
         args: toolCallInfo?.args,
@@ -158,11 +175,11 @@ async function identifyCaller(context, config, toolCallInfo) {
       const endpoint = await resolveClaudeCaller({
         registryDir: config.registryDir,
         parentPid: context.parentPid ?? process.ppid,
-        socketPath: config.env.CLAUDE_CODE_MESSAGING_SOCKET,
+        socketPath: readEnvLast(config.env, 'CLAUDE_CODE_MESSAGING_SOCKET', config.platform),
         signal: context.signal,
         probe: context.processProbe,
       }).catch(error => {
-        if (codexHint(config.env) && !hasCodexMetadata && ['caller_invalid', 'caller_unverified', 'identity_check_unavailable', 'state_unavailable'].includes(error.reason)) {
+        if (codexHint(config.env, config.platform) && !hasCodexMetadata && ['caller_invalid', 'caller_unverified', 'identity_check_unavailable', 'state_unavailable'].includes(error.reason)) {
           throw failure(missingCodexContext, error.reason, { missingTaskContext: true });
         }
         throw error;
@@ -364,15 +381,16 @@ async function bridgeDoctor(context, config) {
     if (migrationWarning) add('state_migration', 'warning', migrationWarning, 'setup_incomplete');
     for (const warning of legacyEnvironmentWarnings(config.env)) add('legacy_environment', 'warning', warning, 'setup_incomplete');
     const doctorMeta = context.metadata || {};
-    const explicitOcClient = isExplicitClient(context, config.env, 'opencode');
-    const explicitAgClient = isExplicitClient(context, config.env, 'antigravity');
+    const explicitOcClient = isExplicitClient(context, config.env, 'opencode', config.platform);
+    const explicitAgClient = isExplicitClient(context, config.env, 'antigravity', config.platform);
+    const codexPipePath = readEnvLast(config.env, 'CODEX_APP_TOOLS_PIPE_PATH', config.platform);
     let application = usesClaudeIdentity(context, config.env) ? 'claude'
       : explicitOcClient ? 'opencode'
       : explicitAgClient ? 'antigravity'
-      : (config.env.CODEX_APP_TOOLS_PIPE_PATH && hasCodexCallerMetadata(doctorMeta)) ? 'codex'
+      : (codexPipePath && hasCodexCallerMetadata(doctorMeta)) ? 'codex'
       : shouldUseOpenCodeCaller(context, config, doctorMeta) ? 'opencode'
       : shouldUseAntigravityCaller(context, config, doctorMeta) ? 'antigravity'
-      : config.env.CODEX_APP_TOOLS_PIPE_PATH ? 'codex' : 'unknown';
+      : codexPipePath ? 'codex' : 'unknown';
     let who;
     let callerProbeError;
     let callerDiagnosis;
@@ -386,7 +404,7 @@ async function bridgeDoctor(context, config) {
       throwIfStopped(signal);
       if (error.reason === 'caller_unverified' || error.code === 'BRIDGE_DEADLINE') {
         if (error.application) application = error.application;
-        const ambiguous = codexHint(config.env) && !hasCodexCallerMetadata(context.metadata) && application !== 'opencode' && application !== 'antigravity';
+        const ambiguous = codexHint(config.env, config.platform) && !hasCodexCallerMetadata(context.metadata) && application !== 'opencode' && application !== 'antigravity';
         if (!ambiguous && !error.application && application !== 'antigravity' && application !== 'opencode') application = 'claude';
         callerProbeError = error.reason === 'caller_unverified' ? error
           : failure(ambiguous ? missingCodexContext
@@ -658,6 +676,7 @@ async function listConversations(args, context, config) {
       await resolveAntigravityCaller({
         metadata: meta,
         env: config.env,
+        platform: config.platform,
         stateDir: config.stateDir,
         toolName: 'list_conversations',
         args,
@@ -685,7 +704,7 @@ async function listConversations(args, context, config) {
       fallbackToOsHome: config.env === process.env,
     });
   }
-  const needsCodexCaller = provider.listRequiresCaller && notClaude && !isAgCaller && !isOcCaller && (allowCodexMeta || codexHint(config.env));
+  const needsCodexCaller = provider.listRequiresCaller && notClaude && !isAgCaller && !isOcCaller && (allowCodexMeta || codexHint(config.env, config.platform));
   const who = needsCodexCaller
     ? await caller(context, config, { publish: false, toolCallInfo: { name: 'list_conversations', args, verify: false } })
     : undefined;
@@ -906,7 +925,8 @@ function readPanelEnvValue(env, key, platform) {
 
 function safeDiagStateDir(context) {
   try {
-    return context.stateDir || defaultStateDir({ env: context.env || process.env });
+    const platform = context.platform ?? process.platform;
+    return context.stateDir || defaultStateDir({ env: context.env || process.env, platform });
   } catch {
     return undefined;
   }
@@ -1027,9 +1047,12 @@ export async function executeBridgeTool(name, args = {}, context = {}) {
     const call = ensureCall(context.signal);
     try {
       const result = await runBridgeTool(name, args, { ...context, signal: call.signal });
-      const out = result?.outcome;
+      const out = name === 'panel_retry_notice' ? (result?.notice_outcome ?? result?.outcome) : result?.outcome;
+      const noticeDegraded = name === 'panel_send' && result?.notice_outcome && result.notice_outcome.delivered !== true;
+      const ok = out ? out.delivered === true : true;
       annotateDiag({
-        ok: true,
+        ok,
+        ...(!ok ? { lvl: 'error' } : noticeDegraded ? { lvl: 'warn' } : {}),
         ...(out?.reason ? { reason: out.reason } : {}),
         ...(out?.delivered !== undefined ? { delivered: out.delivered } : {}),
         ...(out?.retry ? { retry: out.retry } : {}),

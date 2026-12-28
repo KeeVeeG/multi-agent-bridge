@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { getBridgeConversation, listAllBridgeContacts } from '../lib/bridge-history.mjs';
-import { decodePanelCursor, encodePanelCursor, executeBridgeTool, MAX_PANEL_CURSOR_LENGTH, PANEL_CATALOG } from '../lib/bridge-service.mjs';
+import { decodePanelCursor, encodePanelCursor, executeBridgeTool, MAX_PANEL_CURSOR_LENGTH, PANEL_CATALOG, usesClaudeIdentity } from '../lib/bridge-service.mjs';
 import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
 import { diagSpan, readDiagnosticEvents, resetDiagnosticsCache } from '../lib/diagnostics.mjs';
 import { readManualRecords } from '../lib/manual-service.mjs';
@@ -1293,4 +1293,260 @@ test('R7-4: replay() on recorded id_conflict gives inspect-only advice without t
     );
   }
   assert.equal(f.agSent.length, 0);
+});
+
+test('R11 C8-P2-2: executeBridgeTool preserves diagnostic ok/lvl/reason/delivered/retry for panel_send and panel_retry_notice settled failure and degraded notice outcomes', async t => {
+  const agConvs = new Map([
+    ['ag-diag-1', { conversation_id: 'ag-diag-1', title: 'AG Diag Target', status: 'idle' }],
+  ]);
+  const f = await setupUnifiedPanelFixture(t, { withClaude: false, antigravityConversations: agConvs });
+  t.after(() => resetDiagnosticsCache());
+  const warnContext = { ...f.context, env: { ...f.context.env, MULTI_AGENT_BRIDGE_LOG: 'warn' } };
+
+  // 1. Healthy panel_send produces 0 disk writes at default warn level.
+  const okSend = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    session_id: 'ag-diag-1',
+    message: 'Healthy manual send',
+    message_id: 'diag-ok-1',
+  }, warnContext);
+  assert.equal(okSend.delivery.status, 'submitted');
+  assert.equal(okSend.notice_status, 'submitted');
+  assert.deepEqual(readDiagnosticEvents({ stateDir: f.stateDir, op: 'panel_send' }), []);
+
+  // 2. Settled primary failure on panel_send logs finish event with ok:false, lvl:'error', reason:'target_unavailable', delivered:false, retry:'after_fix'.
+  const failedSend = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    session_id: 'ag-missing-diag',
+    message: 'Will fail target_unavailable',
+    message_id: 'diag-fail-1',
+  }, warnContext);
+  assert.equal(failedSend.delivery.status, 'failed');
+  assert.equal(failedSend.outcome.reason, 'target_unavailable');
+  const failEvents = readDiagnosticEvents({ stateDir: f.stateDir, op: 'panel_send' }).filter(e => e.phase === 'finish');
+  assert.equal(failEvents.length, 1);
+  assert.equal(failEvents[0].ok, false);
+  assert.equal(failEvents[0].lvl, 'error');
+  assert.equal(failEvents[0].reason, 'target_unavailable');
+  assert.equal(failEvents[0].delivered, false);
+  assert.equal(failEvents[0].retry, 'after_fix');
+
+  // 3. Settled primary success + degraded notice failure on panel_send logs ok:true, lvl:'warn', reason:'submitted', delivered:true, retry:'no'.
+  f.failureMode.current = 'schema';
+  const degradedSend = await executeBridgeTool('panel_send', {
+    app: 'antigravity',
+    session_id: 'ag-diag-1',
+    message: 'Primary succeeds but notice fails',
+    message_id: 'diag-degraded-1',
+  }, warnContext);
+  assert.equal(degradedSend.delivery.status, 'submitted');
+  assert.equal(degradedSend.notice_status, 'failed');
+  assert.equal(degradedSend.notice_outcome.delivered, false);
+  const allPanelSendFinishes = readDiagnosticEvents({ stateDir: f.stateDir, op: 'panel_send' }).filter(e => e.phase === 'finish');
+  assert.equal(allPanelSendFinishes.length, 2);
+  const degradedFinish = allPanelSendFinishes[1];
+  assert.equal(degradedFinish.ok, true);
+  assert.equal(degradedFinish.lvl, 'warn');
+  assert.equal(degradedFinish.reason, 'submitted');
+  assert.equal(degradedFinish.delivered, true);
+  assert.equal(degradedFinish.retry, 'no');
+
+  // 4. Settled failure on panel_retry_notice logs ok:false, lvl:'error', reason:'protocol_incompatible', delivered:false, retry:'after_fix'.
+  const failedRetry = await executeBridgeTool('panel_retry_notice', {
+    app: 'antigravity',
+    session_id: 'ag-diag-1',
+    message_id: 'diag-degraded-1',
+  }, warnContext);
+  assert.equal(failedRetry.notice_status, 'failed');
+  assert.equal(failedRetry.notice_outcome.reason, 'protocol_incompatible');
+  const retryFinishes = readDiagnosticEvents({ stateDir: f.stateDir, op: 'panel_retry_notice' }).filter(e => e.phase === 'finish');
+  assert.equal(retryFinishes.length, 1);
+  assert.equal(retryFinishes[0].ok, false);
+  assert.equal(retryFinishes[0].lvl, 'error');
+  assert.equal(retryFinishes[0].reason, 'protocol_incompatible');
+  assert.equal(retryFinishes[0].delivered, false);
+  assert.equal(retryFinishes[0].retry, 'after_fix');
+
+  // 5. Healthy panel_retry_notice logs nothing new at warn level.
+  f.failureMode.current = null;
+  const okRetry = await executeBridgeTool('panel_retry_notice', {
+    app: 'antigravity',
+    session_id: 'ag-diag-1',
+    message_id: 'diag-degraded-1',
+  }, warnContext);
+  assert.equal(okRetry.notice_status, 'submitted');
+  assert.equal(readDiagnosticEvents({ stateDir: f.stateDir, op: 'panel_retry_notice' }).filter(e => e.phase === 'finish').length, 1);
+});
+
+test('R11 C9-P2-1: panel_send pre-primary refusals (queued_message_too_long, target_unavailable) return consistent outcome with record and retry:new_id matching replay', async t => {
+  const agConvs = new Map([
+    ['ag-idle', { conversation_id: 'ag-idle', title: 'AG Idle', status: 'idle' }],
+  ]);
+  const f = await setupUnifiedPanelFixture(t, { withClaude: false, antigravityConversations: agConvs });
+
+  // 1. Pre-primary queued_message_too_long refusal returns record + retry: 'new_id' immediately AND on replay.
+  const overlongArgs = {
+    app: 'antigravity',
+    session_id: 'ag-idle',
+    message: 'x'.repeat(20_000),
+    message_id: 'r11-preprimary-overlong',
+  };
+  const overlongFresh = await executeBridgeTool('panel_send', overlongArgs, { ...f.context, platform: 'win32' });
+  assert.equal(overlongFresh.delivery.status, 'failed');
+  assert.deepEqual(overlongFresh.outcome, {
+    delivered: false,
+    retry: 'new_id',
+    reason: 'queued_message_too_long',
+    record: { message_id: 'r11-preprimary-overlong', status: 'failed' },
+  });
+  const overlongReplay = await executeBridgeTool('panel_send', overlongArgs, { ...f.context, platform: 'win32' });
+  assert.deepEqual(overlongReplay.outcome, overlongFresh.outcome);
+
+  // 2. Pre-primary target_unavailable refusal returns record + retry: 'after_fix' immediately AND on replay.
+  const missingArgs = {
+    app: 'antigravity',
+    session_id: 'ag-does-not-exist',
+    message: 'Short text',
+    message_id: 'r11-preprimary-missing',
+  };
+  const missingFresh = await executeBridgeTool('panel_send', missingArgs, f.context);
+  assert.equal(missingFresh.delivery.status, 'failed');
+  assert.deepEqual(missingFresh.outcome, {
+    delivered: false,
+    retry: 'after_fix',
+    reason: 'target_unavailable',
+    record: { message_id: 'r11-preprimary-missing', status: 'failed' },
+  });
+  const missingReplay = await executeBridgeTool('panel_send', missingArgs, f.context);
+  assert.deepEqual(missingReplay.outcome, missingFresh.outcome);
+  assert.equal(f.agSent.length, 0);
+  assert.equal(f.notices.length, 0);
+});
+
+test('R11 C1-P2-1: bridge-service forwards platform to defaultStateDir and uses platform-aware case-insensitive last-key env lookups for hints and Claude identity', async t => {
+  const fixture = await nativeFixture(t);
+  const goodState = path.join(fixture.root, 'good-state');
+  const badStateFile = path.join(fixture.root, 'bad-state-file');
+  const absentRegistry = path.join(fixture.root, 'absent-registry');
+  fs.mkdirSync(goodState, { recursive: true });
+  fs.writeFileSync(badStateFile, 'not-a-directory');
+
+  // 1. defaultStateDir receives context.platform: last-key case-insensitive on win32, exact-case on darwin.
+  const winOverrideWins = await executeBridgeTool('bridge_doctor', {}, {
+    platform: 'win32',
+    registryDir: absentRegistry,
+    parentPid: 2_147_483_647,
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: badStateFile,
+      multi_agent_bridge_state_dir: goodState,
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  });
+  assert.equal(winOverrideWins.checks.find(c => c.name === 'state_directory')?.status, 'pass');
+
+  const winLowerBadWins = await executeBridgeTool('bridge_doctor', {}, {
+    platform: 'win32',
+    registryDir: absentRegistry,
+    parentPid: 2_147_483_647,
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: goodState,
+      multi_agent_bridge_state_dir: badStateFile,
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  });
+  assert.equal(winLowerBadWins.checks.find(c => c.name === 'state_directory')?.status, 'fail');
+
+  const darwinIgnoresLower = await executeBridgeTool('bridge_doctor', {}, {
+    platform: 'darwin',
+    registryDir: absentRegistry,
+    parentPid: 2_147_483_647,
+    env: {
+      MULTI_AGENT_BRIDGE_STATE_DIR: goodState,
+      multi_agent_bridge_state_dir: badStateFile,
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  });
+  assert.equal(darwinIgnoresLower.checks.find(c => c.name === 'state_directory')?.status, 'pass');
+
+  // 2. usesClaudeIdentity respects platform-aware last-key CLAUDE_CODE_MESSAGING_SOCKET.
+  assert.equal(usesClaudeIdentity({ platform: 'win32' }, { claude_code_messaging_socket: '\\\\.\\pipe\\x' }), true);
+  assert.equal(usesClaudeIdentity({ platform: 'win32' }, { CLAUDE_CODE_MESSAGING_SOCKET: '\\\\.\\pipe\\x', claude_code_messaging_socket: '' }), false);
+  assert.equal(usesClaudeIdentity({ platform: 'darwin' }, { claude_code_messaging_socket: '/tmp/x.sock' }), false);
+  assert.equal(usesClaudeIdentity({ platform: 'darwin' }, { CLAUDE_CODE_MESSAGING_SOCKET: '/tmp/x.sock', claude_code_messaging_socket: '' }), true);
+
+  // 3. ambientAntigravityHint respects platform-aware last-key env lookups.
+  const agWinLower = await executeBridgeTool('bridge_doctor', {}, {
+    platform: 'win32',
+    stateDir: goodState,
+    registryDir: absentRegistry,
+    parentPid: 2_147_483_647,
+    env: {
+      antigravity_conversation_id: 'ag-lower-hint',
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  });
+  assert.equal(agWinLower.application, 'antigravity');
+
+  const agWinCleared = await executeBridgeTool('bridge_doctor', {}, {
+    platform: 'win32',
+    stateDir: goodState,
+    registryDir: absentRegistry,
+    parentPid: 2_147_483_647,
+    env: {
+      ANTIGRAVITY_CONVERSATION_ID: 'ag-stale',
+      antigravity_conversation_id: '',
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  });
+  assert.equal(agWinCleared.application, 'unknown');
+
+  const agDarwinLower = await executeBridgeTool('bridge_doctor', {}, {
+    platform: 'darwin',
+    stateDir: goodState,
+    registryDir: absentRegistry,
+    parentPid: 2_147_483_647,
+    env: {
+      antigravity_conversation_id: 'ag-lower-hint',
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  });
+  assert.equal(agDarwinLower.application, 'unknown');
+
+  // 4. codexHint respects platform-aware last-key env lookups.
+  const codexWinLower = await executeBridgeTool('bridge_doctor', {}, {
+    platform: 'win32',
+    stateDir: goodState,
+    registryDir: absentRegistry,
+    parentPid: 2_147_483_647,
+    env: {
+      codex_thread_id: 'startup-lower-only',
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  });
+  assert.match(codexWinLower.checks.find(c => c.name === 'caller')?.detail ?? '', /Codex task context/);
+
+  const codexWinCleared = await executeBridgeTool('bridge_doctor', {}, {
+    platform: 'win32',
+    stateDir: goodState,
+    registryDir: absentRegistry,
+    parentPid: 2_147_483_647,
+    env: {
+      CODEX_THREAD_ID: 'startup-stale',
+      codex_thread_id: '',
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  });
+  assert.doesNotMatch(codexWinCleared.checks.find(c => c.name === 'caller')?.detail ?? '', /Codex task context/);
+
+  const codexDarwinLower = await executeBridgeTool('bridge_doctor', {}, {
+    platform: 'darwin',
+    stateDir: goodState,
+    registryDir: absentRegistry,
+    parentPid: 2_147_483_647,
+    env: {
+      codex_thread_id: 'startup-lower-only',
+      MULTI_AGENT_BRIDGE_DAEMON: 'off',
+    },
+  });
+  assert.doesNotMatch(codexDarwinLower.checks.find(c => c.name === 'caller')?.detail ?? '', /Codex task context/);
 });

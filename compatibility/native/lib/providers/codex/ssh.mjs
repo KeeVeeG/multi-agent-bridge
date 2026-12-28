@@ -132,7 +132,7 @@ class SshRpc {
         failClose(code);
       });
       this.child.stdin.on('error', () => {
-        if (this.upgraded) this.fail(failure('Could not write to the configured SSH proxy.', 'route_unavailable'));
+        if (!this.closed && this.upgraded) scheduleEndGrace();
       });
       this.child.stdout.on('error', () => this.fail(failure('Could not read from the configured SSH proxy.', 'route_unavailable')));
       this.child.stderr.on('error', () => this.fail(failure('Could not read from the configured SSH proxy.', 'route_unavailable')));
@@ -243,7 +243,12 @@ class SshRpc {
         }
         throw failure('The configured SSH route closed before replying. Check connectivity to the configured host.', 'route_unavailable');
       }
-      if (opcode === 9) { this.child.stdin.write(clientFrame(payload, 10)); continue; }
+      if (opcode === 9) {
+        if (!this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
+          try { this.child.stdin.write(clientFrame(payload, 10)); } catch { /* closing */ }
+        }
+        continue;
+      }
       if (opcode === 10) continue;
       if (opcode === 1) {
         this.fragments = []; this.fragmentBytes = 0; this.fragmenting = true;

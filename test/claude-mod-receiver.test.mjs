@@ -642,3 +642,109 @@ test('R9 [C9 P1-4]: cancelled take while inbox ready() is blocked in yieldPrevio
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('R11 [C6 P1-1]: /clear (A -> B) -> discard(A) -> /resume A retires stale binding without access_denied lockout or resurrecting discarded messages', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const discardCaller of ['B', 'A']) {
+    const endpointA = { ...endpoint, sessionId: randomUUID() };
+    const endpointB = { ...endpoint, sessionId: randomUUID() };
+    let current = endpointA;
+    const forwarded = [];
+    const opened = [];
+
+    const receiver = claudeModReceiver({
+      resolve: async () => current,
+      forward: async (target, item) => { forwarded.push([target.sessionId, item.text]); },
+      open: ep => {
+        const queue = opened.length === 0
+          ? [
+              { id: 'discarded-claimed', text: 'must not resurrect claimed', queued: true },
+              { id: 'discarded-queued', text: 'must not resurrect queued', queued: true },
+            ]
+          : [];
+        const record = { sessionId: ep.sessionId, queue, closed: 0, closedWithPass: null };
+        opened.push(record);
+        return {
+          take() {
+            const head = queue.find(item => !item.taken);
+            if (!head) return null;
+            head.taken = true;
+            return { id: head.id, text: head.text, queued: head.queued };
+          },
+          renew() {},
+          settle(id, accepted) {
+            const idx = queue.findIndex(item => item.id === id && item.taken);
+            if (idx < 0 || typeof accepted !== 'boolean') return false;
+            queue.splice(idx, 1);
+            return true;
+          },
+          release(id) {
+            const head = queue[0];
+            if (!head?.taken || head.id !== id) return false;
+            head.taken = false;
+            return true;
+          },
+          async close(pass) {
+            record.closed++;
+            record.closedWithPass = Boolean(pass);
+            if (pass?.forward) {
+              for (const item of queue.splice(0)) {
+                if (!item.taken) await pass.forward({ text: item.text });
+              }
+            } else {
+              queue.length = 0;
+            }
+          },
+        };
+      },
+    });
+
+    const instA1 = randomUUID();
+    const instA2 = randomUUID();
+    const ctxA = { ...context, callerSessionId: endpointA.sessionId };
+    const ctxDiscard = { ...context, callerSessionId: discardCaller === 'B' ? endpointB.sessionId : endpointA.sessionId };
+    try {
+      // 1. Session A binds with instA1 and takes its head message while a second waits in its queue.
+      const first = await receiver.call({ action: 'take', session_id: endpointA.sessionId, instance: instA1 }, ctxA);
+      assert.equal(first.id, 'discarded-claimed');
+      assert.equal(opened.length, 1);
+
+      // 2. /clear switches the live Claude window from Session A to Session B.
+      current = endpointB;
+
+      // 3. Retiring Session A hook calls discard(A): must retire stale binding A (no handoff) and throw caller_changed.
+      await assert.rejects(
+        receiver.call({ action: 'discard', session_id: endpointA.sessionId, instance: instA1 }, ctxDiscard),
+        reason('caller_changed'),
+      );
+      assert.equal(opened[0].closed, 1, 'discard(A) after /clear must retire stale binding A');
+      assert.equal(opened[0].closedWithPass, false, 'stale binding A must retire without native handoff');
+      assert.deepEqual(forwarded, [], 'discarded messages must never be forwarded');
+
+      // 4. /resume A returns immediately to Session A with a new mod instance (before Session B ever polled).
+      current = endpointA;
+      const immediate = await receiver.call({ action: 'take', session_id: endpointA.sessionId, instance: instA2 }, ctxA);
+      assert.deepEqual(immediate, { nativeHandoff: true }, 'resumed Session A must never hit access_denied lockout');
+      await new Promise(resolve => setImmediate(resolve));
+      if (opened.length < 2) {
+        const bound = await receiver.call({ action: 'take', session_id: endpointA.sessionId, instance: instA2 }, ctxA);
+        assert.deepEqual(bound, { nativeHandoff: true }, 'resumed Session A must not resurrect discarded messages');
+      }
+      assert.equal(opened.length, 2, 'resumed Session A must open a fresh inbox');
+
+      // 5. A new message arriving after /resume A is delivered cleanly; discarded items stay gone even after 30s idle timer.
+      opened[1].queue.push({ id: 'fresh-after-resume', text: 'new message for resumed A', queued: true });
+      const fresh = await receiver.call({ action: 'take', session_id: endpointA.sessionId, instance: instA2 }, ctxA);
+      assert.equal(fresh.id, 'fresh-after-resume');
+      assert.equal(fresh.text, 'new message for resumed A');
+      await receiver.call({ action: 'settle', session_id: endpointA.sessionId, instance: instA2, id: 'fresh-after-resume', accepted: true }, ctxA);
+
+      t.mock.timers.tick(35_000);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(opened[0].closed, 1, 'retired binding A watchdog must remain cancelled');
+      assert.deepEqual(forwarded, [], 'explicitly discarded messages must never be resurrected');
+    } finally {
+      await receiver.close();
+    }
+  }
+});

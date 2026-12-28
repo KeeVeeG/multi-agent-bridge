@@ -170,8 +170,15 @@ const uiMessage = schema({ id: outputText, direction: { type: 'string', enum: [.
   primary_note: { type: 'string', const: 'settlement_failed' },
   manual: { type: 'boolean' }, notice_status: outputText, notice_retryable: { type: 'boolean' }, notice_claimed: { type: 'boolean' },
   notice_reason: { type: 'string', enum: Object.keys(REASONS) }, notice_omitted: noticeOmitted }, ['id', 'direction', 'message', 'created_at', 'status']);
-const registryOf = env => env.MULTI_AGENT_BRIDGE_REGISTRY_DIR ||
-  path.join(env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'sessions');
+export function readEnvLast(env, name, platform = process.platform) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (platform !== 'win32') return Object.hasOwn(env, name) ? env[name] : undefined;
+  const upper = name.toUpperCase();
+  const match = Object.keys(env).findLast(key => key.toUpperCase() === upper);
+  return match !== undefined ? env[match] : undefined;
+}
+const registryOf = (env, platform = process.platform) => readEnvLast(env, 'MULTI_AGENT_BRIDGE_REGISTRY_DIR', platform) ||
+  path.join(readEnvLast(env, 'CLAUDE_CONFIG_DIR', platform) || path.join(os.homedir(), '.claude'), 'sessions');
 const appToolMeta = { ui: { visibility: ['app'] }, 'openai/widgetAccessible': true };
 // $.mcp.call requires a listed tool; Claude supplies a separate plugin-origin marker on actual calls.
 const modInboxTool = {
@@ -407,7 +414,7 @@ const reloadAdvice = {
 async function executeDefault(name, args, context) {
   if (name !== 'bridge_doctor') return executeBridgeTool(name, args, context);
   // An app may run an immutable cache copy. Only a local installer pins its authoritative stage.
-  const root = context.env?.MULTI_AGENT_BRIDGE_INSTALL_ROOT;
+  const root = readEnvLast(context.env, 'MULTI_AGENT_BRIDGE_INSTALL_ROOT', context.platform);
   const checkAt = root && path.isAbsolute(root) ? path.join(root, 'config', 'plugin-source.json') : manifestUrl;
   let installed = null;
   try { const v = JSON.parse(fs.readFileSync(checkAt, 'utf8')).version; if (typeof v === 'string' && /^\d+\.\d+\.\d+(?:[-+][\w.+-]{1,64})?$/.test(v)) installed = v; } catch { /* An unreadable install does not prove a version change. */ }
@@ -466,24 +473,26 @@ function* rejectBatch(messages) {
   }
 }
 
-function publishHostOnInitialize(env, { claudeClient = false, antigravityClient = false, opencodeClient = false, signal } = {}) {
+function publishHostOnInitialize(env, { claudeClient = false, antigravityClient = false, opencodeClient = false, signal, platform = process.platform } = {}) {
   let fallbackCall = null;
   try {
-    if (!env.CODEX_APP_TOOLS_PIPE_PATH ||
+    const pipePath = readEnvLast(env, 'CODEX_APP_TOOLS_PIPE_PATH', platform);
+    const client = readEnvLast(env, 'MULTI_AGENT_BRIDGE_CLIENT', platform);
+    if (!pipePath ||
       claudeClient ||
       antigravityClient ||
       opencodeClient ||
-      env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode' ||
-      env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity' ||
-      env.CLAUDE_CODE_MESSAGING_SOCKET ||
-      fs.existsSync(path.join(registryOf(env), `${process.ppid}.json`))) return;
+      client === 'opencode' ||
+      client === 'antigravity' ||
+      readEnvLast(env, 'CLAUDE_CODE_MESSAGING_SOCKET', platform) ||
+      fs.existsSync(path.join(registryOf(env, platform), `${process.ppid}.json`))) return;
     const stateDir = defaultStateDir({ env });
     // Optional registration never blocks control input, even if an older writer owns the registry.
     fallbackCall = signal ? null : startCall({ deadlineMs: 5000 });
     const opSignal = signal ?? fallbackCall.signal;
     return (async () => {
-      const threadId = env.CODEX_THREAD_ID || (await getCodexHosts({ stateDir, signal: opSignal }))[0]?.threadId;
-      if (threadId) await publishCodexHost({ stateDir, pipePath: env.CODEX_APP_TOOLS_PIPE_PATH, threadId, signal: opSignal });
+      const threadId = readEnvLast(env, 'CODEX_THREAD_ID', platform) || (await getCodexHosts({ stateDir, signal: opSignal }))[0]?.threadId;
+      if (threadId) await publishCodexHost({ stateDir, pipePath, threadId, signal: opSignal });
     })().catch(() => {}).finally(() => fallbackCall?.dispose());
   } catch { fallbackCall?.dispose(); /* Registration is best effort here; bridge_doctor verifies and reports it. */ }
 }
@@ -496,24 +505,27 @@ function safeStateDir(env) {
   }
 }
 
-function startAntigravityHostOnInitialize(env, { claudeClient = false, antigravityClient = false, opencodeClient = false, signal } = {}) {
+function startAntigravityHostOnInitialize(env, { claudeClient = false, antigravityClient = false, opencodeClient = false, signal, platform = process.platform } = {}) {
   let fallbackCall = null;
   try {
-    if (!env.ANTIGRAVITY_LS_ADDRESS || !env.ANTIGRAVITY_CSRF_TOKEN ||
-      env.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST === 'off' ||
-      usesClaudeIdentity({ claudeClient, antigravityClient, opencodeClient }, env) ||
+    const lsAddress = readEnvLast(env, 'ANTIGRAVITY_LS_ADDRESS', platform);
+    const csrfToken = readEnvLast(env, 'ANTIGRAVITY_CSRF_TOKEN', platform);
+    const client = readEnvLast(env, 'MULTI_AGENT_BRIDGE_CLIENT', platform);
+    if (!lsAddress || !csrfToken ||
+      readEnvLast(env, 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST', platform) === 'off' ||
+      usesClaudeIdentity({ claudeClient, antigravityClient, opencodeClient, platform }, env) ||
       opencodeClient ||
-      (!antigravityClient && env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode')) return null;
-    if (!antigravityClient && env.MULTI_AGENT_BRIDGE_CLIENT !== 'antigravity') {
-      if (env.CODEX_APP_TOOLS_PIPE_PATH || env.CODEX_THREAD_ID || callerSessionId({ registryDir: registryOf(env), parentPid: process.ppid }) !== null) return null;
+      (!antigravityClient && client === 'opencode')) return null;
+    if (!antigravityClient && client !== 'antigravity') {
+      if (readEnvLast(env, 'CODEX_APP_TOOLS_PIPE_PATH', platform) || readEnvLast(env, 'CODEX_THREAD_ID', platform) || callerSessionId({ registryDir: registryOf(env, platform), parentPid: process.ppid }) !== null) return null;
     }
     const stateDir = defaultStateDir({ env });
     fallbackCall = signal ? null : startCall({ deadlineMs: 5000 });
     const opSignal = signal ?? fallbackCall.signal;
     return startAntigravityHostServer({
       stateDir,
-      lsAddress: env.ANTIGRAVITY_LS_ADDRESS,
-      csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
+      lsAddress,
+      csrfToken,
       env,
       signal: opSignal,
     }).catch(error => {
@@ -549,7 +561,7 @@ function startAntigravityHostOnInitialize(env, { claudeClient = false, antigravi
 }
 
 /** Standard MCP stdio only: no channel capability, HTTP listener, or shell tool. */
-export async function runMcpServer({ input = process.stdin, output = process.stdout, executor = executeDefault, env = process.env, deadlineMs } = {}) {
+export async function runMcpServer({ input = process.stdin, output = process.stdout, executor = executeDefault, env = process.env, deadlineMs, platform = process.platform } = {}) {
   let protocolVersion;
   let claudeClient = false;
   let antigravityClient = false;
@@ -558,7 +570,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
   let antigravityHostPromise = null;
   const shutdown = new AbortController();
   const receiver = claudeModReceiver({
-    resolve: signal => resolveClaudeCaller({ registryDir: registryOf(env), socketPath: env.CLAUDE_CODE_MESSAGING_SOCKET, signal }),
+    resolve: signal => resolveClaudeCaller({ registryDir: registryOf(env, platform), socketPath: readEnvLast(env, 'CLAUDE_CODE_MESSAGING_SOCKET', platform), signal }),
     open: endpoint => createClaudeModInbox(defaultStateDir({ env }), endpoint),
     // Without a state directory this is a native write, verified against the window that queued it.
     async forward(endpoint, { text, from }, signal) {
@@ -675,9 +687,9 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       antigravityClient = params.clientInfo?.name === 'antigravity-client';
       opencodeClient = params.clientInfo?.name === 'opencode';
       const initCall = startCall({ cancelSignal: shutdown.signal, deadlineMs: 5000 });
-      const publishing = publishHostOnInitialize(env, { claudeClient, antigravityClient, opencodeClient, signal: initCall.signal });
+      const publishing = publishHostOnInitialize(env, { claudeClient, antigravityClient, opencodeClient, signal: initCall.signal, platform });
       if (publishing) publishHostPromise = publishing;
-      const startingAgHost = startAntigravityHostOnInitialize(env, { claudeClient, antigravityClient, opencodeClient, signal: initCall.signal });
+      const startingAgHost = startAntigravityHostOnInitialize(env, { claudeClient, antigravityClient, opencodeClient, signal: initCall.signal, platform });
       if (startingAgHost) {
         antigravityHostPromise = startingAgHost.then(host => {
           if (stopped && host) return host.close().then(() => null);
@@ -773,14 +785,15 @@ export async function runMcpServer({ input = process.stdin, output = process.std
           if (hasCodexCallerMetadata(context.metadata)) {
             throw tagged(new Error('Codex callers cannot claim a Claude receiver.'), 'access_denied');
           }
+          const explicitClient = readEnvLast(env, 'MULTI_AGENT_BRIDGE_CLIENT', platform);
           let agMeta = false;
           try { agMeta = hasAntigravityCallerMetadata(context.metadata); } catch { agMeta = true; }
-          if (agMeta || antigravityClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity') {
+          if (agMeta || antigravityClient || explicitClient === 'antigravity') {
             throw tagged(new Error('Antigravity callers cannot claim a Claude receiver.'), 'access_denied');
           }
           let ocMeta = false;
           try { ocMeta = hasOpenCodeCallerMetadata(context.metadata); } catch { ocMeta = true; }
-          if (ocMeta || opencodeClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode') {
+          if (ocMeta || opencodeClient || explicitClient === 'opencode') {
             throw tagged(new Error('OpenCode callers cannot claim a Claude receiver.'), 'access_denied');
           }
         }
@@ -887,10 +900,11 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       let hasOcMeta = false;
       try { hasOcMeta = hasOpenCodeCallerMetadata(params?._meta); } catch { hasOcMeta = true; }
       const hasCodexMeta = hasCodexCallerMetadata(params?._meta);
-      const explicitNonClaude = hasCodexMeta || hasAgMeta || antigravityClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'antigravity' ||
-        hasOcMeta || opencodeClient || env.MULTI_AGENT_BRIDGE_CLIENT === 'opencode';
-      if (usesClaudeIdentity({ claudeClient, antigravityClient, opencodeClient }, env) || !explicitNonClaude) {
-        request.callerSessionId = callerSessionId({ registryDir: registryOf(env), parentPid: process.ppid });
+      const explicitClient = readEnvLast(env, 'MULTI_AGENT_BRIDGE_CLIENT', platform);
+      const explicitNonClaude = hasCodexMeta || hasAgMeta || antigravityClient || explicitClient === 'antigravity' ||
+        hasOcMeta || opencodeClient || explicitClient === 'opencode';
+      if (usesClaudeIdentity({ claudeClient, antigravityClient, opencodeClient, platform }, env) || !explicitNonClaude) {
+        request.callerSessionId = callerSessionId({ registryDir: registryOf(env, platform), parentPid: process.ppid });
       }
     }
     requests.set(id, request);

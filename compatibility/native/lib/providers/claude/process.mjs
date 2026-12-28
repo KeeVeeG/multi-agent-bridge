@@ -25,12 +25,14 @@ const HELPER_SCRIPT = "$ErrorActionPreference='Stop';[Console]::Out.WriteLine('R
   "if($e -is [ArgumentException] -or $e -is [InvalidOperationException]){[Console]::Out.WriteLine('E:N')}" +
   "elseif($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 5){[Console]::Out.WriteLine('E:A')}" +
   "else{[Console]::Out.WriteLine('E:F')}}}";
-// The helper exits after this long without queries, so an idle bridge holds no extra process.
+// Cold startup can outlive individual probes, but must not block the queue indefinitely.
+const HELPER_STARTUP_MS = 10_000;
 const HELPER_IDLE_MS = 60_000;
 
 class WindowsProcessHelper {
-  constructor({ spawnImpl = spawn, idleMs = HELPER_IDLE_MS } = {}) {
+  constructor({ spawnImpl = spawn, startupMs = HELPER_STARTUP_MS, idleMs = HELPER_IDLE_MS } = {}) {
     this.spawnImpl = spawnImpl;
+    this.startupMs = startupMs;
     this.idleMs = idleMs;
     this.child = null;
     this.queue = [];
@@ -59,8 +61,8 @@ class WindowsProcessHelper {
   abandon(job) {
     const queued = this.queue.indexOf(job);
     if (queued >= 0) this.queue.splice(queued, 1);
-    if (this.active === job || (queued === 0 && this.child && !this.child.ready)) {
-      // Its answer may still arrive and would be read as the next query's: replace the helper.
+    // Only a PID already written to the helper can leave a late answer for the next job.
+    if (this.active === job) {
       this.active = null;
       const helper = this.child;
       this.child = null;
@@ -82,6 +84,10 @@ class WindowsProcessHelper {
     const helper = { child, ready: false, buffer: '',
       pipeFailed: () => this.lost(helper, transient('The process check helper pipe failed.')) };
     this.child = helper;
+    helper.startupTimer = setTimeout(() => {
+      this.lost(helper, transient('The process check helper did not start in time.'));
+    }, this.startupMs);
+    helper.startupTimer.unref?.();
     // Only active jobs keep the bridge alive; pump() releases the child as soon as the queue drains.
     child.stdin?.unref?.();
     child.stdout?.unref?.();
@@ -105,6 +111,7 @@ class WindowsProcessHelper {
     if (this.child !== helper) return;
     if (!helper.ready) {
       if (line !== 'R') { this.lost(helper, transient('The process check helper did not start correctly.')); return; }
+      clearTimeout(helper.startupTimer);
       helper.ready = true;
       this.pump();
       return;
@@ -123,6 +130,7 @@ class WindowsProcessHelper {
   // Every waiting query fails with the helper; the caller's retry policy paces any restart.
   lost(helper, error, job) {
     if (this.child !== helper) { if (job) this.settle(job, error); return; }
+    clearTimeout(helper.startupTimer);
     this.child = null;
     helper.child.kill();
     if (job) this.settle(job, error);
@@ -141,6 +149,7 @@ class WindowsProcessHelper {
       clearTimeout(this.idleTimer);
       if (this.child) {
         this.child.child.unref?.();
+        if (!this.child.ready) return;
         this.idleTimer = setTimeout(() => this.stop(), this.idleMs);
         this.idleTimer.unref?.();
       }
@@ -161,6 +170,7 @@ class WindowsProcessHelper {
     const helper = this.child;
     this.child = null;
     if (helper) {
+      clearTimeout(helper.startupTimer);
       helper.child.stdin?.end();
       helper.child.kill();
     }

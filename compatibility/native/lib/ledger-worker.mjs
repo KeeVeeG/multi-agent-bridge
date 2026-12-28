@@ -32,7 +32,8 @@ async function run({ id, method, args, stop, until }) {
     if (Number(process.hrtime.bigint()) / 1e6 >= until) throw new CallDeadlineError();
     if (stop && Atomics.load(stop, 0)) throw cancelledError();
   };
-  const io = { load, index(messages) {
+  // Dispatch to this worker required a successful size probe in the parent.
+  const io = { load, observed: true, index(messages) {
     if (cached?.value.messages !== messages) return store.messageIndex(messages);
     return cached.index ??= store.messageIndex(messages);
   }, lock: (_, fn) => fn(), async save(file, value, options) {

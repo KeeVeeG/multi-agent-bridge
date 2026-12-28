@@ -277,9 +277,9 @@ test('MCP structured results match advertised schemas and expose identical text 
       ? ['claude', 'codex', 'antigravity', 'opencode'].map(app => [{ app }, listByApp[app]])
       : tool.name === 'send'
         ? [['claude', 'recipient'], ['codex', 'source'], ['antigravity', 'ag-1'], ['opencode', 'ses_oc1']].map(([app, target_id]) => [{ app, target_id, message: 'Text.' }, sendByApp[app]])
-        : [[tool.name === 'panel_send' ? { session_id: 'recipient', message: 'Text.', message_id: 'manual-one' }
-          : tool.name === 'panel_retry_notice' ? { session_id: 'recipient', message_id: 'manual-one' }
-          : tool.name === 'panel_history' ? { session_id: 'recipient' } : {}, values[tool.name]]];
+        : [[tool.name === 'panel_send' ? { expected_owner_thread_id: 'source', session_id: 'recipient', message: 'Text.', message_id: 'manual-one' }
+          : tool.name === 'panel_retry_notice' ? { expected_owner_thread_id: 'source', session_id: 'recipient', message_id: 'manual-one' }
+          : tool.name === 'panel_history' ? { expected_owner_thread_id: 'source', session_id: 'recipient' } : {}, values[tool.name]]];
     for (const [args, expected] of cases) {
       const response = await callTool(client, tool.name, args);
       assert.deepEqual(toolValue(response), expected);
@@ -848,7 +848,8 @@ for (const entrypoint of ['cli', 'sdk-cli']) test(`the MCP panel lists a ${entry
   assert.equal(panel.application, 'codex');
   assert.deepEqual(panel.sessions.map(chat => [chat.session_id, chat.entrypoint, chat.live]), [[setup.sessionId, entrypoint, true]]);
   assert.equal(setup.notifications.length, 0, 'opening the panel must not send anything');
-  const args = { session_id: setup.sessionId, message: 'CLI manual message. 🦊\nFull second line.', message_id: 'cli-panel-manual' };
+  const target = { expected_owner_thread_id: panel.owner_thread_id, session_id: setup.sessionId };
+  const args = { ...target, message: 'CLI manual message. 🦊\nFull second line.', message_id: 'cli-panel-manual' };
   const sent = toolValue(await callTool(setup.client, 'panel_send', args, meta));
   assert.equal(sent.delivery.status, 'submitted');
   assert.equal(sent.manual, true);
@@ -861,11 +862,13 @@ for (const entrypoint of ['cli', 'sdk-cli']) test(`the MCP panel lists a ${entry
   assert.equal(setup.notifications[0].arguments.threadId, owner);
   assert.equal(setup.notifications[0].arguments.prompt,
     `[User sent to Claude session "${setup.sessionId}"; bridge message "${args.message_id}"; context only]\n${RECEIPT_NOTICE}\n\n${args.message}`);
-  const history = toolValue(await callTool(setup.client, 'panel_history', { session_id: setup.sessionId }, meta));
+  const history = toolValue(await callTool(setup.client, 'panel_history', target, meta));
   assert.equal(history.session_id, setup.sessionId);
   assert.deepEqual(history.messages.map(message => [message.id, message.message, message.manual]),
     [[args.message_id, args.message, true]]);
-  const otherHistory = toolValue(await callTool(setup.client, 'panel_history', { session_id: setup.sessionId }, metadata('other-panel-owner')));
+  const otherMeta = metadata('other-panel-owner');
+  assert.equal((await callTool(setup.client, 'panel_history', target, otherMeta)).result.isError, true);
+  const otherHistory = toolValue(await callTool(setup.client, 'panel_history', { ...target, expected_owner_thread_id: 'other-panel-owner' }, otherMeta));
   assert.deepEqual(otherHistory.messages, []);
   toolValue(await callTool(setup.client, 'panel_send', args, meta));
   assert.equal(setup.claude.messages.filter(entry => entry.message.type === 'user').length, 1);
@@ -1277,6 +1280,7 @@ test('unified panel MCP schemas derive peer apps from provider registry, accept 
     ['panel_send', { app: 'opencode', message: 'Hi OC', message_id: 'msg-oc-1' }, 'ses_oc1'],
     ['panel_retry_notice', { app: 'opencode', message_id: 'msg-oc-1' }, 'ses_oc1'],
   ]) {
+    base.expected_owner_thread_id = 'codex-owner';
     assert.notEqual((await callTool(client, name, { ...base, session_id: id })).result.isError, true);
     assert.notEqual((await callTool(client, name, { ...base, target_id: id })).result.isError, true);
     assert.notEqual((await callTool(client, name, { ...base, session_id: id, target_id: id })).result.isError, true);

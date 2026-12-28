@@ -145,6 +145,7 @@ async function setupUnifiedPanelFixture(t, { withClaude = true, antigravityConve
   } : undefined;
 
   const context = {
+    platform: 'win32', // The fixture uses a local Desktop owner pipe.
     stateDir: fixture.stateDir,
     registryDir,
     metadata: { 'x-codex-turn-metadata': { thread_id: owner } },

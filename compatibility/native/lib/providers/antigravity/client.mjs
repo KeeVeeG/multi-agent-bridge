@@ -234,9 +234,20 @@ export function createAntigravityListState() {
   return state;
 }
 
+function forgetRoot(state, id) {
+  if (!state) return;
+  state.knownRootIds.delete(id);
+  // A partial scan may retain unrelated rows, but a definitive change in
+  // visibility must survive every later timeout, including after cache eviction.
+  const rows = state.lastSnapshot?.conversations;
+  if (rows?.some(row => row.conversation_id === id)) {
+    state.lastSnapshot = { ...state.lastSnapshot, conversations: rows.filter(row => row.conversation_id !== id) };
+  }
+}
+
 function recordSubagentId(state, id) {
   if (!state || typeof id !== 'string' || !id) return;
-  state.knownRootIds.delete(id);
+  forgetRoot(state, id);
   state.archivedCache.delete(id);
   state.notFoundCache.delete(id);
   state.timeoutBackoffCache?.delete(id);
@@ -733,6 +744,7 @@ async function listViaRpc({ lsAddress, csrfToken, limit, signal, timeoutMs, stat
       continue;
     }
     if (normalized.archived) {
+      forgetRoot(state, normalized.conversation_id);
       filteredOut++;
       continue;
     }
@@ -759,7 +771,7 @@ function applyScannedRecord({ record, mtimeMs, state, roots, seenRoots, now }) {
     return;
   }
   if (record.archived) {
-    state?.knownRootIds.delete(record.conversation_id);
+    forgetRoot(state, record.conversation_id);
     state?.timeoutBackoffCache?.delete(record.conversation_id);
     recordNegativeCache(state?.archivedCache, record.conversation_id, mtimeMs, now);
     return;
@@ -889,7 +901,7 @@ async function scanDiskBackedConversations({
           if (error.archived === true) {
             surfaceOwned = true;
             alreadyProbed.add(candidate.id);
-            state?.knownRootIds.delete(candidate.id);
+            forgetRoot(state, candidate.id);
             recordNegativeCache(state?.archivedCache, candidate.id, candidate.mtimeMs, performance.now());
             break;
           }
@@ -912,7 +924,7 @@ async function scanDiskBackedConversations({
       const now = performance.now();
       for (const nf of provisionalNotFound) {
         alreadyProbed.add(nf.id);
-        state?.knownRootIds.delete(nf.id);
+        forgetRoot(state, nf.id);
         recordNegativeCache(state?.notFoundCache, nf.id, nf.mtimeMs, now);
       }
       for (const timed of provisionalTimedOut) {
@@ -1106,7 +1118,7 @@ async function scanDiskBackedConversations({
         }
         if (error?.reason === 'target_unavailable') {
           skippedCount++;
-          state?.knownRootIds.delete(item.id);
+          forgetRoot(state, item.id);
           state?.timeoutBackoffCache?.delete(item.id);
           if (error.archived === true) {
             recordNegativeCache(state?.archivedCache, item.id, item.mtimeMs, performance.now());
@@ -1240,7 +1252,7 @@ export async function backfillAntigravityDiskIndex({
       }
       if (error?.reason === 'target_unavailable') {
         consecutiveTimeouts = 0;
-        listState.knownRootIds.delete(item.id);
+        forgetRoot(listState, item.id);
         listState.timeoutBackoffCache?.delete(item.id);
         if (error.archived === true) {
           recordNegativeCache(listState.archivedCache, item.id, item.mtimeMs, performance.now());
@@ -2078,11 +2090,14 @@ export async function sendAntigravityMessageDirect({
                 detail = parts.join('\n');
               } catch { /* ignore non-JSON stdout */ }
               const combined = `${detail}\n${String(stderr || '')}`;
-              // RPC codes outrank incidental warnings or usage text printed on failure.
-              for (const match of combined.matchAll(/\bcode\s*=\s*([a-z_]+)/gi)) rpcCodes.push(match[1]);
-              const rejection = rpcCodes.length ? rpcCodes.find(code =>
+              // Either stream can contain JSON followed by usage text. A receipt or
+              // ambiguous RPC code rules out declaring the failure safe to retry.
+              const streams = [stdout, stderr].join('\n');
+              for (const match of streams.matchAll(/(?:"code"\s*:\s*"|\bcode\s*=\s*)([a-z_]+)/gi)) rpcCodes.push(match[1]);
+              const uncertain = /"recipientId"\s*:/.test(streams) || rpcCodes.some(code =>
                 !PRE_DELIVERY_AUTH_ERROR.test(code) && !PRE_DELIVERY_CLI_ERROR.test(code) &&
-                !PRE_DELIVERY_CONNECT_ERROR.test(code)) ?? rpcCodes[0] : combined;
+                !PRE_DELIVERY_CONNECT_ERROR.test(code));
+              const rejection = uncertain ? '' : rpcCodes[0] ?? combined;
               const formatCliMeta = info => [
                 info.exitCode !== null ? `exit_code=${info.exitCode}` : (info.errCode ? `err_code=${info.errCode}` : ''),
                 `stderr_class=${info.stderrClass}`,

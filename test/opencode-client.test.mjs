@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 import { currentTraceId, hashRef, readDiagnosticEvents, runWithDiagContext } from '../lib/diagnostics.mjs';
 import {
@@ -11,6 +14,7 @@ import {
   sendOpenCodePrompt,
 } from '../lib/providers/opencode/client.mjs';
 import { basicAuthHeader } from '../lib/providers/opencode/service.mjs';
+import { listPanelCatalog } from '../lib/providers/opencode/index.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
 async function startOpenCodeStub(t, handler) {
@@ -94,7 +98,7 @@ test('listOpenCodeSessions sends exact v2 query, filters subagents/archived/inva
 
   const opencode = { url: stub.url, password };
   const page1 = await listOpenCodeSessions({ limit: 5, opencode });
-  assert.equal(page1.nextCursor, 'page_2_cur');
+  assert.ok(page1.nextCursor);
   assert.deepEqual(page1.warnings, []);
   assert.deepEqual(page1.conversations, [
     {
@@ -118,6 +122,44 @@ test('listOpenCodeSessions sends exact v2 query, filters subagents/archived/inva
   const page2 = await listOpenCodeSessions({ limit: 5, cursor: page1.nextCursor, opencode });
   assert.equal(page2.nextCursor, null);
   assert.deepEqual(page2.conversations.map(c => c.id), ['ses_page_2']);
+});
+
+test('OpenCode panel paginates channels separately and never forwards a stale cursor', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-pages-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const primary = path.join(stateDir, 'service.json');
+  const register = (file, port) => fs.writeFileSync(file, JSON.stringify({
+    url: 'http://127.0.0.1:' + port, pid: process.pid, password: 'oc-secret',
+  }));
+  register(primary, 4111);
+  register(path.join(stateDir, 'service-beta.json'), 4112);
+  const requests = [];
+  const opencode = {
+    stateDir,
+    fetch: async url => {
+      const { port, pathname, searchParams } = new URL(url);
+      if (pathname === '/api/info') return Response.json({ pid: process.pid, version: '2.6.0' });
+      if (pathname === '/api/session/active') return Response.json({});
+      const cursor = searchParams.get('cursor');
+      requests.push([port, cursor]);
+      return Response.json({ data: [{ id: 'ses_' + port }], cursor: { next: port === '4111' && !cursor ? 'opaque' : null } });
+    },
+  };
+  const page = cursor => listPanelCatalog({ config: { env: {}, opencode }, cursor });
+  const first = await page();
+  assert.ok(first.next_cursor);
+  assert.doesNotMatch(first.next_cursor, /opaque|oc-secret|127\.0\.0\.1/);
+  const second = await page(first.next_cursor);
+  assert.ok(second.next_cursor);
+  const third = await page(second.next_cursor);
+  assert.equal(third.next_cursor, null);
+  assert.deepEqual(requests.splice(0), [['4111', null], ['4111', 'opaque'], ['4112', null]]);
+  register(primary, 4113);
+  await assert.rejects(page(first.next_cursor), { reason: 'invalid_argument' });
+  fs.unlinkSync(primary);
+  await assert.rejects(page(first.next_cursor), { reason: 'invalid_argument' });
+  await assert.rejects(page('opaque'), { reason: 'invalid_argument' });
+  assert.deepEqual(requests, []);
 });
 
 test('OpenCode listing applies the requested limit after filtering even when the service overreturns', async () => {
@@ -408,23 +450,73 @@ test('security H2 & L10d: listOpenCodeSessions and sendOpenCodePrompt abort stal
   assert.equal(promptHits, beforeHits);
 });
 
+test('OpenCode localhost pins the verified address across GET, recheck and POST, including a refused redirect', async t => {
+  const connections = [];
+  const sessionId = 'ses_local';
+  let redirect = false;
+  t.mock.method(http, 'request', (options, respond) => {
+    const req = new EventEmitter();
+    req.destroy = () => {};
+    req.end = payload => {
+      const connect = address => {
+        connections.push([options.method, address]);
+        const socket = { remoteAddress: address };
+        req.emit('socket', socket);
+        const response = options.path === '/api/info' ? { version: '2.6.0', pid: process.pid }
+          : payload ? { id: JSON.parse(payload).id, sessionID: sessionId } : { id: sessionId };
+        respond(Object.assign(Readable.from([JSON.stringify(response)]), {
+          socket, complete: true, statusCode: payload && redirect ? 303 : 200,
+        }));
+      };
+      if (options.host === 'localhost') options.lookup(options.host, {}, (_err, address) => connect(address));
+      else connect(options.host);
+    };
+    return req;
+  });
+  let lookups = 0;
+  const opencode = {
+    url: 'http://localhost:4111',
+    lookup(_host, _options, callback) {
+      if (++lookups === 1) callback(null, '127.0.0.1', 4);
+      else callback(null, '::1', 6);
+    },
+  };
+  const { serviceIdentity } = await getOpenCodeSession({ env: {}, sessionId, opencode });
+  const send = messageId => sendOpenCodePrompt({ env: {}, opencode, sessionId, messageId, text: 'test', expectedService: serviceIdentity });
+  assert.equal((await send('msg_local')).acknowledged, true);
+  redirect = true;
+  await assert.rejects(send('msg_redirect'), { reason: 'delivery_unconfirmed', deliveryUnknown: true });
+  assert.equal(lookups, 1);
+  assert.deepEqual(connections, ['GET', 'GET', 'GET', 'POST', 'GET', 'POST'].map(method => [method, '127.0.0.1']));
+});
+
+test('OpenCode fetch redirect after admitting a POST leaves delivery unconfirmed', async () => {
+  const calls = [];
+  const opencode = {
+    url: 'http://127.0.0.1:4111',
+    fetch: async (_url, { method }) => {
+      calls.push(method);
+      return method === 'POST' ? new Response(null, { status: 303 }) : Response.json({ version: '2.6.0', pid: process.pid });
+    },
+  };
+  await assert.rejects(sendOpenCodePrompt({
+    env: {}, opencode, sessionId: 'ses_redirect', messageId: 'msg_redirect', text: 'test',
+  }), { reason: 'delivery_unconfirmed', deliveryUnknown: true });
+  assert.deepEqual(calls, ['GET', 'POST']);
+});
+
 test('OpenCode POST timeout before connection leaves the message safe to retry', async t => {
   const stub = await startOpenCodeStub(t, (_req, res) => {
     res.end(JSON.stringify({ version: '2.5.0', pid: process.pid }));
   });
-  let lookups = 0;
-  const opencode = {
-    url: stub.url.replace('127.0.0.1', 'localhost'),
-    lookup(_host, options, callback) {
-      if (++lookups > 1) return; // Hold the POST in DNS until the request times out.
-      const address = '127.0.0.1';
-      queueMicrotask(() => callback(null, options.all ? [{ address, family: 4 }] : address, 4));
-    },
-  };
+  const request = http.request;
+  t.mock.method(http, 'request', (options, cb) => options.method === 'POST'
+    ? Object.assign(new EventEmitter(), { end() {}, destroy() {} })
+    : request(options, cb));
+  const opencode = { url: stub.url };
   await assert.rejects(sendOpenCodePrompt({
     env: {}, opencode, sessionId: 'ses_pending', messageId: 'msg_pending', text: 'test', timeoutMs: 1500,
   }), error => error.reason === 'route_unavailable' && error.deliveryUnknown === false);
-  assert.equal(lookups, 2);
   assert.deepEqual(stub.requests.map(req => req.method), ['GET']);
 });
 
@@ -610,7 +702,7 @@ test('Wave 2B: OpenCode diagnostic spans record http_req, service_discover, targ
       redirectTrace = currentTraceId();
       return sendOpenCodePrompt({ sessionId: 'ses_diag_1', messageId: 'msg-redir', text: secretPrompt, opencode });
     }),
-    err => err.reason === 'route_unverified' && err.deliveryUnknown === false,
+    err => err.reason === 'delivery_unconfirmed' && err.deliveryUnknown === true,
   );
   const redirEvents = readDiagnosticEvents({ stateDir: fixture.stateDir, trace: redirectTrace, limit: 50 });
   assert.ok(redirEvents.some(e => e.comp === 'opencode' && e.phase === 'http_req' && e.detail === 'opencode_redirect'));

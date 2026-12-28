@@ -5,7 +5,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
-import { listMessages, lookupMessage, repairSettlement, retainSettlement, saveJson } from '../lib/call-store.mjs';
+import { listMessages, lookupMessage, repairSettlement, retainSettlement, routedRecord, saveJson } from '../lib/call-store.mjs';
 import { defaultStateDir, ensureStateDirectory, legacyStatePaths } from '../lib/state-directory.mjs';
 import { allocateOrder, createSession, finishMessage, getSession, readSession, recordMessage, withStateLock } from '../lib/store.mjs';
 import { nativeFixture } from './native-helpers.mjs';
@@ -40,6 +40,30 @@ test('a ledger or order clock that vanishes after observation cannot become fres
     ['state_unavailable', 'state_unavailable']);
   fs.openSync.mock.restore();
   assert.equal(fs.readFileSync(clock, 'utf8'), '9000000000000000');
+});
+
+test('a ledger lost after the size probe fails closed in inline and worker lookups', async t => {
+  const { owner, session, add } = await setup(t);
+  const { message } = add('saved');
+  finishMessage(session, message.id, { status: 'submitted', route: message.route }, { lock });
+  const valid = fs.readFileSync(session.stateFile, 'utf8');
+  const sender = { stateDir: owner.stateDir, threadId: owner.threadId };
+  const stat = fs.lstatSync;
+  t.mock.method(fs, 'lstatSync', (file, ...args) => {
+    const result = stat(file, ...args);
+    if (file === session.stateFile) fs.unlinkSync(file);
+    return result;
+  });
+  const results = [];
+  for (const padding of ['', ' '.repeat(512 * 1024)]) {
+    for (const read of [() => lookupMessage(sender, message), () => routedRecord(sender, message.route, message.id)]) {
+      fs.writeFileSync(session.stateFile, valid + padding);
+      try { await read(); results.push('accepted'); } catch (error) { results.push(error.reason); }
+    }
+  }
+  assert.deepEqual(results, Array(4).fill('state_unavailable'));
+  assert.deepEqual(await lookupMessage(sender, message), { session: null, prior: null });
+  assert.equal(await routedRecord(sender, message.route, message.id), null);
 });
 
 test('both writers preserve the readable ledger when the next snapshot would exceed its byte limit', async t => {

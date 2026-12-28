@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { readProcessStart, stopProcessProbe } from '../../lib/providers/claude/process.mjs';
 import { canonicalClaudeSocket } from '../../lib/providers/claude/sessions.mjs';
 import { encodeFrame, messageTool, mockPipe } from '../native-helpers.mjs';
+import { cleanBaseEnv } from '../fixture-env.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const testRoot = path.join(repoRoot, 'work', 'real-world-scenarios');
@@ -58,29 +59,6 @@ async function createScenarioHarness(t) {
   });
 
   return { root, stateDir, cwd, subT, registerCleanup };
-}
-
-function cleanBaseEnv(fixtureRoot, overrides = {}) {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (
-      key.startsWith('MULTI_AGENT_BRIDGE_') ||
-      key.startsWith('CLAUDE_CODEX_BRIDGE_') ||
-      key.startsWith('CODEX_CLAUDE_BRIDGE_') ||
-      key.startsWith('ANTIGRAVITY_') ||
-      key.startsWith('CLAUDE_CODE_MESSAGING_') ||
-      key === 'CODEX_APP_TOOLS_PIPE_PATH' ||
-      key === 'CODEX_THREAD_ID' ||
-      key === 'CLAUDE_CONFIG_DIR' ||
-      key === 'CODEX_HOME'
-    ) {
-      delete env[key];
-    }
-  }
-  env.MULTI_AGENT_BRIDGE_DAEMON = 'off';
-  env.CLAUDE_CONFIG_DIR = path.join(fixtureRoot, 'claude-config');
-  env.CODEX_HOME = path.join(fixtureRoot, 'codex-home');
-  return { ...env, ...overrides };
 }
 
 function createCrossPlatformFakeBinary(dir, scriptPath) {
@@ -1003,18 +981,24 @@ test('Scenario 4: Codex Desktop panel (bridge_panel, panel_send, panel_history) 
   // Send manually to Claude via panel_send
   const manualRes = await codexMcp.request('tools/call', {
     name: 'panel_send',
-    arguments: { session_id: claude.sessionId, message: 'Manual user message to Claude', message_id: 's4-manual-cl' },
+    arguments: { expected_owner_thread_id: panel.result.structuredContent.owner_thread_id, session_id: claude.sessionId, message: 'Manual user message to Claude', message_id: 's4-manual-cl' },
     _meta: codexMeta,
   });
   assert.equal(manualRes.result.isError, undefined, JSON.stringify(manualRes.result));
   assert.equal(manualRes.result.structuredContent.delivery.status, 'submitted');
   assert.equal(manualRes.result.structuredContent.manual, true);
-  assert.equal(manualRes.result.structuredContent.notice_status, 'submitted');
+  if (process.platform === 'darwin') {
+    assert.equal(manualRes.result.structuredContent.notice_status, 'failed');
+    assert.equal(manualRes.result.structuredContent.notice_retryable, false);
+    assert.equal(codex.receivedPrompts.length, 0);
+  } else {
+    assert.equal(manualRes.result.structuredContent.notice_status, 'submitted');
+  }
 
   // panel_history shows Claude message with ZERO RECORD_INVALID warnings
   const history = await codexMcp.request('tools/call', {
     name: 'panel_history',
-    arguments: { session_id: claude.sessionId },
+    arguments: { expected_owner_thread_id: panel.result.structuredContent.owner_thread_id, session_id: claude.sessionId },
     _meta: codexMeta,
   });
   assert.equal(history.result.isError, undefined, JSON.stringify(history.result));

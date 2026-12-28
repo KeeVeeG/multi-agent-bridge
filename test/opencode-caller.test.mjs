@@ -12,6 +12,7 @@ import {
   validateOpenCodeSessionId,
 } from '../lib/providers/opencode/caller.mjs';
 import { opencodeProvider } from '../lib/providers/opencode/index.mjs';
+import { getOpenCodeSession } from '../lib/providers/opencode/client.mjs';
 import { basicAuthHeader } from '../lib/providers/opencode/service.mjs';
 
 async function startSessionStub(t, { password = 'CALLER_PW', sessions = new Map() } = {}) {
@@ -323,6 +324,25 @@ test('security H4: resolveOpenCodeCaller fails closed on degraded live service (
   });
 });
 
+test('OpenCode caller cannot become standalone when the observed state directory disappears', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-caller-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stateDir = path.join(root, 'opencode');
+  fs.mkdirSync(stateDir);
+  const readdir = fs.readdirSync;
+  t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+    if (dir === stateDir) fs.rmdirSync(stateDir);
+    return readdir(dir, ...args);
+  });
+  const caller = () => resolveOpenCodeCaller({
+    env: { XDG_STATE_HOME: root },
+    metadata: { [OPENCODE_META_KEY]: 'ses_child' },
+    opencodeClient: true,
+  });
+  await assert.rejects(caller(), error => error.reason === 'state_unavailable');
+  assert.equal((await caller()).standalone, true);
+});
+
 test('OpenCode caller cannot become standalone when an enumerated registration disappears', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-caller-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -341,7 +361,35 @@ test('OpenCode caller cannot become standalone when an enumerated registration d
     env: { XDG_STATE_HOME: root },
     metadata: { [OPENCODE_META_KEY]: 'ses_child' },
     opencodeClient: true,
-  }), error => error.reason === 'caller_unverified');
+  }), error => error.reason === 'state_unavailable');
+});
+
+test('OpenCode partial 404 preserves live or damaged sibling failures and ignores dead PIDs', async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-oc-channels-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const beta = path.join(stateDir, 'service-beta.json');
+  fs.writeFileSync(path.join(stateDir, 'service.json'), JSON.stringify({ url: 'http://127.0.0.1:4096', pid: 101 }));
+  fs.writeFileSync(beta, JSON.stringify({ url: 'http://127.0.0.1:4097', pid: 102 }));
+  let live = true;
+  const opencode = {
+    stateDir,
+    isAlive: pid => pid === 101 || live,
+    fetch: async url => url.endsWith(':4096/api/info') ? Response.json({ pid: 101, version: '2.6.0' })
+      : new Response(null, { status: url.endsWith('/api/info') ? 401 : 404 }),
+  };
+  const sessionId = 'ses_beta';
+  const get = () => getOpenCodeSession({ env: {}, sessionId, opencode });
+  const caller = () => resolveOpenCodeCaller({
+    env: {}, opencode, opencodeClient: true, metadata: { [OPENCODE_META_KEY]: sessionId },
+  });
+  await assert.rejects(get(), { reason: 'route_unverified' });
+  await assert.rejects(caller(), { reason: 'caller_unverified' });
+  live = false;
+  await assert.rejects(get(), { reason: 'target_unavailable' });
+  await assert.rejects(caller(), { reason: 'caller_invalid' });
+  fs.writeFileSync(beta, '{}');
+  await assert.rejects(get(), { reason: 'state_unavailable' });
+  await assert.rejects(caller(), { reason: 'state_unavailable' });
 });
 
 test('OpenCode exact session lookup follows only a 404 and pins delivery to the verified channel', async t => {

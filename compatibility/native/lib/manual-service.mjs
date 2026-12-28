@@ -5,7 +5,7 @@ import { collaboratorNotice, quoted } from './peer-framing.mjs';
 import { sendToCodex } from './providers/codex/desktop.mjs';
 import { DEFAULT_PANEL_APP, getPeerProvider, PEER_PROVIDER_IDS } from './providers/index.mjs';
 import { publicDelivery } from './delivery.mjs';
-import { loadManualBodies, manualLedgerPaths, manualRecordKey, readManualEntries, readManualEntry, selectedOverflow, updateManualEntry } from './manual-ledger.mjs';
+import { manualLedgerPaths, manualRecordKey, readManualEntries, readManualEntry, updateManualEntry, visitManualPage } from './manual-ledger.mjs';
 import { REASONS, errorOutcome, failure, outcome } from './outcome.mjs';
 import { routedRecord, repairSettlement } from './call-store.mjs';
 import { defaultStateDir, ledgerAt, ownerId, processAlive } from './store.mjs';
@@ -74,7 +74,7 @@ function checked(record, key, paths, includeMessage = true) {
       !['pending', 'submitted', 'failed', 'uncertain'].includes(record.notice_status) ||
       typeof record.notice_attempted !== 'boolean' || !Number.isSafeInteger(record.sender_pid) || record.sender_pid <= 0 ||
       (record.notice_retryable !== undefined && typeof record.notice_retryable !== 'boolean') ||
-      !Number.isSafeInteger(record.createdAt) || !Number.isSafeInteger(record.updatedAt)) {
+      !Number.isSafeInteger(record.createdAt) || record.createdAt < 0 || !Number.isSafeInteger(record.updatedAt)) {
     throw new Error('Manual bridge records contain an invalid delivery entry.');
   }
   if (includeMessage && record.message !== undefined) checkedMessage(paths, record, record.message);
@@ -168,29 +168,28 @@ export function readManualRecords({ stateDir, threadId, app, sessionId, includeM
 export async function readManualPage({ stateDir, threadId, app = DEFAULT_PANEL_APP, sessionId, includeMessage = true, signal }) {
   const provider = resolveProvider(app);
   const paths = ledgerPaths(stateDir, threadId, provider);
-  const { names, verify } = await selectedOverflow(paths, sessionId, signal);
-  const loaders = [];
-  const rows = projectRecords(paths, sessionId, includeMessage, names, loaders);
-  await loadManualBodies(loaders, signal);
-  verify();
+  const rows = [];
+  await visitManualPage(paths, sessionId, signal, entry => projectEntry(paths, includeMessage, rows, entry));
   return rows;
 }
 
-function projectRecords(paths, sessionId, includeMessage, names, loaders) {
-  return Array.from(readManualEntries(paths, sessionId, names), ([key, record, legacy, loadMessage]) => {
-    const visible = project(paths, checked(record, key, paths, false), checked(legacy, key, paths, false));
-    delete visible.message;
-    const row = structuredClone(visible);
-    if (typeof includeMessage === 'function' ? includeMessage(visible) : includeMessage) {
-      const load = probe => {
-        const message = loadMessage(probe);
-        if (message !== undefined) row.message = checkedMessage(paths, record, message);
-      };
-      if (loaders) loaders.push(load);
-      else load();
-    }
-    return row;
-  });
+function projectRecords(paths, sessionId, includeMessage) {
+  const rows = [];
+  for (const entry of readManualEntries(paths, sessionId)) projectEntry(paths, includeMessage, rows, entry)?.();
+  return rows;
+}
+
+function projectEntry(paths, includeMessage, rows, [key, record, legacy, loadMessage]) {
+  const visible = project(paths, checked(record, key, paths, false), checked(legacy, key, paths, false));
+  delete visible.message;
+  const row = structuredClone(visible);
+  rows.push(row);
+  if (typeof includeMessage === 'function' ? includeMessage(visible) : includeMessage) {
+    return probe => {
+      const message = loadMessage(probe);
+      if (message !== undefined) row.message = checkedMessage(paths, record, message);
+    };
+  }
 }
 
 async function originalMessage(stateDir, route, id, signal, validate) {
@@ -368,10 +367,17 @@ function claimNotice(record, attempts) {
 
 async function submitNotice(provider, recipientId, messageId, messageText, context, identity, paths, key, claim, errorBeforeWrite) {
   let failureOutcome, error;
+  const unverifiedOwnerHost = (context.platform ?? process.platform) === 'darwin';
   try {
     if (errorBeforeWrite) throw errorBeforeWrite;
     setCallPhase(context.signal, 'dispatch');
     beforeWrite(context.signal);
+    // The operator's SSH destination and the per-call thread ID do not prove the caller's host.
+    if (unverifiedOwnerHost) {
+      const configured = (context.env || process.env).MULTI_AGENT_BRIDGE_SSH_HOST;
+      throw failure('No owner copy was sent. The panel cannot verify which host owns this Codex chat on macOS.',
+        configured ? 'route_unverified' : 'setup_incomplete');
+    }
     await sendToCodex({ pipePath: identity.pipePath, contextThreadId: identity.threadId, threadId: identity.threadId,
       message: noticeText(provider, recipientId, messageId, messageText), signal: context.signal });
   } catch (cause) {
@@ -381,7 +387,7 @@ async function submitNotice(provider, recipientId, messageId, messageText, conte
   setCallPhase(context.signal, 'settle');
   const { record, durable } = await settle(paths, key, claim, {
     notice_status: failureOutcome ? failureOutcome.delivered === false ? 'failed' : 'uncertain' : 'submitted',
-    notice_retryable: failureOutcome?.delivered === false,
+    notice_retryable: !unverifiedOwnerHost && failureOutcome?.delivered === false,
     notice_reason: failureOutcome?.reason, notice_error: error ? errorText(error) : undefined,
   }, context.signal);
   if (durable) return { record };
@@ -450,16 +456,18 @@ function reconcile(paths, record, message, attempts, retryFailed) {
   }
   const retry = REASONS[record.send_reason];
   const unwritten = !message || (message.status === 'failed' && REASONS[message.reason]?.delivered === false);
+  const beforePrimary = !message && !record.notice_attempted && record.send_status === 'sending' && record.writer_id;
   // Only an exact known rejection can re-arm a failed attempt. A stopped new
   // writer can also leave a reservation before the primary ledger ever reserved
   // the ID. Old shadow-only reservations have no such protocol marker.
   if (retryFailed && !record.notice_attempted && unwritten && (
     (record.send_status === 'failed' && retry?.delivered === false && ['after_fix', 'same_id'].includes(retry.retry)) ||
-    (record.send_status === 'sending' && record.writer_id && !message && interrupted(record)))) {
+    (beforePrimary && interrupted(record)))) {
     checkManualReceiptCapacity();
     return beginAttempt(Object.assign(record, { send_status: 'sending', error: undefined, send_reason: undefined }), attempts);
   }
-  if (record.send_status === 'sending') {
+  // Keep the pre-primary claim intact on replay. Only its public projection is uncertain.
+  if (record.send_status === 'sending' && !beforePrimary) {
     if (message && ['failed', 'uncertain'].includes(message.status)) record.send_status = message.status;
     else if (interrupted(record)) record.send_status = 'uncertain';
   }
@@ -591,6 +599,7 @@ async function doManualSend(args, context, attempts) {
     if (!saved.durable) return resultFor(args, route, record, message, submittedDelivery, { fresh,
       primary: outcome('settlement_failed', { record: primary.record }), notice: noticeOutcome(record) ?? outcome('state_unavailable') });
   }
+  if (!fresh && !message && record.send_status === 'sending') record = project(paths, record);
   if (record.overflow) {
     try {
       const { legacy } = readManualEntry(paths, key);

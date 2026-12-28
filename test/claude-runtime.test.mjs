@@ -189,6 +189,28 @@ test('one Windows helper process answers every identity query, without a shell p
   } finally { helper.stop(); }
 });
 
+test('cancelling unsent probes in a batch or across lock handoffs shares one Windows startup', async () => {
+  const writes = [];
+  const { spawned, helper } = fakeHelper(pid => { writes.push(pid); return 'S:123'; });
+  try {
+    // The fake emits R in a microtask. Drain the queue and hand off twice before it can answer.
+    const batch = Array.from({ length: 24 }, () => new AbortController());
+    const cancelled = batch.map((c, i) => assert.rejects(helper.query(i + 1, c.signal), { transient: true }));
+    for (const c of batch) c.abort();
+    for (const pid of [25, 26]) {
+      const owner = new AbortController();
+      cancelled.push(assert.rejects(helper.query(pid, owner.signal), { transient: true }));
+      owner.abort();
+    }
+    const next = helper.query(27);
+    await Promise.all(cancelled);
+    assert.deepEqual(await next, { start: '123' });
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].child.killed, false);
+    assert.deepEqual(writes, [27]);
+  } finally { helper.stop(); }
+});
+
 test('broken Windows helper pipes fail active and queued probes promptly and allow a fresh helper', async () => {
   for (const pipe of ['stdin', 'stdout']) {
     const { spawned, helper } = fakeHelper(pid => pid === 3 ? 'S:1234' : null);
@@ -326,6 +348,13 @@ test('C5-P1#1: per-PID access denial (E:A) maps to access_denied, never host-wid
   assert.equal(listed.issues.some(i => i.reason === 'identity_check_unavailable'), false);
   assert.equal(listed.issues.some(i => i.reason === 'access_denied'), true);
 
+  const catalog = await listClaudeConversations({
+    registryDir, probe, projectsDir: path.join(fixture.root, 'projects'), ownerThreadId: 'owner-a',
+    exchange: { contacts: new Map(), orders: new Map() },
+  });
+  assert.deepEqual(catalog.conversations.map(c => c.session_id), [healthySessionId]);
+  assert.deepEqual(catalog.warnings, ['Some Claude inboxes could not be verified.']);
+
   // Doctor mode (firstOnly: true) still discovers the healthy sibling even though the denied PID is scanned first.
   const doctorScan = await verifiedClaudeSessions({ registryDir, probe, firstOnly: true });
   assert.deepEqual(doctorScan.sessions.map(s => s.sessionId), [healthySessionId]);
@@ -348,9 +377,10 @@ test('C5-P1#1: per-PID access denial (E:A) maps to access_denied, never host-wid
   assert.equal(resolved.sessionId, healthySessionId);
 });
 
-test('a helper that never becomes ready is replaced before the next attempt', async () => {
+test('a Windows helper that never becomes ready fails its queue on the startup deadline and permits retry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let spawns = 0;
-  const helper = new testing.WindowsProcessHelper({ spawnImpl() {
+  const helper = new testing.WindowsProcessHelper({ startupMs: 100, spawnImpl() {
     const child = Object.assign(new EventEmitter(), { stdin: new EventEmitter(), stdout: new EventEmitter(), kill() {} });
     child.stdin.write = () => queueMicrotask(() => child.stdout.emit('data', 'S:123\n'));
     child.stdin.end = () => {}; child.stdout.setEncoding = () => {};
@@ -358,7 +388,12 @@ test('a helper that never becomes ready is replaced before the next attempt', as
     return child;
   } });
   try {
-    assert.deepEqual(await inquire(({ signal }) => helper.query(1, signal), { attemptMs: 30 }), { start: '123' });
+    const retry = inquire(({ signal }) => helper.query(1, signal));
+    t.mock.timers.tick(99);
+    const waiting = assert.rejects(helper.query(2), { transient: true });
+    t.mock.timers.tick(1);
+    await waiting;
+    assert.deepEqual(await retry, { start: '123' });
     assert.equal(spawns, 2);
   } finally { helper.stop(); }
 });

@@ -2394,6 +2394,7 @@ test('Antigravity caller hook dead-host self-healing emits one-shot injectSteps 
     token: 'f'.repeat(32),
     publishedAt: Date.now(),
     lsKey: computeLsKey(lsEnv.ANTIGRAVITY_LS_ADDRESS, lsEnv.ANTIGRAVITY_CSRF_TOKEN),
+    callerRoles: true,
     hosts: [],
   }));
   await runHookRaw(
@@ -3264,6 +3265,65 @@ test('Antigravity caller correlation binds exact call IDs to the recorded tool',
   assert.throws(() => lookupAntigravityCaller({ ...options, toolName: 'send' }),
     error => error.reason === 'caller_unverified');
   assert.equal(lookupAntigravityCaller({ ...options, toolName: 'bridge_doctor' }).conversationId, 'main');
+});
+
+test('Antigravity child PreToolUse denies only its exact call before main caller fallback', async t => {
+  const { stateDir } = await nativeFixture(t);
+  const env = { MULTI_AGENT_BRIDGE_STATE_DIR: stateDir, ANTIGRAVITY_CONVERSATION_ID: 'main' };
+  const now = Date.now();
+  for (const toolName of ['send', 'list_deliveries']) {
+    const id = 'child-' + toolName;
+    const result = await runHookRaw({
+      hookEventName: 'PreToolUse', conversationId: 'child', parentConversationId: 'main',
+      toolCall: { id, name: toolName, args: {} },
+    }, env, ['--event=PreToolUse'], { now });
+    assert.equal(result, '');
+    const check = (metadata, extra = {}) => resolveAntigravityCaller({
+      stateDir, env, toolName, args: {}, metadata, now: now + 1, ...extra,
+    });
+    const denied = { reason: 'access_denied', subagent: true };
+    const native = { 'antigravity.google/tool_call_id': id };
+    await assert.rejects(check(native, { antigravityClient: true }), denied);
+    await assert.rejects(check(native), denied);
+    await assert.rejects(check({ tool_call_id: id, conversation_id: 'main' }), denied);
+    assert.equal((await check({ tool_call_id: 'unrelated' })).conversationId, 'main');
+    assert.equal((await check(native, { receivedAt: now - 1 })).conversationId, 'main');
+    assert.equal((await check(native, { now: now + CALLER_TTL_MS + 1 })).conversationId, 'main');
+    assert.equal(lookupAntigravityCaller({ stateDir, now }), null);
+  }
+});
+
+test('Antigravity stale cooldown takeover preserves a concurrent fresh claim', async t => {
+  const { stateDir } = await nativeFixture(t);
+  const env = {
+    MULTI_AGENT_BRIDGE_STATE_DIR: stateDir,
+    ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:12345',
+    ANTIGRAVITY_CSRF_TOKEN: 'test',
+  };
+  const now = Date.now();
+  const dir = path.join(stateDir, 'antigravity-callers');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const key = computeLsKey(env.ANTIGRAVITY_LS_ADDRESS, env.ANTIGRAVITY_CSRF_TOKEN);
+  const marker = path.join(dir, 'autostart-' + key + '.lock');
+  fs.writeFileSync(marker, String(now - 31_000));
+  const read = fs.readFileSync;
+  let replaced = false;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    const value = read(file, ...args);
+    if (file === marker && !replaced) {
+      replaced = true;
+      fs.unlinkSync(marker);
+      fs.writeFileSync(marker, String(now - 1), { flag: 'wx' });
+    }
+    return value;
+  });
+  let spawned = 0;
+  await runHookRaw({ hookEventName: 'PreInvocation', conversationId: 'main' }, env, [], {
+    now, spawnImpl() { spawned++; },
+  });
+  assert.equal(replaced, true);
+  assert.equal(spawned, 0);
+  assert.equal(Number(read(marker)), now - 1);
 });
 
 test('Antigravity caller hook rejects nested turn subagents', async t => {

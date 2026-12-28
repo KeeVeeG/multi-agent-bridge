@@ -2002,6 +2002,35 @@ test('Antigravity listing preserves sibling results when the direct surface time
   await assert.rejects(listing, { name: 'AbortError' });
 });
 
+test('Antigravity stale listings exclude confirmed archived, missing and child conversations', async t => {
+  const { root } = await nativeFixture(t);
+  const dir = path.join(root, 'conversations');
+  fs.mkdirSync(dir);
+  const [archived, missing, child, pending] = Array.from({ length: 4 }, () => crypto.randomUUID());
+  const ids = [archived, missing, child, pending];
+  for (const id of ids) fs.writeFileSync(path.join(dir, id + '.db'), '');
+  const { lsAddress } = await mockConnectServer(t, ({ json }, _req, res) => {
+    const id = json.conversationId;
+    if (id === missing) return res.writeHead(404).end('{"code":"not_found"}');
+    res.end(JSON.stringify({ conversation: {
+      id, ...(id === archived ? { archived: true } : id === child ? { parentConversationId: pending } : {}),
+    } }));
+  });
+  const listState = createAntigravityListState();
+  listState.preferDiskIndexUntil = performance.now() + 60_000;
+  listState.boundConversationsDir = dir;
+  listState.lastSnapshot = { conversations: ids.map(conversation_id => ({ conversation_id })), capturedAt: performance.now() };
+  listState.timeoutBackoffCache.set(pending, {
+    checkedAt: performance.now(), mtimeMs: fs.statSync(path.join(dir, pending + '.db')).mtimeMs,
+  });
+  const result = await listAntigravityConversationsDirect({
+    env: { ANTIGRAVITY_APP_DATA_DIR: root }, lsAddress, csrfToken: 'test', listState,
+  });
+  assert.deepEqual(result.conversations.map(row => row.conversation_id), [pending]);
+  assert.deepEqual(listState.snapshotIfFresh().map(row => row.conversation_id), [pending]);
+  assert.deepEqual(result.warnings, [ANTIGRAVITY_STALE_LIST_WARNING]);
+});
+
 test('Antigravity disk listing preserves a complete snapshot when a scan is incomplete', async t => {
   const { root } = await nativeFixture(t);
   const dir = path.join(root, 'conversations');
@@ -2076,6 +2105,10 @@ test('Antigravity CLI ambiguous RPC codes override incidental diagnostics', asyn
     [{ code: 'deadline_exceeded' }, 'Warning: optional config file not found'],
     [{ error: { code: 'unavailable' } }, 'Usage: agy agentapi send-message'],
     [{}, 'rpc error: code = DeadlineExceeded desc = timeout\nUsage: agy'],
+    [{}, '{"code":"deadline_exceeded"}\nUsage: agy'],
+    [{ code: 'invalid_argument' }, '{"error":{"code":"unavailable"}}\nUsage: agy'],
+    [{ response: { sendMessage: { recipientId: 'target' } } }, 'Usage: agy'],
+    [{}, '{"response":{"sendMessage":{"recipientId":"target"}}}\nUsage: agy'],
   ]) {
     await assert.rejects(sendAntigravityMessageDirect({
       lsAddress, csrfToken: 'test', conversationId: 'target', text: 'once',

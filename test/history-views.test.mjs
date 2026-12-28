@@ -6,6 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import test from 'node:test';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
+import { startCall } from '../lib/call-time.mjs';
 import { listClaudeConversations } from '../lib/providers/claude/history.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
@@ -390,6 +391,34 @@ test('R4C08: the history projection marks a pending copy claimed only when its a
   assert.deepEqual([rows.unclaimed.notice_status, Object.hasOwn(rows.unclaimed, 'notice_claimed')], ['pending', false]);
 });
 
+test('a submitted manual receipt confirms only an exact unsettled handoff after restart', async t => {
+  const fixture = await nativeFixture(t);
+  const message = 'Accepted before exit';
+  const { direction, route } = outgoing('manual', 7);
+  const fingerprint = hash(JSON.stringify({ direction, message, route }));
+  const primary = (id, patch) => outgoing(id, 7, { manual: true, status: 'uncertain', fingerprint, message, ...patch });
+  const entries = [primary('sending', { status: 'sending', senderPid: process.pid }), primary('uncertain'),
+    primary('automatic', { manual: false }), primary('body', { message: 'Different text' }),
+    primary('fingerprint', { fingerprint: 'f'.repeat(64) }), primary('failed', { status: 'failed' })];
+  writeLedger(fixture, ownerThreadId, entries);
+  writeManual(fixture, entries.map(({ id }) => ({ manual: true, message_id: id, session_id: sessionId, fingerprint, message,
+    send_status: 'submitted', notice_status: 'failed', notice_reason: 'request_rejected', notice_attempted: true,
+    notice_retryable: true, sender_pid: process.pid, createdAt: 7, updatedAt: 8 })));
+  const page = await getBridgeConversation(args(fixture));
+  assert.equal(page.messages.length, entries.length);
+  const rows = Object.fromEntries(page.messages.map(row => [row.id, row]));
+  for (const id of ['sending', 'uncertain']) {
+    const row = rows[id];
+    assert.deepEqual([row.status, row.primary_note, row.notice_status, row.notice_retryable, row.notice_reason],
+      ['submitted', 'settlement_failed', 'failed', true, 'request_rejected']);
+  }
+  for (const id of ['automatic', 'body', 'fingerprint', 'failed']) {
+    assert.notEqual(rows[id].status, 'submitted');
+    assert.equal(rows[id].primary_note, undefined);
+    assert.notEqual(rows[id].notice_retryable, true);
+  }
+});
+
 test('missing manual primary is a body-free omission; exact text and fingerprint restore the row', async t => {
   const fixture = await nativeFixture(t);
   const fingerprint = 'a'.repeat(64);
@@ -459,6 +488,30 @@ test('history distinguishes unverifiable, invalid and unassignable history witho
   const invalid = await getBridgeConversation(args(fixture));
   assert.match(invalid.warnings.join(), /unsafe, damaged, or use an unsupported format/);
   assert.doesNotMatch(invalid.warnings.join(), /secret|changed/);
+});
+
+test('slow Claude metadata discovery yields to live providers and resumes without losing projects', async t => {
+  const fixture = await nativeFixture(t);
+  const catalog = args(fixture);
+  const projects = ['slow-a', 'slow-b'].sort((a, b) => hash(a).localeCompare(hash(b)));
+  writeTitle(fixture, projects[0], sessionId, 'First');
+  writeTitle(fixture, projects[1], otherSession, 'Next');
+  const call = startCall({ deadlineMs: 30_000 });
+  t.after(() => call.dispose());
+  const now = performance.now.bind(performance);
+  const open = fsp.opendir;
+  let spent = 0;
+  t.mock.method(performance, 'now', () => now() + spent);
+  t.mock.method(fsp, 'opendir', async (dir, ...args) => {
+    if (path.basename(dir) === projects[0]) spent = 11_000;
+    return open(dir, ...args);
+  });
+  const first = await listClaudeConversations({ ...catalog, signal: call.signal });
+  assert.deepEqual(first.conversations.map(row => row.session_id), [sessionId]);
+  assert.ok(first.next_cursor);
+  const next = await listClaudeConversations({ ...catalog, cursor: first.next_cursor });
+  assert.deepEqual(next.conversations.map(row => row.session_id), [otherSession]);
+  assert.equal(next.next_cursor, null);
 });
 
 test('native bounded discovery yields a cursor even when the first catalog window is empty', async t => {

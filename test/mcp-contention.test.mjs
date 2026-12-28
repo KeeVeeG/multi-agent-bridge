@@ -67,7 +67,7 @@ function startChild(root, env) {
 }
 
 function toolValue(reply) {
-  assert.ok(reply.result && !reply.result.isError, JSON.stringify(reply));
+  assert.ok(reply.result && !reply.result.isError, 'MCP read failed during contention');
   return reply.result.structuredContent;
 }
 
@@ -76,7 +76,6 @@ for (const ledger of ['sender', 'manual', 'host']) for (const mode of ['cancel',
     skip: process.platform !== 'win32' && 'Exercises Windows named pipes and process identity.', timeout: 20_000,
   }, async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-mcp-contention-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
     const dirs = Object.fromEntries(['state', 'registry', 'claude', 'codex', 'home', 'roaming', 'local', 'config', 'tmp']
       .map(name => [name, fs.mkdirSync(path.join(root, name), { recursive: true })]));
     const sockets = [];
@@ -90,6 +89,9 @@ for (const ledger of ['sender', 'manual', 'host']) for (const mode of ['cancel',
       socket.write(encodeFrame({ jsonrpc: '2.0', id: message.id,
         result: message.method === 'tools/list' ? { tools: [messageTool] } : { success: true, contentItems: [] } }));
     } });
+    // Close both listeners before removing a directory that a slow child
+    // could still hold. A cleanup error must not strand the test runner.
+    t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }));
 
     // A live fixture parent pins the child to the fake recipient registration and
     // suppresses unrelated host publication at initialize. Calls supply Codex metadata.
@@ -128,14 +130,15 @@ for (const ledger of ['sender', 'manual', 'host']) for (const mode of ['cancel',
     };
     const client = startChild(root, env);
     try {
+      await client.event('ready', 10_000);
       const initialized = await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {},
         clientInfo: { name: 'contention-test', version: '1' } }).response();
       assert.equal(initialized.result?.protocolVersion, '2025-06-18');
       client.notify('notifications/initialized');
       const call = (name, args = {}) => client.request('tools/call', { name, arguments: args, _meta: { 'openai/threadId': owner } });
-      const checkReads = async () => {
-        const [ping, deliveries, history] = await Promise.all([client.request('ping').response(progressMs),
-          call('list_deliveries').response(progressMs), call('panel_history', { session_id: sessionId }).response(progressMs)]);
+      const checkReads = async budget => {
+        const [ping, deliveries, history] = await Promise.all([client.request('ping').response(budget),
+          call('list_deliveries').response(budget), call('panel_history', { expected_owner_thread_id: owner, session_id: sessionId }).response(budget)]);
         assert.deepEqual(ping.result, {});
         assert.equal(toolValue(deliveries).sender_id, owner);
         assert.deepEqual(toolValue(deliveries).deliveries, []);
@@ -143,10 +146,10 @@ for (const ledger of ['sender', 'manual', 'host']) for (const mode of ['cancel',
       };
       const startedAt = performance.now();
       const send = ledger === 'manual'
-        ? call('panel_send', { session_id: sessionId, message: 'Not sent while contended.', message_id: 'contended' })
+        ? call('panel_send', { expected_owner_thread_id: owner, session_id: sessionId, message: 'Not sent while contended.', message_id: 'contended' })
         : call('send', { app: 'claude', target_id: sessionId, message: 'Not sent while contended.', message_id: 'contended' });
       await client.event('contending');
-      await checkReads();
+      await checkReads(progressMs);
       if (mode === 'cancel') {
         client.notify('notifications/cancelled', { requestId: send.id });
         const settled = await client.event('settled', progressMs);
@@ -167,7 +170,7 @@ for (const ledger of ['sender', 'manual', 'host']) for (const mode of ['cancel',
       assert.deepEqual(bytes, { claude: 0, codex: 0 });
       assert.deepEqual(fs.readFileSync(lock), held, 'the fixture owner still holds the original lock');
       fs.unlinkSync(lock);
-      await checkReads();
+      await checkReads(stepMs);
       // Drain the child and its pipe connections instead of using a quiet-period sleep.
       const drained = once(client.child, 'close', { signal: AbortSignal.timeout(stepMs) });
       client.child.stdin.end();
@@ -179,8 +182,9 @@ for (const ledger of ['sender', 'manual', 'host']) for (const mode of ['cancel',
       if (ledger === 'host') assert.ok(!fs.existsSync(hostFile), 'no delayed host publication');
       if (mode === 'cancel') assert.ok(!client.replies.has(send.id), 'no delayed cancellation reply');
     } finally {
-      client.child.kill();
-      await client.closed;
+      client.child.stdin.end();
+      const kill = setTimeout(() => client.child.kill(), stepMs);
+      try { await client.closed; } finally { clearTimeout(kill); }
     }
   });
 }

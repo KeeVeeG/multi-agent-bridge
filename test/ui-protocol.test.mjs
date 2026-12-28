@@ -45,6 +45,7 @@ test('MCP Apps resource is self-contained and only the registered UI URI can be 
   const listing = await client.rpc('resources/list', {});
   assert.equal(listing.result.resources.length, 1);
   const descriptor = listing.result.resources[0];
+  assert.equal(descriptor.uri, 'ui://bridge/thread-panel.html');
   assert.equal(descriptor.mimeType, 'text/html;profile=mcp-app');
   const resource = await client.rpc('resources/read', { uri: descriptor.uri });
   const content = resource.result.contents[0];
@@ -71,18 +72,25 @@ test('UI helper tools preserve trusted host metadata and reject widget-supplied 
   const metadata = { thread_id: 'actual-owner', threadId: 'actual-owner' };
   const target = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
   const response = await client.rpc('tools/call', { name: 'panel_history',
-    arguments: { session_id: target }, _meta: metadata });
+    arguments: { session_id: target, expected_owner_thread_id: metadata.thread_id }, _meta: metadata });
   assert.deepEqual(response.result.structuredContent.messages, []);
   assert.deepEqual(calls[0].metadata, metadata);
   for (const field of ['owner_thread_id', 'thread_id', 'threadId', 'manual']) {
     const invalid = await client.rpc('tools/call', { name: 'panel_send', _meta: metadata,
-      arguments: { session_id: target, message_id: 'one', message: 'user text', [field]: 'spoofed' } });
+      arguments: { session_id: target, expected_owner_thread_id: metadata.thread_id, message_id: 'one', message: 'user text', [field]: 'spoofed' } });
     assert.equal(invalid.result.isError, true);
   }
   assert.equal(calls.length, 1);
   for (const name of ['panel_history', 'panel_send', 'panel_retry_notice']) {
-    const args = { session_id: target, expected_owner_thread_id: metadata.thread_id,
+    assert.ok(TOOLS.find(tool => tool.name === name).inputSchema.required.includes('expected_owner_thread_id'));
+    const cached = { session_id: target,
       ...(name === 'panel_history' ? {} : { message_id: 'one' }), ...(name === 'panel_send' ? { message: 'user text' } : {}) };
+    const before = calls.length;
+    const stale = await client.rpc('tools/call', { name, arguments: cached, _meta: metadata });
+    assert.equal(stale.result.isError, true);
+    assert.match(stale.result.content[0].text, /reload the bridge panel/i);
+    assert.equal(calls.length, before);
+    const args = { ...cached, expected_owner_thread_id: metadata.thread_id };
     const guarded = await client.rpc('tools/call', { name, arguments: args, _meta: metadata });
     assert.ok(!guarded.result.isError);
     assert.deepEqual(calls.at(-1), { name, args, metadata });
@@ -107,10 +115,11 @@ test('PR02: the launcher gives the model only live sessions; archived titles and
   assert.doesNotMatch(JSON.stringify([result.content, result.structuredContent]), /Private archived plan|secret|old-1|scan-more/);
   assert.deepEqual(result.structuredContent.sessions, [live]);
   assert.deepEqual(result._meta[PANEL_CATALOG], catalog);
-  assert.equal(result._meta.ui.resourceUri, 'ui://bridge/panel-v8.html');
-  // The new URI makes hosts fetch the unified v8 panel; hosts that cached v7/v6 still read the current file.
+  assert.equal(result._meta.ui.resourceUri, 'ui://bridge/thread-panel.html');
+  // Previously issued launch results still resolve to the thread-bound panel.
   for (const uri of ['ui://bridge/panel-v8.html', 'ui://bridge/panel-v7.html', 'ui://bridge/panel-v6.html']) {
     const read = await client.rpc('resources/read', { uri });
     assert.equal(read.result.contents[0].uri, uri); assert.match(read.result.contents[0].text, /multi-agent-bridge\/catalog/);
+    assert.match(read.result.contents[0].text, /expected_owner_thread_id/);
   }
 });

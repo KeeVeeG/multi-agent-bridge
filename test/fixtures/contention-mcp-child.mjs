@@ -45,6 +45,12 @@ if (moduleUrl.protocol !== 'file:') throw new Error('The test MCP module must be
 const { runMcpServer } = await import(moduleUrl);
 const { executeBridgeTool } = await import(new URL('../lib/bridge-service.mjs', moduleUrl));
 const { remainingMs } = await import(new URL('../lib/call-time.mjs', moduleUrl));
+// Start measuring the contended operation only once the real executor and
+// the fixture identity helper have both completed their cold startup.
+const { readProcessStart } = await import(new URL('../lib/providers/claude/process.mjs', moduleUrl));
+const identity = await readProcessStart(process.pid);
+if (identity.start !== process.env.FIXTURE_PROCESS_START) throw new Error('Fixture identity helper failed');
+process.send({ event: 'ready' });
 const deadlineMs = process.env.FIXTURE_DEADLINE_MS ? Number(process.env.FIXTURE_DEADLINE_MS) : undefined;
 await runMcpServer({ deadlineMs, async executor(name, args, context) {
   try {

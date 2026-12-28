@@ -61,7 +61,7 @@ async function codexToClaude(t, { inbox: inboxOptions } = {}) {
   };
   probe.calls = 0;
   const owner = `send-path-owner-${randomUUID()}`;
-  const context = { env: { CODEX_APP_TOOLS_PIPE_PATH: codex.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
+  const context = { platform: 'win32', env: { CODEX_APP_TOOLS_PIPE_PATH: codex.pipePath, MULTI_AGENT_BRIDGE_DAEMON: 'off' },
     metadata: { 'openai/threadId': owner }, stateDir: fixture.stateDir, registryDir, processProbe: probe };
   const send = (args, extra = {}) => executeBridgeTool('send',
     { app: 'claude', target_id: record.sessionId, message: 'Send-path fixture text', ...args }, { ...context, ...extra });
@@ -343,6 +343,27 @@ test('doctor reports a started but unverified process read just before the inbox
   const report = await executeBridgeTool('bridge_doctor', {}, setup.context);
   assertInboxUnverified(report, 'Could not verify the registered Claude Code conversation in time. Retry the same call.', setup);
   assert.equal(setup.probe.calls, 1);
+});
+
+test('macOS panel preserves peer delivery without guessing the owner host from an SSH alias', nativeOnly, async t => {
+  const s = await codexToClaude(t);
+  let launches = 0;
+  for (const [alias, reason] of [['', 'setup_incomplete'], ['fixture', 'route_unverified']]) {
+    const context = { ...s.context, platform: 'darwin', sshSpawn() { launches++; throw new Error('unexpected SSH'); },
+      env: { ...s.context.env, MULTI_AGENT_BRIDGE_SSH_HOST: alias } };
+    const args = { session_id: s.record.sessionId, message: 'fixture', message_id: 'panel-' + reason };
+    for (const expected of ['submitted', 'already_submitted']) {
+      const result = await executeBridgeTool('panel_send', args, context);
+      assert.equal(result.outcome.reason, expected);
+      assert.equal(result.delivery.status, 'submitted');
+      assert.equal(result.notice_status, 'failed');
+      assert.equal(result.notice_outcome.reason, reason);
+      assert.equal(result.notice_retryable, false);
+    }
+  }
+  assert.equal(launches, 0);
+  assert.equal(s.notices.length, 0);
+  assert.equal(s.userFrames().length, 2);
 });
 
 test('a panel shadow failure after both acceptances preserves both transport outcomes', nativeOnly, async t => {

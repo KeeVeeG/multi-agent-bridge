@@ -130,9 +130,10 @@ export async function listPanelCatalog({ config, exchange, cursor, signal }) {
     Boolean(readEnv(config.env, 'MULTI_AGENT_BRIDGE_OPENCODE_URL', platform)) ||
     Boolean(readEnv(config.env, 'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE', platform));
 
+  let discovery;
   if (!shouldQueryLive) {
-    const discovered = await discoverOpenCodeRegistrationsAsync({ env: config.env, platform, fallbackToOsHome, signal });
-    shouldQueryLive = hasLiveOrDamagedRegistration(discovered);
+    discovery = await discoverOpenCodeRegistrationsAsync({ env: config.env, platform, fallbackToOsHome, signal });
+    shouldQueryLive = hasLiveOrDamagedRegistration(discovery);
   }
 
   let nextCursor = null;
@@ -141,6 +142,7 @@ export async function listPanelCatalog({ config, exchange, cursor, signal }) {
     try {
       const res = await listOpenCodeSessions({
         env: config.env,
+        discovery,
         limit: maxListLimit,
         cursor,
         signal: sub.signal,

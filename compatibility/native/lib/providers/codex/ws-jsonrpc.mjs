@@ -51,9 +51,23 @@ export function readFrameLength(buffer, tooLarge) {
   return { length: Number(wide), offset: 10 };
 }
 
+/** One scratch buffer per stream. Copy any fragments retained across appends. */
+export class FrameBuffer {
+  #storage = Buffer.alloc(0);
+
+  append(pending, chunk) {
+    if (!pending.length) return chunk;
+    const size = pending.length + chunk.length;
+    if (this.#storage.length < size) this.#storage = Buffer.allocUnsafe(Math.max(size, this.#storage.length * 2, 1024));
+    if (pending.buffer !== this.#storage.buffer || pending.byteOffset !== this.#storage.byteOffset) pending.copy(this.#storage);
+    chunk.copy(this.#storage, pending.length);
+    return this.#storage.subarray(0, size);
+  }
+}
+
 export class FrameDecoder {
   #buffer = Buffer.alloc(0);
-  #storage = Buffer.alloc(0);
+  #frames = new FrameBuffer();
   #clientFrames;
   #upgraded;
   #parts = [];
@@ -82,18 +96,10 @@ export class FrameDecoder {
   }
 
   #decode(chunk, events) {
-    // A large frame may arrive a byte at a time. Grow geometrically and copy the
-    // pending prefix only when necessary, never concatenate it for every read.
-    if (!this.#buffer.length) this.#buffer = chunk;
-    else {
-      const pending = this.#buffer, size = pending.length + chunk.length;
-      if (this.#storage.length < size) this.#storage = Buffer.allocUnsafe(Math.max(size, this.#storage.length * 2, 1024));
-      if (pending.buffer !== this.#storage.buffer || pending.byteOffset !== this.#storage.byteOffset) pending.copy(this.#storage);
-      chunk.copy(this.#storage, pending.length);
-      this.#buffer = this.#storage.subarray(0, size);
-    }
+    const previous = this.#buffer.length;
+    this.#buffer = this.#frames.append(this.#buffer, chunk);
     if (!this.#upgraded) {
-      const end = this.#buffer.indexOf('\r\n\r\n');
+      const end = this.#buffer.indexOf('\r\n\r\n', Math.max(0, previous - 3));
       if (end < 0) {
         if (this.#buffer.length > 16384) throw new Error('Codex daemon upgrade response is too large.');
         return;

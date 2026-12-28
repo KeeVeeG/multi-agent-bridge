@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
+import { performance } from 'node:perf_hooks';
 import { PassThrough } from 'node:stream';
 import { CallDeadlineError } from '../lib/call-time.mjs';
 import { sendToCodex, listCodexChats } from '../lib/providers/codex/desktop.mjs';
@@ -109,6 +110,30 @@ test('SSH accepts fragmented JSON frames interleaved with ping frames', async ()
   const fixture = sshFixture({ fragmented: true });
   assert.equal((await sendToCodex(options(fixture))).turnId, 'accepted-turn');
   assert.deepEqual(fixture.pongs, ['ping', 'ping', 'ping']);
+});
+
+test('SSH reassembles split frames with linear copying and stable fragments across pings', async t => {
+  const size = 96 * 1024;
+  const fixture = sshFixture({ fragmented: true, thread: { preview: 'a'.repeat(size) } });
+  const spawnImpl = (...args) => {
+    const child = fixture.spawnImpl(...args);
+    const write = child.stdout.write.bind(child.stdout);
+    child.stdout.write = bytes => {
+      write(bytes.subarray(0, 1));
+      for (let i = 1; i < bytes.length; i += 257) write(bytes.subarray(i, i + 257));
+      return true;
+    };
+    return child;
+  };
+  let copied = 0;
+  const concat = Buffer.concat;
+  t.mock.method(Buffer, 'concat', (...args) => {
+    const result = concat(...args);
+    copied += result.length;
+    return result;
+  });
+  assert.equal((await sendToCodex({ ...options(fixture), spawnImpl, timeoutMs: 30000 })).turnId, 'accepted-turn');
+  assert.ok(copied < size * 8, `concatenated ${copied} bytes`);
 });
 
 test('SSH keeps the accepted turn when a close or invalid frame follows in the same read', async t => {
@@ -243,6 +268,36 @@ test('SSH cancellation after turn transmission is uncertain and is not resent', 
     return assertUnknown(error);
   });
   assert.equal(fixture.requests.filter(r => r.method === 'turn/start').length, 1);
+});
+
+test('SSH enforces the connection deadline even before its timer runs', async t => {
+  let now = 0, expireDuringEncode = false;
+  t.mock.method(performance, 'now', () => now);
+  const stringify = JSON.stringify;
+  t.mock.method(JSON, 'stringify', (value, ...args) => {
+    if (expireDuringEncode && value?.method === 'turn/start') now += 1000;
+    return stringify(value, ...args);
+  });
+  const expired = error => error.reason === 'route_unverified' && !error.deliveryUnknown;
+  const read = sshFixture({ thread: { get preview() { now += 1000; return ''; } } });
+  await assert.rejects(sendToCodex(options(read)), expired);
+  assert.equal(read.requests.at(-1).method, 'thread/read');
+  assert.ok(read.children[0].stdin.destroyed);
+
+  expireDuringEncode = true;
+  const encoding = sshFixture();
+  await assert.rejects(sendToCodex(options(encoding)), expired);
+  assert.equal(encoding.requests.at(-1).method, 'thread/read');
+  expireDuringEncode = false;
+
+  const onTurn = () => { now += 1000; };
+  const refusal = sshFixture({ onTurn, rpcError: { code: -32603,
+    message: 'failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Review }' } });
+  await assert.rejects(sendToCodex(options(refusal)), expired);
+  assert.equal(refusal.requests.at(-1).method, 'turn/start');
+  const accepted = sshFixture({ onTurn });
+  assert.equal((await sendToCodex(options(accepted))).turnId, 'accepted-turn');
+  assert.equal(accepted.acceptedTurns.length, 1);
 });
 
 test('SSH times out a silent handshake and cleans up its subprocess', async () => {

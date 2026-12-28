@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { getBridgeConversation } from '../lib/bridge-history.mjs';
 import { manualLedgerPaths, updateManualEntry } from '../lib/manual-ledger.mjs';
 import { readManualPage, readManualRecords } from '../lib/manual-service.mjs';
+import { createSession, recordMessage, finishMessage } from '../lib/store.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -211,6 +213,56 @@ test('ST02: a damaged detached manual body blocks only its interval; repair resu
   }
 });
 
+test('a continuation waits for its unread manual row or the restored primary on the same route', async t => {
+  const f = await setup(t);
+  const session = createSession({ stateDir: f.paths.state, threadId: f.paths.threadId, cwd: f.paths.state });
+  const route = { from: { kind: 'codex', id: f.paths.threadId }, to: { kind: 'claude', id: f.sessionId } };
+  for (const id of ['a', 'b', 'c']) {
+    recordMessage(session, { id, message: id, direction: 'to_claude', route, manual: true });
+    finishMessage(session, id, { route, status: 'submitted' });
+  }
+  const primary = JSON.parse(fs.readFileSync(session.stateFile));
+  const missing = { ...primary, messages: { ...primary.messages } };
+  for (const [key, record] of Object.entries(primary.messages)) {
+    record.createdAt = record.orderAt = { a: 1, b: 2, c: 3 }[record.id];
+    if (record.id === 'b') delete missing.messages[key];
+  }
+  const shadow = { ...f.row('b', 'b'), createdAt: 2, orderAt: 2 };
+  for (const historyOrder of [undefined, 'commit']) {
+    fs.writeFileSync(session.stateFile, asJson(missing));
+    f.records[keyFor(shadow)] = shadow;
+    fs.writeFileSync(f.paths.file, asJson(f.ledger));
+    const first = await f.conversation({ limit: 1, historyOrder });
+    assert.deepEqual(first.messages.map(r => r.id), ['c']);
+    fs.unlinkSync(f.paths.file);
+    const cursor = first.next_cursor;
+    const gap = await f.conversation({ cursor });
+    assert.deepEqual([gap.messages, gap.incomplete, gap.has_more, gap.next_cursor], [[], true, true, cursor]);
+    assert.ok(gap.warnings.length);
+    fs.writeFileSync(session.stateFile, asJson(primary));
+    assert.deepEqual((await f.conversation({ cursor })).messages.map(r => r.id), ['a', 'b']);
+  }
+});
+
+test('commit pages ignore negative order clocks on primary and manual-only rows', async t => {
+  const f = await setup(t);
+  const session = createSession({ stateDir: f.paths.state, threadId: f.paths.threadId, cwd: f.paths.state });
+  const route = { from: { kind: 'codex', id: f.paths.threadId }, to: { kind: 'claude', id: f.sessionId } };
+  recordMessage(session, { id: 'primary', message: 'one', direction: 'to_claude', route }, { order: -1 });
+  for (const [id, at] of [['oldest', 1], ['middle', 2]]) {
+    const row = { ...f.row(id), createdAt: at, orderAt: -2 };
+    f.records[keyFor(row)] = row;
+  }
+  fs.writeFileSync(f.paths.file, asJson(f.ledger));
+  let cursor;
+  for (const id of ['primary', 'middle', 'oldest']) {
+    const page = await f.conversation({ limit: 1, historyOrder: 'commit', cursor });
+    assert.deepEqual(page.messages.map(r => r.id), [id]);
+    cursor = page.next_cursor;
+  }
+  assert.equal(cursor, null);
+});
+
 test('Windows detached body retries yield, respect cancellation and share one budget across a history page',
   { skip: process.platform !== 'win32' }, async t => {
     const f = await setup(t), first = f.row('first'), file = f.body(keyFor(first));
@@ -246,6 +298,44 @@ test('Windows detached body retries yield, respect cancellation and share one bu
     attempts = 0; transient = true; denied.clear();
     assert.equal((await page())[0].message, first.message);
     assert.deepEqual([attempts, blocking], [2, 0]);
+  });
+
+test('Windows selected overflow metadata and embedded text retry asynchronously within one page budget',
+  { skip: process.platform !== 'win32' }, async t => {
+    const f = await setup(t), record = f.row('embedded'), file = f.overflow(keyFor(record));
+    const saved = { schemaVersion: 1, owner_thread_id: f.paths.threadId, record };
+    fs.writeFileSync(file, asJson(saved));
+    const open = fs.openSync, stat = fs.lstatSync, cancel = new AbortController();
+    const busy = () => Object.assign(new Error('Busy'), { code: 'EBUSY' });
+    let opens = 0, embedded = false, checks = 0, blocking = 0, elapsed = 0;
+    t.mock.method(Atomics, 'wait', () => { blocking++; throw new Error('Synchronous sharing wait'); });
+    t.mock.method(fs, 'openSync', (target, ...args) => {
+      if (target === file && ++opens <= 2) {
+        if (opens === 1) queueMicrotask(() => cancel.abort());
+        throw busy();
+      }
+      return open(target, ...args);
+    });
+    t.mock.method(fs, 'lstatSync', (target, ...args) => {
+      if (target === file && embedded && ++checks <= (elapsed ? 2 : 1)) throw busy();
+      return stat(target, ...args);
+    });
+    const page = signal => readManualPage({ stateDir: f.paths.state, threadId: f.paths.threadId,
+      sessionId: f.sessionId, signal, includeMessage: () => { embedded = true; return true; } });
+    await assert.rejects(page(cancel.signal), { code: 'ABORT_ERR' });
+    assert.deepEqual([opens, checks, blocking], [1, 0, 0]);
+    assert.equal((await page())[0].message, record.message);
+    assert.deepEqual([opens, checks, blocking], [3, 2, 0]);
+
+    // Exhaust the metadata retry window before the embedded text is probed.
+    replace(file, saved);
+    opens = 1; checks = 0; embedded = false;
+    t.mock.method(performance, 'now', () => {
+      if (embedded) elapsed = 1001;
+      return elapsed;
+    });
+    await assert.rejects(page(), { code: 'EBUSY' });
+    assert.deepEqual([opens, checks, blocking], [3, 2, 0]);
   });
 
 test('Windows sharing retries cover the first ledger probe and cancellable overflow index reads',

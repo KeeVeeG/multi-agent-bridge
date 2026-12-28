@@ -82,7 +82,7 @@ test('MCP catalogs, resources, and tools progress while sends retain order', asy
   client.write(send('first'));
   await started.promise;
   client.write(send('second'), send('third'), request('ping', 'ping'), request('tools', 'tools/list'),
-    request('resources', 'resources/list'), request('read', 'resources/read', { uri: 'ui://bridge/panel-v8.html' }),
+    request('resources', 'resources/list'), request('read', 'resources/read', { uri: 'ui://bridge/thread-panel.html' }),
     tool('read-only', 'list_deliveries'));
   assert.deepEqual((await client.response('ping')).result, {});
   const [tools, resources, read, readOnly] = await Promise.all(['tools', 'resources', 'read', 'read-only'].map(client.response));
@@ -203,6 +203,74 @@ test('concurrent completions do not inflate the writable backlog when stdout is 
   assert.equal(client.output.writableLength, pendingWrite, 'only the blocked write is in the stream buffer');
   client.release();
   await Promise.all(['stalled', 'one', 'two'].map(client.response));
+});
+
+test('MCP reserves message rows until drain and cancels queued reads before dispatch', async t => {
+  let started = 0, serialized = 0;
+  const client = server(t, () => {
+    started++;
+    // Count conversion to MCP text, without allocating 100 full messages per page.
+    return { toJSON(key) { if (!key) serialized++; return { deliveries: [] }; } };
+  });
+  await client.initialize();
+  client.stall();
+  client.write(...Array.from({ length: 64 }, (_, id) => tool(id, 'list_deliveries', { limit: 100 })));
+  await turn();
+  assert.ok(client.output.writableLength > 0);
+  assert.deepEqual([started, serialized], [2, 2]);
+  client.write(notification('notifications/cancelled', { requestId: 2 }));
+  await turn();
+  client.release();
+  await client.response(63);
+  assert.equal(started, 63);
+  assert.equal(serialized, 63);
+  assert.ok(!client.replies.some(reply => reply.id === 2));
+  assert.ok(client.replies.slice(1).every(reply => reply.result?.structuredContent?.deliveries.length === 0));
+});
+
+test('MCP message row pressure leaves control and mutations independent and preserves small batches', async t => {
+  const held = deferred(), calls = [];
+  t.after(() => held.resolve());
+  const client = server(t, async (name, args) => {
+    calls.push(args.message ?? args.limit);
+    if (args.limit === 100) await held.promise;
+    return {};
+  });
+  await client.initialize('2025-03-26');
+  const page = id => tool(id, 'list_deliveries', { limit: 100 });
+  client.write(page(1), page(2), page(3), send('once'), notification('notifications/cancelled', { requestId: 3 }),
+    request('ready', 'ping'));
+  await client.response('ready');
+  await client.response('once');
+  assert.deepEqual(calls, [100, 100, 'once']);
+  held.resolve();
+  await Promise.all([client.response(1), client.response(2)]);
+  client.write([page(4), page(5), page(6), send('skip')]);
+  const busy = await client.waitFor(() => client.replies.find(Array.isArray));
+  assert.ok(busy.length === 4 && busy.every(reply => reply.error?.data?.outcome?.reason === 'server_busy'));
+  client.write(Array.from({ length: 64 }, (_, id) => tool(id, 'list_deliveries', { limit: 1 })));
+  const replies = await client.waitFor(() => client.replies.filter(Array.isArray)[1]);
+  assert.equal(replies.length, 64);
+  assert.deepEqual(calls, [100, 100, 'once', ...Array(64).fill(1)]);
+  assert.ok(!client.replies.some(reply => reply.id === 3));
+});
+
+test('MCP history and deliveries share row capacity and queued reads retain the receipt deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const held = deferred(), calls = [];
+  t.after(() => held.resolve());
+  const client = server(t, async name => { calls.push(name); await held.promise; return {}; });
+  await client.initialize();
+  client.write(tool('history', 'panel_history', { expected_owner_thread_id: 'owner', session_id: 'peer' }),
+    tool('full', 'list_deliveries', { limit: 100 }), tool('expired', 'list_deliveries'), request('ready', 'ping'));
+  await client.response('ready');
+  t.mock.timers.tick(55_000);
+  await turn();
+  const expired = client.replies.find(reply => reply.id === 'expired');
+  assert.deepEqual(expired?.result?._meta?.['multi-agent-bridge/outcome'], { outcome: outcome('deadline') });
+  held.resolve();
+  await Promise.all([client.response('history'), client.response('full')]);
+  assert.deepEqual(calls, ['panel_history', 'list_deliveries']);
 });
 
 test('MCP validates params before method dispatch, including control messages', async t => {

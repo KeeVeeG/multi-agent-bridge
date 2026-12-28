@@ -206,7 +206,7 @@
     }),
   });
   const state = { chats: new Map(), providers: new Map([['claude', LEGACY_CLAUDE_PROVIDER]]), defaultApp: 'claude', providerFilter: 'all',
-    catalogCursor: null, pendingCursorApps: null, catalogWarnings: [], catalogSignature: '', catalogLoading: false,
+    catalogCursor: null, pendingCursorApps: null, catalogWarnings: [], catalogSignature: '', catalogLoading: false, ownerCopy: true,
     selected: null, tab: 'contacted', query: '', owner: null, ready: false, ownerChanged: false, stopped: false, connectionError: '',
     drafts: new Map(), revisions: new Map(), histories: new Map(), sends: new Map(), refusals: new Map(), outbox: new Map(),
     contacted: new Set(), noticeRetries: new Set(), refreshing: false, refreshQueued: false };
@@ -215,6 +215,7 @@
   let hostOrigin = null;
   let initializeId = null;
   let initialLoad = false;
+  let catalogGeneration = 0;
   let initialPanelResult = null;
   let poll = null;
   // The Enter action Codex applies, taken only from the host (K03: config.toml can differ from it).
@@ -431,7 +432,13 @@
       // Another launcher can arrive while the first one is still loading catalog pages.
       acceptLauncher(result.data);
       if (!initialLoad && !initialPanelResult) receiveInitialPanel(result);
-      else if (initialLoad) applyCatalog([catalogOf(result)], null, 'poll');
+      else if (initialLoad) {
+        catalogGeneration++;
+        const loading = state.catalogLoading;
+        state.catalogLoading = false;
+        applyCatalog([catalogOf(result)], null, 'poll');
+        if (loading) renderChats();
+      }
     } catch (error) { showConnectionError(error.message); }
   }
   function stopPanel() {
@@ -481,6 +488,10 @@
         if (state.providerFilter !== 'all' && !state.providers.has(state.providerFilter)) state.providerFilter = 'all';
       }
     }
+    if (full?.owner_copy_available === false) {
+      state.ownerCopy = false;
+      $('copy-disclosure').textContent = 'Only the selected conversation receives this message. The Codex host cannot be verified for a copy.';
+    }
     const order = full?.history_order === 'commit' ? 'commit' : undefined;
     if (order !== state.historyOrder) {
       state.historyOrder = order;
@@ -511,6 +522,8 @@
     };
   }
   const ownerChangedMessage = 'The Codex context changed. Copy any drafts you need, then reopen in the original chat.';
+  const restoredKeys = new Set();
+  const storedChatKey = id => id.includes('\0') ? id : chatKey(state.defaultApp, id);
   function freezeOwner() {
     if (!state.ownerChanged) saveFrozenDrafts();
     state.ownerChanged = true; state.ready = false; renderChats(); renderComposer(); renderAlert(); if (state.selected) renderTimeline({ preserve: true });
@@ -529,20 +542,40 @@
         const key = draftKey(), saved = JSON.parse(window.sessionStorage.getItem(key));
         if (Array.isArray(saved?.drafts)) for (const [id, text] of saved.drafts) {
           if (typeof id === 'string' && typeof text === 'string') {
-            state.drafts.set(id.includes('\0') ? id : chatKey(state.defaultApp, id), text);
+            state.drafts.set(storedChatKey(id), text);
           }
         }
         if (Array.isArray(saved?.pending)) for (const [id, p] of saved.pending) {
           if (typeof id === 'string' && typeof p?.message === 'string' && typeof p.id === 'string') {
             // Never recreate permission to send from browser storage. A pending send returns in inspection mode.
-            state.sends.set(id.includes('\0') ? id : chatKey(state.defaultApp, id), { ...p, phase: 'unknown', revision: 0 });
+            state.sends.set(storedChatKey(id), { ...p, phase: 'unknown', revision: 0 });
           }
         }
-        window.sessionStorage.removeItem(key);
+        // Keep a read-only destination even if discovery no longer lists this peer.
+        for (const id of [...state.drafts.keys(), ...state.sends.keys()]) {
+          const [app, session_id] = id.split('\0');
+          if (!APP_ID.test(app) || !session_id || id !== chatKey(app, session_id)) continue;
+          restoredKeys.add(id);
+          state.chats.set(id, normalizeChat({ app, session_id, title: `Draft · ${session_id}`, live: false }));
+        }
       } catch { /* isolated frames can deny tab storage */ }
     }
   }
   const draftKey = () => 'bridge:frozen-drafts:' + state.owner;
+  function consumeRestored(key, pending = state.sends.get(key)) {
+    if (!restoredKeys.has(key)) return;
+    try {
+      const storeKey = draftKey(), saved = JSON.parse(window.sessionStorage.getItem(storeKey));
+      if (!saved) return;
+      // Only consume the selected entry. A second panel may already have saved newer text.
+      const text = state.drafts.get(key);
+      saved.drafts = (saved.drafts ?? []).filter(([id, value]) => storedChatKey(id) !== key || value !== text);
+      saved.pending = (saved.pending ?? []).filter(([id, p]) => storedChatKey(id) !== key || p.id !== pending?.id || p.message !== pending?.message);
+      if (saved.drafts.length || saved.pending.length) window.sessionStorage.setItem(storeKey, JSON.stringify(saved));
+      else window.sessionStorage.removeItem(storeKey);
+      restoredKeys.delete(key);
+    } catch { /* leave unconsumed entries available on reopen */ }
+  }
   function saveFrozenDrafts() {
     try { window.sessionStorage.setItem(draftKey(), JSON.stringify({ drafts: [...state.drafts].filter(([, text]) => text), pending: [...state.sends].filter(([, p]) => p.phase !== 'failed') })); } catch { /* leave read-only text selectable */ }
   }
@@ -597,36 +630,56 @@
     renderChats(); renderConversation({ timeline: false });
     if (liveChanged) renderTimeline({ preserve: true });
   }
-  async function catalogPages(cursor) {
+  async function catalogPages(cursor, generation) {
     const pages = [];
     while (cursor && pages.length < CATALOG_PAGES) {
-      const result = await callTool('bridge_panel', { cursor }); acceptLauncher(result.data);
+      const result = await callTool('bridge_panel', { cursor });
+      // Check before catalogOf changes provider descriptors and history ordering.
+      if (generation !== catalogGeneration || state.stopped || state.ownerChanged) return;
+      acceptLauncher(result.data);
       const page = catalogOf(result); pages.push(page); cursor = page.cursor;
     }
     return { pages, cursor };
   }
-  async function loadCatalog({ quiet = false, initial = null } = {}) {
-    const first = initial ?? await callTool('bridge_panel', {});
-    acceptLauncher(first.data);
-    const page = catalogOf(first);
-    if (quiet) return applyCatalog([page], null, 'poll');
-    const more = await catalogPages(page.cursor);
-    applyCatalog([page, ...more.pages], more.cursor, 'replace');
-    if (!state.selected && typeof first.data.selected_session_id === 'string') {
-      const selApp = typeof first.data.selected_app === 'string' && APP_ID.test(first.data.selected_app) ? first.data.selected_app : state.defaultApp;
-      const selKey = chatKey(selApp, first.data.selected_session_id);
-      if (state.chats.has(selKey)) select(selKey);
+  async function loadCatalog({ quiet = false, initial = null, append = false } = {}) {
+    if (quiet && state.catalogLoading) return;
+    if (append && (!state.catalogCursor || state.catalogLoading || !state.ready || state.stopped || state.ownerChanged)) return;
+    const generation = ++catalogGeneration;
+    state.catalogLoading = true;
+    if (append) renderChats();
+    else $('catalog-more').disabled = true;
+    try {
+      if (append) {
+        const more = await catalogPages(state.catalogCursor, generation);
+        if (more && generation === catalogGeneration) applyCatalog(more.pages, more.cursor, 'append');
+        return;
+      }
+      const first = initial ?? await callTool('bridge_panel', {});
+      if (generation !== catalogGeneration || state.stopped || state.ownerChanged) return;
+      acceptLauncher(first.data);
+      const page = catalogOf(first);
+      if (quiet) return applyCatalog([page], null, 'poll');
+      const more = await catalogPages(page.cursor, generation);
+      if (!more || generation !== catalogGeneration) return;
+      applyCatalog([page, ...more.pages], more.cursor, 'replace');
+      if (!state.selected && typeof first.data.selected_session_id === 'string') {
+        const selApp = typeof first.data.selected_app === 'string' && APP_ID.test(first.data.selected_app) ? first.data.selected_app : state.defaultApp;
+        const selKey = chatKey(selApp, first.data.selected_session_id);
+        if (state.chats.has(selKey)) select(selKey);
+      }
+      // A 1.1 launch without its UI metadata lists only live sessions; ask once for the full list.
+      // A 1.0 server lists archived sessions in the result itself.
+      if (initial && !page.full && !demo && page.sessions.every(chat => chat?.live === true)) loadCatalog().catch(() => {});
+    } catch (error) {
+      if (generation !== catalogGeneration) return;
+      if (!append) throw error;
+      state.catalogWarnings = [error.message];
+    } finally {
+      if (generation === catalogGeneration) {
+        state.catalogLoading = false;
+        if (state.catalogCursor) renderChats();
+      }
     }
-    // A 1.1 launch without its UI metadata lists only live sessions; ask once for the full list.
-    // A 1.0 server lists archived sessions in the result itself.
-    if (initial && !page.full && !demo && page.sessions.every(chat => chat?.live === true)) loadCatalog().catch(() => {});
-  }
-  async function searchMore() {
-    if (!state.catalogCursor || state.catalogLoading || !state.ready || state.stopped || state.ownerChanged) return;
-    state.catalogLoading = true; renderChats();
-    try { const more = await catalogPages(state.catalogCursor); applyCatalog(more.pages, more.cursor, 'append'); }
-    catch (error) { state.catalogWarnings = [error.message]; }
-    finally { state.catalogLoading = false; renderChats(); }
   }
   function clientLabel(chat) {
     const p = providerFor(chat.app);
@@ -672,7 +725,7 @@
     const all = [...state.chats.values()];
     const multiProvider = state.providers.size > 1;
     const chats = all.filter(chat => {
-      if (state.tab !== 'all' && !timestamp(chat.last_contact_at) && !state.contacted.has(chat.key)) return false;
+      if (state.tab !== 'all' && !timestamp(chat.last_contact_at) && !state.contacted.has(chat.key) && !state.drafts.get(chat.key) && !state.sends.has(chat.key)) return false;
       if (state.providerFilter !== 'all' && chat.app !== state.providerFilter) return false;
       if (!query) return true;
       const p = providerFor(chat.app);
@@ -782,6 +835,7 @@
     if (!object(row) || typeof row.id !== 'string' || typeof row.message !== 'string' || ![provider.direction, 'to_codex'].includes(row.direction)) return null;
     return { id: row.id, direction: row.direction, message: row.message, created_at: row.created_at, status: ['submitted', 'failed', 'sending'].includes(row.status) ? row.status : 'uncertain',
       manual: row.manual === true, accepted_into_queue: row.accepted_into_queue === true,
+      primary_note: row.primary_note === 'settlement_failed' ? row.primary_note : undefined,
       notice_status: string(row.notice_status) || undefined, notice_claimed: row.notice_claimed === true, notice_retryable: row.notice_retryable === true,
       notice_reason: string(row.notice_reason) || undefined, notice_omitted: row.notice_omitted === true };
   }
@@ -1020,6 +1074,7 @@
     if (!pending || pending.reason === 'id_conflict' || state.sends.get(key) !== pending) return false;
     const confirmed = rows.find(row => row.direction === p.direction && row.id === pending.id && row.message === pending.message && row.status === 'submitted');
     if (confirmed) {
+      if (state.drafts.get(key) === pending.message || !state.drafts.get(key)) consumeRestored(key, pending);
       handOff(chat, pending, { ...confirmed }); return true;
     }
     const firstCheck = !pending.inspected; pending.inspected = true; return firstCheck;
@@ -1282,7 +1337,7 @@
       const empty = element('div', 'timeline-empty');
       empty.append(element('strong', '', cache.loading && !cache.loaded ? 'Loading history…' : cache.error ? 'History unavailable' : cache.incomplete ? 'History incomplete' : 'No bridge messages yet'),
         element('span', '', cache.error || cache.incomplete ? 'Retry to load it again.' : cache.loading && !cache.loaded ? 'Messages will appear here.'
-          : `Messages you write below go to this ${p.display_name} conversation, with a copy in this Codex chat. Its bridge replies appear here too.`));
+          : `Messages you write below go to this ${p.display_name} conversation${state.ownerCopy ? ', with a copy in this Codex chat' : ''}. Its bridge replies appear here too.`));
       nodes.push(empty);
     }
     pane.replaceChildren(...nodes);
@@ -1295,21 +1350,23 @@
     const chat = state.chats.get(state.selected); if (!chat) return;
     const p = providerFor(chat.app);
     const pending = state.sends.get(chat.key);
-    const showFrozen = state.ownerChanged && state.drafts.get(chat.key);
-    $('composer').hidden = !chat.live && !showFrozen; $('composer-inactive').hidden = chat.live || Boolean(showFrozen);
+    if (chat.live && state.ready && !state.ownerChanged && !state.stopped) consumeRestored(chat.key);
+    const showDraft = Boolean(state.drafts.get(chat.key));
+    $('composer').hidden = !chat.live && !showDraft; $('composer-inactive').hidden = chat.live || showDraft;
     $('inactive-title').textContent = 'Not available for sending';
     $('inactive-detail').textContent = `History is available. To send, open this conversation in ${p.display_name}, then refresh the list.`;
     const value = state.drafts.get(chat.key) || ''; const problem = draftProblem(value); const bytes = problem ? 0 : bytesOf(value);
     const msgLabel = $('message-label');
     if (msgLabel) msgLabel.textContent = `Message for the selected ${p.display_name} conversation`;
     $('message').placeholder = `Message to ${p.display_name}…`;
-    $('message').disabled = !state.ready && !state.ownerChanged; $('message').readOnly = state.ownerChanged || state.stopped;
+    $('message').disabled = !state.ready && !state.ownerChanged; $('message').readOnly = !chat.live || state.ownerChanged || state.stopped;
     resizeComposer();
     $('send').disabled = !canSend(chat, value);
     $('send-label').textContent = pending?.phase === 'sending' ? 'Sending…' : demo ? 'Add to demo' : `Send to ${p.display_name}`;
     // A10: name both destinations before the send.
     $('composer-dest').textContent = `To “${chat.title}” in ${p.display_name}`; $('composer-dest').title = chat.title;
-    $('composer-hint').textContent = problem || (pending?.phase === 'sending' ? 'Sending… You can keep editing; the text being sent is fixed.'
+    $('composer-hint').textContent = !chat.live && showDraft ? 'Read-only draft. Copy the text here or reopen the conversation and refresh.'
+      : problem || (pending?.phase === 'sending' ? 'Sending… You can keep editing; the text being sent is fixed.'
       : pending?.phase === 'unknown' ? 'Sending is paused while the handoff is unconfirmed.'
       : bytes > LIMIT * 0.9 ? `${count(bytes)} of ${count(LIMIT)} bytes · ${keyHint()}` : keyHint());
     $('composer-hint').classList.toggle('problem', Boolean(problem));
@@ -1370,7 +1427,7 @@
     $(id).addEventListener('keydown', event => { if (['ArrowLeft', 'ArrowRight'].includes(event.key)) { event.preventDefault(); state.tab = state.tab === 'all' ? 'contacted' : 'all'; renderChats(); $(state.tab === 'all' ? 'tab-all' : 'tab-contacted').focus(); } });
   }
   $('message').addEventListener('input', () => {
-    const key = state.selected; if (!key || state.ownerChanged || state.stopped) return;
+    const key = state.selected; if (!state.chats.get(key)?.live || state.ownerChanged || state.stopped) return;
     state.drafts.set(key, $('message').value); state.revisions.set(key, (state.revisions.get(key) || 0) + 1); renderComposer(); renderAlert();
   });
   $('message').addEventListener('keydown', event => {
@@ -1381,7 +1438,7 @@
   });
   $('composer').addEventListener('submit', event => { event.preventDefault(); sendMessage(); });
   $('refresh').addEventListener('click', () => refresh());
-  $('catalog-more').addEventListener('click', () => searchMore());
+  $('catalog-more').addEventListener('click', () => loadCatalog({ append: true }));
   $('focus-search').addEventListener('click', () => { state.selected = null; renderChats(); renderConversation(); $('search').focus(); });
   $('back').addEventListener('click', () => { state.selected = null; renderChats(); renderConversation(); });
   const demoNow = Date.now();

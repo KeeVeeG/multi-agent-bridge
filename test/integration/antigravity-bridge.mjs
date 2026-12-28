@@ -12,6 +12,7 @@ import { probeAntigravityHost } from '../../lib/providers/antigravity/host.mjs';
 import { readProcessStart, stopProcessProbe } from '../../lib/providers/claude/process.mjs';
 import { canonicalClaudeSocket } from '../../lib/providers/claude/sessions.mjs';
 import { encodeFrame, messageTool, mockPipe, nativeFixture } from '../native-helpers.mjs';
+import { cleanBaseEnv } from '../fixture-env.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const hostScript = path.join(repoRoot, 'scripts', 'antigravity-host.mjs');
@@ -24,25 +25,6 @@ const listThreadsTool = {
   namespace: 'codex_app',
   inputSchema: { type: 'object', properties: { limit: { type: 'integer' } } },
 };
-
-function cleanBaseEnv(overrides = {}) {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (
-      key.startsWith('MULTI_AGENT_BRIDGE_') ||
-      key.startsWith('CLAUDE_CODEX_BRIDGE_') ||
-      key.startsWith('CODEX_CLAUDE_BRIDGE_') ||
-      key.startsWith('ANTIGRAVITY_') ||
-      key.startsWith('CLAUDE_CODE_MESSAGING_') ||
-      key === 'CODEX_APP_TOOLS_PIPE_PATH' ||
-      key === 'CODEX_THREAD_ID'
-    ) {
-      delete env[key];
-    }
-  }
-  env.MULTI_AGENT_BRIDGE_DAEMON = 'off';
-  return { ...env, ...overrides };
-}
 
 function createCrossPlatformFakeBinary(dir, scriptPath) {
   fs.mkdirSync(dir, { recursive: true });
@@ -331,7 +313,7 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
 
   // 2. Real scripts/antigravity-host.mjs sidecar child process (--exit-on-stdin-close)
   const hostFile = path.join(fixture.stateDir, 'antigravity-host.json');
-  const sidecarEnv = cleanBaseEnv({
+  const sidecarEnv = cleanBaseEnv(fixture.root, {
     MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
     ANTIGRAVITY_LS_ADDRESS: ls.lsAddress,
     ANTIGRAVITY_CSRF_TOKEN: csrfToken,
@@ -371,7 +353,7 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
 
   // 3. Real scripts/mcp.mjs child process for Claude Code (ZERO ANTIGRAVITY_* env!)
   const claudeMcp = await spawnMcpClient(t, {
-    env: cleanBaseEnv({
+    env: cleanBaseEnv(fixture.root, {
       MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
       MULTI_AGENT_BRIDGE_REGISTRY_DIR: registryDir,
       CLAUDE_CODE_MESSAGING_SOCKET: claudePipe.pipePath,
@@ -457,7 +439,7 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
   const emptyRegistryDir = path.join(fixture.root, 'empty-reg-for-codex');
   fs.mkdirSync(emptyRegistryDir, { recursive: true });
   const codexMcp = await spawnMcpClient(t, {
-    env: cleanBaseEnv({
+    env: cleanBaseEnv(fixture.root, {
       MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
       MULTI_AGENT_BRIDGE_REGISTRY_DIR: emptyRegistryDir,
       CODEX_APP_TOOLS_PIPE_PATH: codexPipe.pipePath,
@@ -501,7 +483,7 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
   // 5 & 6. Real scripts/mcp.mjs child process for Antigravity (auto-starts TLS-PSK host on initialize!)
   const agMcp = await spawnMcpClient(t, {
     cwd: fakeBin.cwd,
-    env: cleanBaseEnv({
+    env: cleanBaseEnv(fixture.root, {
       MULTI_AGENT_BRIDGE_CLIENT: 'antigravity',
       MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir,
       MULTI_AGENT_BRIDGE_REGISTRY_DIR: registryDir,
@@ -526,7 +508,7 @@ test('multi-process Antigravity bridge integration across sidecar, Claude Code, 
   assert.equal(externalProbe.binaryAvailable, true);
 
   // Run real hooks/antigravity-caller.mjs child process to record active conversation
-  const hookEnv = cleanBaseEnv({ MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir });
+  const hookEnv = cleanBaseEnv(fixture.root, { MULTI_AGENT_BRIDGE_STATE_DIR: fixture.stateDir });
   const hookRes = await runHookSubprocess(
     { hookEventName: 'PreInvocation', conversationId: 'ag-caller-9', cwd: fixture.cwd },
     { env: hookEnv },

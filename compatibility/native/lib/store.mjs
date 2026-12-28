@@ -290,12 +290,20 @@ function damagedReservation() {
   return failure('The saved delivery for this ID is damaged. Do not repeat it; inspect the receiving conversation and run bridge_doctor.', 'state_unavailable',
     { outcome: outcome('state_unavailable', { delivered: 'unknown', retry: 'inspect' }) });
 }
+function readOptionalLedger(session, { load = readSession, observed = false } = {}) {
+  try { return load(session); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    if (observed) throw invalidRead();
+    return null;
+  }
+}
+
 /** Read a routed receipt without trusting an ID or route from its stored body. */
-export function routedRecord(owner, route, id, { load = readSession } = {}) {
+export function routedRecord(owner, route, id, options) {
   const key = messageKey(id, undefined, validateRoute(route));
-  let state;
-  try { state = load(ledgerAt(owner)); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
-  if (!Object.hasOwn(state.messages, key)) return null;
+  const state = readOptionalLedger(ledgerAt(owner), options);
+  if (!state || !Object.hasOwn(state.messages, key)) return null;
   const record = state.messages[key];
   if (!validRecord(key, record)) throw damagedReservation();
   return record;
@@ -337,10 +345,10 @@ export function ledgerAt({ stateDir, threadId }) {
 /** One read for a send: the sender's ledger (null before its first message) and the exact earlier
  * attempt with `id` on this route (null when the ID is unused). An interrupted send reads as uncertain.
  * Throws id_conflict when the ID belongs to other content. Writes nothing (D04). */
-export function lookupMessage({ stateDir, threadId }, { id, pairId, direction, message, route, manual = false } = {}, { load = readSession } = {}) {
+export function lookupMessage({ stateDir, threadId }, { id, pairId, direction, message, route, manual = false } = {}, options) {
   const at = ledgerAt({ stateDir, threadId });
-  let state;
-  try { state = load(at); } catch (error) { if (error.code === 'ENOENT') return { session: null, prior: null }; throw error; }
+  const state = readOptionalLedger(at, options);
+  if (!state) return { session: null, prior: null };
   const session = { ...at, threadId: state.threadId, cwd: state.cwd };
   if (id === undefined) return { session, prior: null };
   const input = messageInput({ id, pairId, direction, message, route, manual });

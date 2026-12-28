@@ -86,6 +86,17 @@ const errorResult = (text, outcome, extra = {}) => ({ isError: true, content: [{
 const delivery = (id, text, extra = {}) => ({ message_id: id, message: text, from: { app: 'codex', id: 'codex-owner' }, to: { app: 'claude', id: 'a' }, created_at: 1000, status: 'submitted', ...extra });
 const record = (id, text, extra = {}) => ({ id, message: text, direction: 'to_claude', created_at: 1000, status: 'submitted', ...extra });
 
+test('panel discloses an unavailable owner copy before a manual send', async () => {
+  const h = await live();
+  const update = launcher();
+  update._meta[CATALOG].owner_copy_available = false;
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: update });
+  await flush();
+  await h.choose('a');
+  assert.match(h.node('copy-disclosure').textContent, /Only the selected conversation/);
+  assert.doesNotMatch(h.node('timeline').textContent, /with a copy in this Codex chat/);
+});
+
 test('panel distinguishes live CLI and Desktop recipients while preserving exact selected IDs', async () => {
   const h = await live();
   const chats = panel.sessions.map(chat => ({ ...chat,
@@ -654,6 +665,40 @@ test('owner change: once the Codex context changes, sends and owner copies stay 
   assert.equal(h.requests('panel_retry_notice').length, 0); assert.equal(h.requests('panel_send').length, 0);
 });
 
+test('refresh supersedes an older catalog continuation before it can restore a closed chat or replace the cursor', async () => {
+  const h = harness();
+  const next = () => h.requests('bridge_panel').at(-1);
+  const continuations = async (rows, prefix) => {
+    for (let i = 1; i <= 5; i++) {
+      assert.equal(next().message.params.arguments.cursor, prefix + i);
+      h.result(next(), launcher(rows, { cursor: prefix + (i + 1) })); await flush();
+    }
+  };
+  h.emit({ jsonrpc: '2.0', id: h.outgoing[0].message.id, result: { protocolVersion: '2026-01-26' } }); await flush();
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { cursor: 'old1' }) }); await flush();
+  await continuations(panel.sessions, 'old'); await h.bootstrap;
+  await h.choose('a'); type(h, 'Draft');
+  h.node('catalog-more').dispatch('click'); await flush();
+  const append = next(); assert.equal(append.message.params.arguments.cursor, 'old6');
+  h.node('refresh').dispatch('click'); await flush();
+  const closed = panel.sessions.map(chat => chat.session_id === 'a' ? { ...chat, live: false } : chat);
+  h.result(next(), launcher(closed, { cursor: 'new1' })); await flush();
+  await continuations(closed, 'new');
+  h.reply(h.requests('panel_history').at(-1), { session_id: 'a', messages: [], has_more: false, next_cursor: null }); await flush();
+  assert.equal(h.node('send').disabled, true);
+  const late = launcher(panel.sessions);
+  late._meta[CATALOG].providers = [{ id: 'claude', display_name: 'Stale provider', short_name: 'Stale', direction: 'to_claude' }];
+  late._meta[CATALOG].history_order = 'commit';
+  h.result(append, late); await flush();
+  assert.equal(h.node('send').disabled, true);
+  await h.choose('b');
+  assert.doesNotMatch(h.node('composer-dest').textContent, /Stale provider/);
+  assert.equal(h.requests('panel_history').at(-1).message.params.arguments.history_order, undefined);
+  assert.equal(h.node('catalog-more').disabled, false);
+  h.node('catalog-more').dispatch('click'); await flush();
+  assert.equal(next().message.params.arguments.cursor, 'new6');
+});
+
 test('C3 handoff: the panel follows the catalog continuation, offers more archived conversations, and keeps rows a partial poll did not cover', async () => {
   const h = harness();
   const archived = page => ({ session_id: `old-${page}`, title: `Older ${page}`, cwd: 'C:/old', live: false, last_contact_at: null, last_activity_at: 100 + page });
@@ -756,6 +801,19 @@ test('C3 handoff and Q04: each owner-copy state has its own line, and only a saf
   assert.equal(h.requests('panel_send').length, 0);
 });
 
+test('a recovered handoff resolves the frozen send and offers only the refused copy retry', async () => {
+  const key = 'claude\0a', message = 'Accepted before exit', id = 'unsettled';
+  const saved = JSON.stringify({ drafts: [[key, message]], pending: [[key, { id, message, phase: 'sending' }]] });
+  const h = await live(harness('', { storage: { getItem: () => saved, removeItem() {} } }));
+  await h.choose('a', [record(id, message, { manual: true, primary_note: 'settlement_failed', notice_status: 'failed',
+    notice_reason: 'request_rejected', notice_retryable: true })]);
+  assert.equal(h.node('message').value, '');
+  assert.match(h.node('timeline').textContent, /Handed to Claude Code.*Not recorded by the bridge/);
+  timelineButton(h, 'Post the copy again').dispatch('click'); await flush();
+  assert.equal(h.requests('panel_retry_notice').at(-1).message.params.arguments.message_id, id);
+  assert.equal(h.requests('panel_send').length, 0);
+});
+
 test('C3 handoff and E01: a send result names the Claude handoff and the skipped or unrecorded owner copy separately', async () => {
   const h = await live(); await h.choose('a'); type(h, 'At capacity');
   h.node('composer').dispatch('submit'); await flush();
@@ -806,6 +864,30 @@ test('PN04/CA01/EC03: retry the refused revision under its ID, keep the edited d
   assert.deepEqual(retry.message.params.arguments, { expected_owner_thread_id: panel.owner_thread_id, session_id:'a',message:'First',message_id:id,retry_failed:true});
   h.reply(retry,{delivery:delivery(id,'First'),manual:true,notice_status:'submitted',outcome:{delivered:true,retry:'no',reason:'submitted'}}); await flush();
   assert.equal(h.node('message').value,'Different draft'); h.node('composer').dispatch('submit'); await flush(); assert.notEqual(h.requests('panel_send').at(-1).message.params.arguments.message_id,id);
+});
+
+test('a frozen draft stays readable across offline and missing catalogs until the original chat is available', async () => {
+  const values = new Map(), storage = { getItem: k => values.get(k) ?? null, setItem: (k, v) => values.set(k, v), removeItem: k => values.delete(k) };
+  const h = await live(harness('', { storage })); await h.choose('a'); type(h, 'Offline draft');
+  await h.choose('b'); type(h, 'Second draft');
+  h.emit({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: launcher(panel.sessions, { owner: 'other' }) }); await flush();
+  for (const sessions of [[{ ...panel.sessions[0], live: false }, panel.sessions[1]], []]) {
+    const restored = await live(harness('', { storage }), sessions);
+    if (sessions.length) await restored.choose('b');
+    await restored.choose('a');
+    assert.equal(restored.node('composer').hidden, false);
+    assert.equal(restored.node('message').value, 'Offline draft');
+    assert.equal(restored.node('message').readOnly, true);
+    assert.equal(restored.node('send').disabled, true);
+    restored.node('composer').dispatch('submit'); await flush();
+    assert.equal(restored.requests('panel_send').length, 0);
+    assert.equal(values.size, 1);
+  }
+  const back = await live(harness('', { storage }));
+  await back.choose('b'); assert.equal(back.node('message').value, '');
+  await back.choose('a'); assert.equal(back.node('message').value, 'Offline draft');
+  assert.equal(back.node('message').readOnly, false);
+  assert.equal(values.size, 0);
 });
 
 test('PN05: only the original owner can restore frozen drafts; the frozen view supports copying, not sending', async () => {

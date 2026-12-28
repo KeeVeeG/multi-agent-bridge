@@ -4,7 +4,6 @@
 // Fails open silently: PreToolUse emits empty stdout "" (so Antigravity never interprets
 // `{}` as an empty decision and denies the tool call), while SessionStart/PreInvocation emit `{}\n`.
 import { spawn } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +20,7 @@ import {
   hashAntigravityArgs,
   normalizeBridgeToolName,
   recordAntigravityCaller,
+  recordDeniedAntigravityCall,
 } from '../lib/providers/antigravity/caller.mjs';
 import { validateLoopbackAddress } from '../lib/providers/antigravity/client.mjs';
 import { computeLsKey, inspectAntigravityHostRegistrySync, readAntigravityHostPins } from '../lib/providers/antigravity/host.mjs';
@@ -117,6 +117,27 @@ function isAutoStartMarkerExpired(stat, parsedTs, now) {
   return mtimeAge >= AUTOSTART_COOLDOWN_MS;
 }
 
+function removeExpiredAutoStartMarker(dir, name, now) {
+  const file = path.join(dir, name);
+  const expired = () => {
+    const stat = fs.lstatSync(file);
+    return stat.isFile() && !stat.isSymbolicLink() &&
+      isAutoStartMarkerExpired(stat, readMarkerTimestamp(file, stat), now);
+  };
+  if (!expired()) return false;
+  // Both takeover and cleanup must recheck after winning exclusive access.
+  // Abandoned guards are pruned with the hook's other temporary files.
+  const guard = path.join(dir, '.tmp-' + name);
+  fs.writeFileSync(guard, '', { flag: 'wx', mode: 0o600 });
+  try {
+    if (!expired()) return false;
+    fs.unlinkSync(file);
+    return true;
+  } finally {
+    try { fs.unlinkSync(guard); } catch { /* best effort */ }
+  }
+}
+
 function claimAutoStartCooldown({ stateDir, lsKey, now }) {
   const { root, dir } = callersDirPaths(stateDir);
   try {
@@ -151,17 +172,7 @@ function claimAutoStartCooldown({ stateDir, lsKey, now }) {
   let claimed = tryCreate();
   if (claimed === null) {
     try {
-      const stat = fs.lstatSync(markerPath);
-      if (!stat.isFile() || stat.isSymbolicLink()) return false;
-      const parsedTs = readMarkerTimestamp(markerPath, stat);
-      if (!isAutoStartMarkerExpired(stat, parsedTs, now)) return false;
-      const stalePath = path.join(dir, `.tmp-autostart-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
-      try {
-        fs.renameSync(markerPath, stalePath);
-      } catch {
-        return false;
-      }
-      try { fs.unlinkSync(stalePath); } catch { /* ignore */ }
+      if (!removeExpiredAutoStartMarker(dir, markerName, now)) return false;
       claimed = tryCreate() === true;
     } catch {
       return false;
@@ -172,15 +183,7 @@ function claimAutoStartCooldown({ stateDir, lsKey, now }) {
   try {
     for (const name of fs.readdirSync(dir)) {
       if (name === markerName || !AUTOSTART_MARKER_RE.test(name)) continue;
-      const otherPath = path.join(dir, name);
-      try {
-        const stat = fs.lstatSync(otherPath);
-        if (!stat.isFile() || stat.isSymbolicLink()) continue;
-        const parsedTs = readMarkerTimestamp(otherPath, stat);
-        if (isAutoStartMarkerExpired(stat, parsedTs, now)) {
-          try { fs.unlinkSync(otherPath); } catch { /* ignore */ }
-        }
-      } catch { /* ignore concurrent unlink */ }
+      try { removeExpiredAutoStartMarker(dir, name, now); } catch { /* concurrent claim */ }
     }
   } catch { /* best-effort cleanup of expired autostart markers */ }
   return true;
@@ -235,7 +238,7 @@ function maybeAutoStartHost({ stateDir, env, spawnImpl, now = Date.now() }) {
   }
   const lsKey = computeLsKey(validLsAddress, csrfToken);
   const reg = inspectAntigravityHostRegistrySync({ stateDir });
-  if (reg.live.some(host => host.lsKey === lsKey)) return false;
+  if (reg.live.some(host => host.lsKey === lsKey && host.callerRoles)) return false;
   if (!claimAutoStartCooldown({ stateDir, lsKey, now })) return false;
   const hostScript = fileURLToPath(HOST_SCRIPT_URL);
   const spawnCwd = process.platform === 'win32'
@@ -331,7 +334,8 @@ export async function runAntigravityCallerHook({
           if (event === 'PreToolUse') isPreToolUse = true;
           const conversationId = payload.conversationId ?? payload.conversation_id;
           isSubagentPayload = isSubagentHookPayload(payload, conversationId);
-          if (!isSubagentPayload && typeof conversationId === 'string' && conversationId.trim() && ALLOWED_HOOK_EVENTS.has(event)) {
+          if (isSubagentPayload ? event === 'PreToolUse'
+            : typeof conversationId === 'string' && conversationId.trim() && ALLOWED_HOOK_EVENTS.has(event)) {
             const cwd = typeof payload.cwd === 'string' ? payload.cwd : undefined;
             const toolCall = (payload.toolCall && typeof payload.toolCall === 'object' && !Array.isArray(payload.toolCall))
               ? payload.toolCall
@@ -374,7 +378,14 @@ export async function runAntigravityCallerHook({
               }
             }
 
-            if (shouldRecord) {
+            if (shouldRecord && isSubagentPayload) {
+              if (typeof toolCallId === 'string' && toolCallId.trim()) {
+                stage = 'state_dir';
+                hookStateDir = resolveHookStateDir(env, getPinned);
+                stage = 'record_failed';
+                recordDeniedAntigravityCall({ stateDir: hookStateDir, toolCallId, now });
+              }
+            } else if (shouldRecord) {
               const parsedArgs = parseArgs(rawArgs);
               const isEmptyRawArgs = rawArgs === undefined || rawArgs === null || (typeof rawArgs === 'string' && !rawArgs.trim());
               const argsHash = event === 'PreToolUse'

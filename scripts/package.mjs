@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { isMainModule } from '../lib/entry-point.mjs';
+import { waitForSharingRetry } from '../lib/state-files.mjs';
 import { PLUGIN_NAME, PORTABLE_RUNTIME_FILES, assertGeneratedTarget, checkManifests, nativeBundleEntries, runtimePackageJson } from './manifests.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -27,9 +28,19 @@ function safeChild(parent, relative) {
   return result;
 }
 
+function withSharingRetry(operation) {
+  const until = performance.now() + 1000;
+  for (;;) {
+    try { return operation(); }
+    catch (error) { if (!waitForSharingRetry(error, until)) throw error; }
+  }
+}
+
 function put(file, data) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, data);
+  withSharingRetry(() => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, data);
+  });
 }
 
 function entriesFrom(directory, prefix = '') {
@@ -95,6 +106,46 @@ export function zipEntries(entries) {
   return Buffer.concat([...localParts, centralDirectory, end]);
 }
 
+class PackageRollbackError extends AggregateError {}
+
+// The marketplace is already staged. Finish every file before moving any live output.
+export function publishPackageOutputs(destination, staging, files) {
+  const names = [...files.map(file => file.name), 'marketplace'];
+  for (const name of names) {
+    assertGeneratedTarget(safeChild(destination, name), { directory: name === 'marketplace' });
+  }
+  for (const { name, data } of files) put(safeChild(staging, name), data);
+
+  const undo = [];
+  function move(from, to) {
+    withSharingRetry(() => fs.renameSync(from, to));
+    undo.push(() => withSharingRetry(() => fs.renameSync(to, from)));
+  }
+  try {
+    for (const name of names) {
+      const target = safeChild(destination, name);
+      if (fs.existsSync(target)) {
+        // As before, keep the old unpacked marketplace after a successful build.
+        const previous = name === 'marketplace'
+          ? safeChild(destination, `.previous-marketplace-${randomUUID()}`)
+          : safeChild(staging, `.previous-${name}`);
+        move(target, previous);
+      }
+      move(safeChild(staging, name), target);
+    }
+  } catch (error) {
+    const failures = [];
+    for (const restore of undo.reverse()) {
+      try { restore(); } catch (failure) { failures.push(failure); }
+    }
+    if (failures.length) {
+      throw new PackageRollbackError([error, ...failures],
+        'Could not restore every package output. Staging and previous marketplace backups were retained.');
+    }
+    throw error;
+  }
+}
+
 export function buildPackages({ sourceRoot = root, outputDir = path.join(root, 'dist') } = {}) {
   const source = fs.realpathSync(sourceRoot);
   const destination = path.resolve(outputDir);
@@ -105,10 +156,10 @@ export function buildPackages({ sourceRoot = root, outputDir = path.join(root, '
   assertGeneratedTarget(destination, { directory: true });
   fs.mkdirSync(destination, { recursive: true });
   const temp = safeChild(destination, `.package-${randomUUID()}`);
-  const marketplaceSource = path.join(temp, 'native-marketplace');
+  const marketplaceSource = path.join(temp, 'marketplace');
   const plugin = path.join(marketplaceSource, 'plugins', PLUGIN_NAME);
   const portable = path.join(temp, 'portable');
-  fs.mkdirSync(plugin, { recursive: true });
+  let keepStaging = false;
   try {
     for (const entry of nativeBundleEntries(bundle)) put(safeChild(plugin, entry.name), entry.data);
     for (const relative of PORTABLE_RUNTIME_FILES) {
@@ -139,25 +190,19 @@ export function buildPackages({ sourceRoot = root, outputDir = path.join(root, '
       { name: marketplaceName, data: zipEntries(entriesFrom(marketplaceSource)) },
       { name: portableName, data: zipEntries(entriesFrom(portable)) },
     ];
-    // Check every destination before replacing any artifact from a previous build.
     const marketplace = path.join(destination, 'marketplace');
-    assertGeneratedTarget(marketplace, { directory: true });
-    for (const { name } of archives) assertGeneratedTarget(path.join(destination, name));
-    assertGeneratedTarget(path.join(destination, 'SHA256SUMS'));
-    for (const archive of archives) put(path.join(destination, archive.name), archive.data);
-    put(path.join(destination, 'SHA256SUMS'), archives.map(a => `${createHash('sha256').update(a.data).digest('hex')}  ${a.name}`).join('\n') + '\n');
-    // Keep an unpacked, immediately inspectable marketplace; preserve any previous build.
-    if (fs.existsSync(marketplace)) {
-      fs.renameSync(marketplace, safeChild(destination, `.previous-marketplace-${randomUUID()}`));
-    }
-    fs.renameSync(marketplaceSource, marketplace);
+    const sums = archives.map(a => `${createHash('sha256').update(a.data).digest('hex')}  ${a.name}`).join('\n') + '\n';
+    publishPackageOutputs(destination, temp, [...archives, { name: 'SHA256SUMS', data: sums }]);
     return { version, archives: archives.map(a => path.join(destination, a.name)), marketplace,
       sha256: path.join(destination, 'SHA256SUMS'), entries: pluginEntries.length };
+  } catch (error) {
+    keepStaging = error instanceof PackageRollbackError;
+    throw error;
   } finally {
-    if (fs.existsSync(temp)) {
+    if (!keepStaging && fs.existsSync(temp)) {
       const resolved = fs.realpathSync(temp);
       if (path.dirname(resolved) !== fs.realpathSync(destination) || !path.basename(resolved).startsWith('.package-')) throw new Error('Unsafe package cleanup target');
-      fs.rmSync(resolved, { recursive: true, force: true });
+      fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
 }

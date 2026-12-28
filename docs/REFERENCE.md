@@ -93,11 +93,11 @@ Claude loads its local-path stage in place (`~/plugins/multi-agent-bridge`); the
 
 - **Environment variables:**
   - `OPENCODE_CONFIG_DIR` / `XDG_CONFIG_HOME`: config directory override (default `~/.config/opencode`).
-  - `XDG_STATE_HOME`: state directory override where `service.json` is discovered (default `~/.local/state/opencode`).
-  - `MULTI_AGENT_BRIDGE_OPENCODE_URL`: optional loopback `http://127.0.0.1:<port>` / `http://[::1]:<port>` / `http://localhost:<port>` override.
-  - `MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE`: optional explicit path to an OpenCode `service.json` registration file.
+  - `XDG_STATE_HOME` sets the base directory for `opencode/service.json` (default `~/.local/state`). Codex forwards it from its launch environment.
+  - `MULTI_AGENT_BRIDGE_OPENCODE_URL` overrides file discovery with a loopback URL such as `http://127.0.0.1:<port>`, `http://[::1]:<port>` or `http://localhost:<port>`.
+  - `MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE` selects an absolute path to OpenCode’s `service.json`, including its credentials. Clear any URL override first.
   - `MULTI_AGENT_BRIDGE_OPENCODE_USERNAME`: optional HTTP Basic Auth username override (default `opencode`).
-  - `MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD` / `OPENCODE_SERVER_PASSWORD`: optional runtime-only password for explicit URL overrides (kept strictly in process memory; **never** written by the installer to `opencode.json` or manifests).
+  - `MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD` or `OPENCODE_SERVER_PASSWORD` supplies the password for an explicit URL only when the host passes it to the MCP process at runtime. The installer never writes passwords to configuration. The Codex adapter forwards the URL but excludes both password names. For authenticated access from Codex or any host that filters these variables, clear the URL and use automatic discovery or `MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE`.
   - `MULTI_AGENT_BRIDGE_OPENCODE_BIN`: optional local absolute path to the `opencode` executable for `bridge_doctor` CLI diagnostics.
 - **Troubleshooting:**
   - `protocol_incompatible`: upgrade from OpenCode 1.x (`opencode-ai`) to OpenCode v2 (`@opencode/cli` >= 2.0) and restart OpenCode.
@@ -123,6 +123,8 @@ Set `MULTI_AGENT_BRIDGE_DAEMON=off` to disable daemon/queue routes, or set `MULT
 3. Install with `MULTI_AGENT_BRIDGE_SSH_HOST=<alias> node scripts/install.mjs` (use the same alias on updates; it appears as `host_id: "ssh:<alias>"`).
 
 On macOS without `MULTI_AGENT_BRIDGE_SSH_HOST`, Codex routes fail closed (`setup_incomplete`) with no local fallback, while Claude, Antigravity, and OpenCode work locally.
+
+On macOS, the manual panel sends to the selected peer and records the delivery, but skips the copy to the originating Codex chat. The SSH alias identifies a destination. The panel cannot verify which host owns the calling thread, even if its ID matches a thread on that host. A failed copy does not require resending the peer message.
 
 ### Receive peer messages in Claude
 

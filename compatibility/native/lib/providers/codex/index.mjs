@@ -74,9 +74,11 @@ function evictCachedCatalog(pipePath) {
   if (key) compatibleCatalogs.delete(key);
 }
 
+const desktopHandlerStalled = error => error.rpcCode === -32000 || error.code === -32000;
+
 function desktopInterrupted(error) {
-  return error.inconclusive === true || isCancelledError(error) || error.rpcCode === -32000 ||
-    ['DESKTOP_TIMEOUT', 'ATTEMPT_TIMEOUT', 'BRIDGE_DEADLINE', 'BRIDGE_OUTPUT_BUSY', -32000].includes(error.code);
+  return error.inconclusive === true || isCancelledError(error) || desktopHandlerStalled(error) ||
+    ['DESKTOP_TIMEOUT', 'ATTEMPT_TIMEOUT', 'BRIDGE_DEADLINE', 'BRIDGE_OUTPUT_BUSY'].includes(error.code);
 }
 
 function shouldEvictCatalog(error) {
@@ -379,7 +381,8 @@ async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, c
         report.gone++;
         return;
       }
-      if (error.inconclusive || error.code === 'DESKTOP_TIMEOUT' || error.code === 'ATTEMPT_TIMEOUT') {
+      // Parsing a verified app-tools error can outlast the attempt without losing the reply.
+      if (!desktopHandlerStalled(error) && (error.inconclusive || error.code === 'DESKTOP_TIMEOUT' || error.code === 'ATTEMPT_TIMEOUT')) {
         report.lastTimeout = {
           rpc: error.rpcMethod ?? rpc,
           wrote: typeof error.wrote === 'boolean' ? error.wrote : false,
@@ -501,7 +504,7 @@ async function selectDesktopHost(hosts, config, signal, { limit = 1, targetId, c
           // send prove the context again. A stalled or cut-short listing says nothing about it, and
           // dropping it there would let a doctor or discovery call block the next send.
           const waited = error.inconclusive || error.code === 'DESKTOP_TIMEOUT' || error.code === 'ATTEMPT_TIMEOUT';
-          const handlerStall = error.rpcCode === -32000 || error.code === -32000;
+          const handlerStall = desktopHandlerStalled(error);
           if (!desktopInterrupted(error) && acceptedContexts.get(pipePath) === threadId) acceptedContexts.delete(pipePath);
           if (waited || handlerStall) pipeTimedOut = true;
           if (error.code === 'ENDPOINT_GONE') {
@@ -970,7 +973,8 @@ export async function doctor(context, config, state = {}) {
     readDaemonVersions({ env: config.env, signal, timeoutMs: 2000, ...(config.daemonVersion ?? {}) }),
     // A slower Desktop build needs >10 s so Electron's internal 10 s -32000 handler timeout is
     // observed accurately instead of clipped early. Doctor always bypasses the catalog cache.
-    selectDesktopHost([current, ...hosts],
+    // A Desktop caller lists through its own pipe and context, even when another registration works.
+    selectDesktopHost(current && who ? [current] : [current, ...hosts],
       { ...config, desktop: { connectMs: 3_000, catalogMs: 11_000, listMs: 12_000, budgetMs: 15_000, ...config.desktop } },
       signal,
       { bypassCatalogCache: true }),

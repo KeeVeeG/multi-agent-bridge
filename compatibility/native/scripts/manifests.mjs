@@ -66,7 +66,7 @@ export const LEGACY_CODEX_ENV_VARS = [
   'CLAUDE_CODEX_BRIDGE_SSH_HOST', 'CODEX_CLAUDE_BRIDGE_SSH_HOST',
 ];
 export const CODEX_CONTEXT_ENV_VARS = [
-  'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_THREAD_ID', 'CODEX_HOME', 'USERPROFILE', 'HOME', 'PATH',
+  'CODEX_APP_TOOLS_PIPE_PATH', 'CODEX_THREAD_ID', 'CODEX_HOME', 'USERPROFILE', 'HOME', 'PATH', 'XDG_STATE_HOME',
   'CLAUDE_CONFIG_DIR', 'MULTI_AGENT_BRIDGE_STATE_DIR', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR',
   'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_DAEMON', 'MULTI_AGENT_BRIDGE_SSH_HOST',
   'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST',
@@ -331,12 +331,16 @@ function isLocalLaunchPath(value) {
     (/^[A-Za-z]:[\\/]/.test(value) || /^\/(?![\\/])/.test(value));
 }
 
+function launchPath(value) {
+  return value.startsWith('/') ? value : value.replace(/\\/g, '/');
+}
+
 /** Optional Antigravity sidecar definition placed in ~/.gemini/config/sidecars/multi-agent-bridge-host/sidecar.json. */
 export function antigravitySidecarConfig({ installRoot } = {}) {
   if (!isLocalLaunchPath(installRoot)) {
     throw new Error('antigravitySidecarConfig requires a local absolute installRoot path.');
   }
-  const posixInstallRoot = installRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+  const posixInstallRoot = launchPath(installRoot).replace(/\/+$/, '');
   return {
     command: 'node',
     args: [`${posixInstallRoot}/scripts/antigravity-host.mjs`],
@@ -358,10 +362,9 @@ export function opencodeMcpServerEntry({ mcpScriptPath, env } = {}) {
   }
   const pinnedEnv = { ...(env ?? {}) };
   delete pinnedEnv.MULTI_AGENT_BRIDGE_CLIENT;
-  const normalizedScriptPath = mcpScriptPath.replace(/\\/g, '/');
   return {
     type: 'local',
-    command: ['node', normalizedScriptPath],
+    command: ['node', launchPath(mcpScriptPath)],
     environment: {
       MULTI_AGENT_BRIDGE_CLIENT: 'opencode',
       ...pinnedEnv,

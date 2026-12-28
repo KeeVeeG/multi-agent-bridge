@@ -44,7 +44,9 @@ function large(file) {
     const stat = fs.lstatSync(file);
     return stat.isFile() && stat.size >= largeBytes;
   } catch (e) {
-    if (e.code === 'ENOENT' || isWindowsSharingError(e)) return false;
+    // Only an initially missing file may still be absent at lookup time.
+    if (e.code === 'ENOENT') return undefined;
+    if (isWindowsSharingError(e)) return false;
     throw e;
   }
 }
@@ -99,11 +101,15 @@ export function createSession(input, signal) {
 }
 export function routedRecord(owner, route, id, signal) {
   throwIfStopped(signal);
-  return large(store.ledgerAt(owner).stateFile) ? offThread('routedRecord', [owner, route, id], signal) : store.routedRecord(owner, route, id);
+  const offload = large(store.ledgerAt(owner).stateFile);
+  return offload ? offThread('routedRecord', [owner, route, id], signal)
+    : store.routedRecord(owner, route, id, { observed: offload !== undefined });
 }
 export function lookupMessage(owner, draft, { signal } = {}) {
-  const file = store.ledgerAt(owner).stateFile; throwIfStopped(signal);
-  return large(file) ? offThread('lookup', [owner, draft], signal) : store.lookupMessage(owner, draft);
+  throwIfStopped(signal);
+  const offload = large(store.ledgerAt(owner).stateFile);
+  return offload ? offThread('lookup', [owner, draft], signal)
+    : store.lookupMessage(owner, draft, { observed: offload !== undefined });
 }
 export function recordMessage(session, input, { signal } = {}) {
   return store.withStateLockAsync(session.dir, async () => {

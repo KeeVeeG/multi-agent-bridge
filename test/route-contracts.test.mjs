@@ -106,10 +106,14 @@ test('initialized clients verify live callers despite an inherited Claude socket
     { opencodeClient: true, metadata: { 'ai.opencode/sessionID': 'ses_child' },
       opencode: { get: async () => ({ parentID: 'ses_parent' }), list } },
   ]) {
-    const context = { stateDir, env, ...props };
-    await assert.rejects(executeBridgeTool('list_deliveries', {}, context), { reason: 'access_denied' });
-    await assert.rejects(executeBridgeTool('list_conversations',
-      { app: props.opencodeClient ? 'opencode' : 'antigravity' }, context), { reason: 'access_denied' });
+    const app = props.opencodeClient ? 'opencode' : 'antigravity';
+    for (const context of [
+      { stateDir, env, ...props },
+      { stateDir, env: { ...env, MULTI_AGENT_BRIDGE_CLIENT: app }, metadata: props.metadata, [app]: props[app] },
+    ]) {
+      await assert.rejects(executeBridgeTool('list_deliveries', {}, context), { reason: 'access_denied' });
+      await assert.rejects(executeBridgeTool('list_conversations', { app }, context), { reason: 'access_denied' });
+    }
   }
   assert.equal(lists, 0);
 });

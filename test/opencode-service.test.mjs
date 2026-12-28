@@ -240,7 +240,15 @@ test('OpenCode discovery retries vanished registrations and honors Windows filen
   }
   for (const discover of [discoverOpenCodeRegistrations, discoverOpenCodeRegistrationsAsync]) {
     let gap = true;
+    let listGap = true;
     const fsImpl = Object.create(fs);
+    fsImpl.readdirSync = (...args) => {
+      if (listGap) {
+        listGap = false;
+        throw Object.assign(new Error(), { code: 'ENOENT' });
+      }
+      return fs.readdirSync(...args);
+    };
     fsImpl.openSync = (...args) => {
       if (gap) {
         gap = false;

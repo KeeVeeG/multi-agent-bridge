@@ -43,6 +43,7 @@
         "USERPROFILE",
         "HOME",
         "PATH",
+        "XDG_STATE_HOME",
         "CLAUDE_CONFIG_DIR",
         "MULTI_AGENT_BRIDGE_STATE_DIR",
         "MULTI_AGENT_BRIDGE_REGISTRY_DIR",

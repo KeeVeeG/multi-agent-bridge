@@ -484,7 +484,18 @@ async function readServiceRegistrationFileAsync(filePath, { source = 'disk', cha
   }
 }
 
-function listStateDirEntries(stateDir, { platform = process.platform, fsImpl = fs } = {}) {
+function missingObservedDirectory() {
+  return {
+    retry: true,
+    early: {
+      configured: true,
+      registrations: [],
+      issues: [failure('OpenCode state directory disappeared while listing registrations.', 'state_unavailable')],
+    },
+  };
+}
+
+function listStateDirEntries(stateDir, { platform, fsImpl, observed = false }) {
   if (!isLocalAbsolutePath(stateDir, platform)) {
     return {
       early: {
@@ -498,7 +509,9 @@ function listStateDirEntries(stateDir, { platform = process.platform, fsImpl = f
   try {
     dirStat = fsImpl.lstatSync(stateDir, STAT_OPTIONS);
   } catch (error) {
-    if (error?.code === 'ENOENT') return { early: { configured: false, registrations: [], issues: [] } };
+    if (error?.code === 'ENOENT') {
+      return observed ? missingObservedDirectory() : { early: { configured: false, registrations: [], issues: [] } };
+    }
     return {
       early: {
         configured: true,
@@ -526,7 +539,7 @@ function listStateDirEntries(stateDir, { platform = process.platform, fsImpl = f
   try {
     names = fsImpl.readdirSync(stateDir);
   } catch (error) {
-    if (error?.code === 'ENOENT') return { early: { configured: false, registrations: [], issues: [] } };
+    if (error?.code === 'ENOENT') return missingObservedDirectory();
     return {
       early: {
         configured: true,
@@ -550,7 +563,12 @@ function listStateDirEntries(stateDir, { platform = process.platform, fsImpl = f
 }
 
 function discoverFromStateDir(stateDir, { platform = process.platform, fsImpl = fs } = {}) {
-  const { early, ordered } = listStateDirEntries(stateDir, { platform, fsImpl });
+  const until = performance.now() + SERVICE_FILE_RETRY_MS;
+  let entries = listStateDirEntries(stateDir, { platform, fsImpl });
+  while (entries.retry && waitForServiceRetry(until)) {
+    entries = listStateDirEntries(stateDir, { platform, fsImpl, observed: true });
+  }
+  const { early, ordered } = entries;
   if (early) return early;
 
   const pathMod = platform === 'win32' ? path.win32 : path.posix;
@@ -577,7 +595,12 @@ function discoverFromStateDir(stateDir, { platform = process.platform, fsImpl = 
 
 async function discoverFromStateDirAsync(stateDir, { platform = process.platform, fsImpl = fs, signal } = {}) {
   throwIfStopped(signal);
-  const { early, ordered } = listStateDirEntries(stateDir, { platform, fsImpl });
+  const until = performance.now() + SERVICE_FILE_RETRY_MS;
+  let entries = listStateDirEntries(stateDir, { platform, fsImpl });
+  while (entries.retry && await waitForServiceRetryAsync(until, signal)) {
+    entries = listStateDirEntries(stateDir, { platform, fsImpl, observed: true });
+  }
+  const { early, ordered } = entries;
   if (early) return early;
 
   const pathMod = platform === 'win32' ? path.win32 : path.posix;
@@ -926,10 +949,14 @@ export async function requestBounded(url, {
   env = process.env,
   fetchImpl = null,
   lookupImpl = dns.lookup,
+  pinnedAddress,
 } = {}) {
   throwIfStopped(signal);
   assertSafeNodeDebug(env);
   const { host, port, reqPath } = parseLoopbackRequestUrl(url);
+  if (pinnedAddress !== undefined && (host !== 'localhost' || !isStrictLoopbackIp(pinnedAddress))) {
+    throw failure('Invalid OpenCode service address.', 'route_unverified', { deliveryUnknown: false });
+  }
   const budget = Math.min(timeoutMs, remainingMs(signal));
   if (!(budget >= 1)) {
     throw signal?.aborted ? stopError(signal) : new CallDeadlineError();
@@ -962,10 +989,9 @@ export async function requestBounded(url, {
         const status = response.status;
         if (status >= 300 && status < 400) {
           await response.body?.cancel?.().catch(() => {});
-          span.annotate({ http_status: status, wrote: false, err_code: 'OPENCODE_REDIRECT', detail: 'opencode_redirect' });
+          span.annotate({ http_status: status });
           const redirectError = new Error('OpenCode HTTP redirect refused.');
           redirectError.code = 'OPENCODE_REDIRECT';
-          redirectError.deliveryUnknown = false;
           throw redirectError;
         }
         if (!shouldReadBody(status)) {
@@ -999,10 +1025,10 @@ export async function requestBounded(url, {
           throw timeoutError;
         }
         if (error?.code === 'OPENCODE_REDIRECT' || isRedirectFetchError(error)) {
-          span.annotate({ wrote: false, err_code: 'OPENCODE_REDIRECT', detail: 'opencode_redirect' });
+          span.annotate({ wrote: isMutating, err_code: 'OPENCODE_REDIRECT', detail: 'opencode_redirect' });
           const redirectError = new Error('OpenCode HTTP redirect refused.');
           redirectError.code = 'OPENCODE_REDIRECT';
-          redirectError.deliveryUnknown = false;
+          redirectError.deliveryUnknown = isMutating;
           throw redirectError;
         }
         if (error?.code === 'OPENCODE_NON_LOOPBACK') {
@@ -1028,6 +1054,8 @@ export async function requestBounded(url, {
       ? (Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8'))
       : undefined;
     const reqHeaders = { ...headers, Connection: 'close' };
+    // Keep the registered HTTP authority while connecting to the exact socket peer verified by /api/info.
+    if (pinnedAddress) reqHeaders.Host = port === 80 ? host : `${host}:${port}`;
     if (bodyBuf !== undefined && !Object.keys(reqHeaders).some(k => k.toLowerCase() === 'content-length')) {
       reqHeaders['Content-Length'] = bodyBuf.byteLength;
     }
@@ -1035,6 +1063,7 @@ export async function requestBounded(url, {
     return new Promise((resolve, reject) => {
       let settled = false;
       let connected = false;
+      let connectedAddress;
       let activeRes = null;
       let req = null;
 
@@ -1085,7 +1114,7 @@ export async function requestBounded(url, {
       try {
         req = http.request({
           agent: false,
-          host,
+          host: pinnedAddress ?? host,
           port,
           method,
           path: reqPath,
@@ -1094,6 +1123,13 @@ export async function requestBounded(url, {
         }, res => {
           connected = true;
           activeRes = res;
+          const address = res.socket?.remoteAddress ?? connectedAddress;
+          if (host === 'localhost' && (!isStrictLoopbackIp(address) || (pinnedAddress && address !== pinnedAddress))) {
+            const error = failure('OpenCode localhost connection could not be verified.', 'route_unverified', { deliveryUnknown: isMutating });
+            error.code = 'OPENCODE_NON_LOOPBACK';
+            finish(error);
+            return;
+          }
           const status = res.statusCode ?? 0;
           span.annotate({ http_status: status });
           res.on('error', err => {
@@ -1111,10 +1147,10 @@ export async function requestBounded(url, {
             return;
           }
           if (status >= 300 && status < 400) {
-            span.annotate({ wrote: false, err_code: 'OPENCODE_REDIRECT', detail: 'opencode_redirect' });
+            span.annotate({ wrote: isMutating, err_code: 'OPENCODE_REDIRECT', detail: 'opencode_redirect' });
             const redirectError = new Error('OpenCode HTTP redirect refused.');
             redirectError.code = 'OPENCODE_REDIRECT';
-            redirectError.deliveryUnknown = false;
+            redirectError.deliveryUnknown = isMutating;
             finish(redirectError);
             return;
           }
@@ -1159,7 +1195,7 @@ export async function requestBounded(url, {
                 wrote: isMutating,
                 ...(status >= 400 ? { ok: false, lvl: status >= 500 ? 'error' : 'warn', detail: 'opencode_http_error' } : {}),
               });
-              finish(null, { status, text });
+              finish(null, { status, text, ...(host === 'localhost' ? { address } : {}) });
             } catch (err) {
               span.annotate({
                 wrote: isMutating,
@@ -1182,6 +1218,7 @@ export async function requestBounded(url, {
       req.on('socket', socket => {
         const verifySocket = () => {
           if (settled) return;
+          connectedAddress = socket.remoteAddress;
           if (socket.remoteAddress && !isStrictLoopbackIp(socket.remoteAddress)) {
             span.annotate({ wrote: false, err_code: 'OPENCODE_NON_LOOPBACK', detail: 'opencode_non_loopback' });
             const nonLoopback = failure('OpenCode connection resolved to a non-loopback address.', 'route_unverified', { deliveryUnknown: false });
@@ -1262,11 +1299,13 @@ async function probeOneRegistration(reg, {
   fetchImpl = null,
   lookupImpl = dns.lookup,
   isAlive = processAlive,
+  pinnedAddress,
 } = {}) {
   throwIfStopped(signal);
   if ((reg.fromDisk || reg.pid !== undefined) && (!validServicePid(reg.pid) || !isAlive(reg.pid))) {
     return {
       reachable: false,
+      deadPid: validServicePid(reg.pid),
       reason: 'route_unavailable',
       detail: 'OpenCode local service registration refers to a process that is no longer running.',
       deliveryUnknown: false,
@@ -1278,6 +1317,7 @@ async function probeOneRegistration(reg, {
   try {
     response = await requestBounded(`${reg.origin}/api/info`, {
       method: 'GET',
+      pinnedAddress,
       headers,
       maxBytes: MAX_INFO_RESPONSE_BYTES,
       shouldReadBody: status => status === 200,
@@ -1394,6 +1434,7 @@ async function probeOneRegistration(reg, {
   }
   return {
     reachable: true,
+    address: response.address,
     version: sanitizeSingleLine(info.version, 64, 'unknown'),
     pid: info.pid,
     source: reg.source,
@@ -1529,6 +1570,7 @@ export async function resolveLiveOpenCodeService({
   signal,
   opencode,
   readSession,
+  discovery,
   expectedService,
   homeDir,
   platform = process.platform,
@@ -1549,7 +1591,7 @@ export async function resolveLiveOpenCodeService({
     comp: 'opencode',
     phase: 'service_discover',
   }, async span => {
-    const discovered = await discoverOpenCodeRegistrationsAsync({
+    const discovered = discovery ?? await discoverOpenCodeRegistrationsAsync({
       env,
       homeDir,
       platform,
@@ -1567,8 +1609,11 @@ export async function resolveLiveOpenCodeService({
     let sessionMiss;
     for (const reg of discovered.registrations) {
       // Recheck the endpoint chosen before ledger reservation. Never dispatch to a fallback.
-      if (expectedService && reg.origin !== expectedService.origin) continue;
+      if (expectedService && (reg.origin !== expectedService.origin ||
+        (expectedService.source && reg.source !== expectedService.source) ||
+        (expectedService.channel && reg.channel !== expectedService.channel))) continue;
       const result = await probeOneRegistration(reg, {
+        pinnedAddress: expectedService?.address,
         signal,
         timeoutMs,
         env,
@@ -1580,6 +1625,7 @@ export async function resolveLiveOpenCodeService({
         if (expectedService && (result.pid !== expectedService.pid || result.version !== expectedService.version)) continue;
         const service = {
           origin: reg.origin,
+          address: result.address,
           authHeader: reg.authHeader,
           version: result.version,
           pid: result.pid,
@@ -1597,6 +1643,7 @@ export async function resolveLiveOpenCodeService({
           continue;
         }
       }
+      if (readSession && result.deadPid) continue;
       failures.push({
         reason: result.reason,
         detail: result.detail,
@@ -1606,7 +1653,6 @@ export async function resolveLiveOpenCodeService({
       });
     }
 
-    if (sessionMiss) throw sessionMiss;
     if (failures.length > 0) {
       const worst = selectWorstFailure(failures);
       if (worst.diagDetail) span.annotate({ detail: worst.diagDetail });
@@ -1617,6 +1663,7 @@ export async function resolveLiveOpenCodeService({
       });
     }
 
+    if (sessionMiss) throw sessionMiss;
     if (expectedService) {
       throw failure('The OpenCode service changed after session verification. Retry with the same message ID.',
         'route_unverified', { deliveryUnknown: false });

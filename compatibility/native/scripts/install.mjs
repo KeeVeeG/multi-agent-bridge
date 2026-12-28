@@ -160,8 +160,26 @@ function retryOnSharingError(operation, { timeoutMs = 5000, enabled = process.pl
   }
 }
 
-function renameDirectoryWithRetry(source, destination, { timeoutMs = 5000, enabled = process.platform === 'win32' } = {}) {
-  retryOnSharingError(() => fs.renameSync(source, destination), { timeoutMs, enabled });
+function renameDirectoryWithRetry(source, destination, options) {
+  retryOnSharingError(() => fs.renameSync(source, destination), options);
+}
+
+// A sharing delay gives another writer time to edit the stage. An open handle can
+// also change it after the rename, while we restore the previous installation.
+function rollbackStageChecks({ destination, temporary, label, checkParent, unchangedStage, fileRetryOptions }) {
+  return {
+    checkInstalled() {
+      checkParent();
+      if (!unchangedStage(destination)) throw new InstallerError(`The installed ${label} changed. Rollback left it in place.`);
+    },
+    removeMoved() {
+      retryOnSharingError(() => {
+        checkParent();
+        if (!unchangedStage(temporary)) throw new InstallerError(`The moved ${label} changed during rollback. Inspect the preserved files in ${path.basename(temporary)}.`);
+        fs.rmSync(temporary, { recursive: true, force: true });
+      }, fileRetryOptions);
+    },
+  };
 }
 
 function attachLockedPath(error, targetPath) {
@@ -719,6 +737,12 @@ function inPlacePublisher(sourceDir, destination, fileRetryOptions, checkParent)
     },
     remove() {
       removeStageInPlace(destination, current ?? copyStageTree(staged), retryOptions);
+    },
+    discardRestoredBackup(directory) {
+      retryOnSharingError(() => {
+        verifyStageFiles(directory, previous);
+        fs.rmSync(directory, { recursive: true, force: true });
+      }, retryOptions);
     },
     cleanup,
   };
@@ -1539,7 +1563,7 @@ function codexConfig({ homeDir, env }) {
   };
   const plugins = new Map(), marketplaces = section('marketplaces');
   for (const [id, entry] of Object.entries(section('plugins'))) {
-    if (!tomlTables.has(entry) || !['boolean', 'undefined'].includes(typeof entry.enabled)) throw refuse(`plugins.${id} is not a plugin table with a boolean enabled`);
+    if (!tomlTables.has(entry) || !['boolean', 'undefined'].includes(typeof entry.enabled)) throw refuse('invalid plugin table or non-boolean enabled setting');
     plugins.set(id, { enabled: entry.enabled, table: entry });
   }
   return { filename, text, plugins, marketplaces };
@@ -1586,7 +1610,7 @@ const pluginSelector = entry => entry.id || entry.pluginId || (entry.name?.inclu
 
 /** Retire verified user registrations from 0.x and 1.x releases only. An unknown source, scope, or dependent keeps its registration. */
 export function migrateLegacyInstallation({ homeDir = os.homedir(), env = process.env,
-  execute = run, log = console.log, claude = true, codex = true, saveSettingsBackup = true, onPending = () => {} } = {}) {
+  execute = clientRunner(env), log = console.log, claude = true, codex = true, saveSettingsBackup = true, onPending = () => {} } = {}) {
   checkEnvironment(env);
   if (!claude && !codex) return;
   for (const app of ['claude', 'codex']) if (app === 'claude' ? claude : codex) execute(app, ['--version']);
@@ -2076,8 +2100,8 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
 
   const ocTemporary = path.join(configDir, `.${PLUGIN_NAME}.stage-${build}-${randomUUID()}`);
   if (!contained(configDir, ocTemporary)) throw new InstallerError('Invalid OpenCode staging path.');
-  const inPlace = inPlacePublisher(ocTemporary, ocDestination, fileRetryOptions,
-    () => refuseOpenCodeConfigLinks(homeDir, configDir, env));
+  const checkConfigParent = () => refuseOpenCodeConfigLinks(homeDir, configDir, env);
+  const inPlace = inPlacePublisher(ocTemporary, ocDestination, fileRetryOptions, checkConfigParent);
   let ocBackupDirectory = null, opencodeUnchangedStage, opencodeMatchesRuntimeFiles, preserveTemporary = false, inPlaceReplaced = false;
   try {
     fs.mkdirSync(ocTemporary, { mode: 0o700 });
@@ -2173,7 +2197,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
             }
             try {
               if (contained(configDir, ocBackupDirectory) && namedBackup(path.basename(ocBackupDirectory))) {
-                fs.rmSync(ocBackupDirectory, { recursive: true, force: true });
+                inPlace.discardRestoredBackup(ocBackupDirectory);
               }
             } catch { /* best-effort */ }
             ocBackupDirectory = null;
@@ -2209,15 +2233,17 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
   let priorConfigRaw = null, writtenConfigText = null;
   let configSkippedPath = null, configShadowedPath = null, manualConfigSnippet = null, configWarnings = [];
 
-  const checkConfigParent = () => refuseOpenCodeConfigLinks(homeDir, configDir, env);
   const checkSkillParent = () => {
     checkConfigParent();
     verifyAncestorsNoLinks(configDir, path.relative(configDir, skillPath), { allowMissing: true });
   };
   const undoOcStage = () => {
-    checkConfigParent();
-    if (!opencodeUnchangedStage(ocDestination)) throw new InstallerError('The installed OpenCode stage changed; it was not overwritten during rollback.');
+    const { checkInstalled, removeMoved } = rollbackStageChecks({
+      destination: ocDestination, temporary: ocTemporary, label: 'OpenCode stage',
+      checkParent: checkConfigParent, unchangedStage: opencodeUnchangedStage, fileRetryOptions,
+    });
     const undoInPlace = () => {
+      checkInstalled();
       if (!ocBackupDirectory) {
         inPlace.remove();
         if (!configDirExisted) {
@@ -2243,7 +2269,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       }
       if (contained(configDir, ocBackupDirectory) && namedBackup(path.basename(ocBackupDirectory))) {
         try {
-          retryOnSharingError(() => fs.rmSync(ocBackupDirectory, { recursive: true, force: true }), fileRetryOptions);
+          inPlace.discardRestoredBackup(ocBackupDirectory);
         } catch { /* best-effort: destination is already cleanly restored */ }
       }
     };
@@ -2253,6 +2279,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
     }
     try {
       renameDirectoryWithRetry(ocDestination, ocTemporary, {
+        checkParent: checkInstalled,
         timeoutMs: liveUpgradeOptions.enabled ? liveUpgradeOptions.dirTimeoutMs : 5000,
         enabled: liveUpgradeOptions.enabled,
       });
@@ -2269,7 +2296,7 @@ function prepareOpenCodeStage({ root, bundle, homeDir, env, baseEnv, build, live
       renameDirectoryWithRetry(ocTemporary, ocDestination, { timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
       throw e;
     }
-    retryOnSharingError(() => fs.rmSync(ocTemporary, { recursive: true, force: true }), fileRetryOptions);
+    removeMoved();
     if (!configDirExisted) {
       try { fs.rmdirSync(configDir); } catch { /* Leave non-empty or lock-holding directory alone. */ }
     }
@@ -2444,8 +2471,8 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
     cleanupEmptyAgDirs();
     throw new InstallerError('Invalid Antigravity staging path.');
   }
-  const inPlace = inPlacePublisher(agTemporary, agDestination, fileRetryOptions,
-    () => verifyAncestorsNoLinks(geminiDir, path.relative(geminiDir, agDestination)));
+  const checkStageParent = () => verifyAncestorsNoLinks(geminiDir, path.relative(geminiDir, agDestination));
+  const inPlace = inPlacePublisher(agTemporary, agDestination, fileRetryOptions, checkStageParent);
   let agBackupDirectory = null, antigravityUnchangedStage, antigravityMatchesRuntimeFiles, preserveTemporary = false, inPlaceReplaced = false, stagingFailed = false;
   const agManifest = { ...bundle.manifest, version: bundle.manifest.version.split('+')[0] };
   const agPortableMcp = structuredClone(bundle.mcp);
@@ -2555,7 +2582,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
             }
             try {
               if (contained(configDir, agBackupDirectory) && namedBackup(path.basename(agBackupDirectory))) {
-                fs.rmSync(agBackupDirectory, { recursive: true, force: true });
+                inPlace.discardRestoredBackup(agBackupDirectory);
               }
             } catch { /* best-effort */ }
             agBackupDirectory = null;
@@ -2591,9 +2618,12 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
   let sidecarBackup = null, sidecarPublished = false, sidecarStarted = false, sidecarMarkerCreated = false, sidecarText = null;
   const checkSidecarParent = () => verifyAncestorsNoLinks(geminiDir, path.relative(geminiDir, sidecarPath), { allowMissing: true });
   const undoAgStage = () => {
-    verifyAncestorsNoLinks(geminiDir, path.relative(geminiDir, agDestination));
-    if (!antigravityUnchangedStage(agDestination)) throw new InstallerError('The installed Antigravity stage changed; it was not overwritten during rollback.');
+    const { checkInstalled, removeMoved } = rollbackStageChecks({
+      destination: agDestination, temporary: agTemporary, label: 'Antigravity stage',
+      checkParent: checkStageParent, unchangedStage: antigravityUnchangedStage, fileRetryOptions,
+    });
     const undoInPlace = () => {
+      checkInstalled();
       if (!agBackupDirectory) {
         inPlace.remove();
         if (!agPluginsDirExisted) { try { fs.rmdirSync(agPluginsDir); } catch { /* Leave non-empty or lock-holding directory alone. */ } }
@@ -2619,7 +2649,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       }
       if (contained(configDir, agBackupDirectory) && namedBackup(path.basename(agBackupDirectory))) {
         try {
-          retryOnSharingError(() => fs.rmSync(agBackupDirectory, { recursive: true, force: true }), fileRetryOptions);
+          inPlace.discardRestoredBackup(agBackupDirectory);
         } catch { /* best-effort: destination is already cleanly restored */ }
       }
     };
@@ -2629,6 +2659,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
     }
     try {
       renameDirectoryWithRetry(agDestination, agTemporary, {
+        checkParent: checkInstalled,
         timeoutMs: liveUpgradeOptions.enabled ? liveUpgradeOptions.dirTimeoutMs : 5000,
         enabled: liveUpgradeOptions.enabled,
       });
@@ -2645,7 +2676,7 @@ function prepareAntigravityStage({ root, bundle, homeDir, stateDir, baseEnv, bui
       renameDirectoryWithRetry(agTemporary, agDestination, { timeoutMs: 5000, enabled: liveUpgradeOptions.enabled });
       throw e;
     }
-    retryOnSharingError(() => fs.rmSync(agTemporary, { recursive: true, force: true }), fileRetryOptions);
+    removeMoved();
     if (!agPluginsDirExisted) { try { fs.rmdirSync(agPluginsDir); } catch { /* Leave non-empty or lock-holding directory alone. */ } }
     if (!configDirExisted) { try { fs.rmdirSync(configDir); } catch { /* Leave non-empty or lock-holding directory alone. */ } }
     if (!geminiDirExisted) { try { fs.rmdirSync(geminiDir); } catch { /* Leave non-empty or lock-holding directory alone. */ } }
@@ -2760,24 +2791,21 @@ function resolveInstallEnv({ bundle, homeDir, env, log = () => {} }) {
   const stateDir = path.resolve(defaultStateDir({ homeDir, env: { ...sourceConfig, ...env }, log }));
   const baseEnv = { ...sourceConfig, MULTI_AGENT_BRIDGE_STATE_DIR: stateDir };
   if (sshAlias !== undefined) baseEnv.MULTI_AGENT_BRIDGE_SSH_HOST = sshAlias;
-  for (const key of [
-    'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR',
-    'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN',
-  ]) {
+  for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'MULTI_AGENT_BRIDGE_REGISTRY_DIR']) {
     if (env[key]) baseEnv[key] = path.resolve(env[key]);
   }
-  for (const key of ['MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE', 'MULTI_AGENT_BRIDGE_OPENCODE_BIN']) {
+  for (const key of [
+    'MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN',
+    'MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE', 'MULTI_AGENT_BRIDGE_OPENCODE_BIN',
+  ]) {
     const raw = readEnv(env, key, process.platform);
-    if (/[\r\n\0]/.test(raw)) {
+    const openCode = key.startsWith('MULTI_AGENT_BRIDGE_OPENCODE_');
+    const candidate = openCode ? raw.trim() || baseEnv[key]?.trim() : raw || baseEnv[key];
+    if (/[\r\n\0]/.test(raw) || (candidate && (!isLocalAbsolutePath(candidate) ||
+        /^(\\\\|\/\/)/.test(candidate) || candidate.includes('${') || /[\r\n\0]/.test(candidate)))) {
       throw new InstallerError(`Invalid ${key}: must be a local absolute path.`);
     }
-    const candidate = raw.trim() || (typeof baseEnv[key] === 'string' ? baseEnv[key].trim() : '');
-    if (candidate) {
-      if (!isLocalAbsolutePath(candidate, process.platform) || /^(\\\\|\/\/)/.test(candidate) || candidate.includes('${') || /[\r\n\0]/.test(candidate)) {
-        throw new InstallerError(`Invalid ${key}: must be a local absolute path.`);
-      }
-      baseEnv[key] = path.resolve(candidate);
-    }
+    if (candidate) baseEnv[key] = openCode ? path.resolve(candidate) : candidate;
   }
   if (env.MULTI_AGENT_BRIDGE_DAEMON === 'off') baseEnv.MULTI_AGENT_BRIDGE_DAEMON = 'off';
   if (env.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST === 'off') baseEnv.MULTI_AGENT_BRIDGE_ANTIGRAVITY_HOST = 'off';
@@ -2920,13 +2948,16 @@ export function prepareInstallation({ sourceRoot = projectRoot, homeDir = os.hom
     // `whileVacant` runs while neither this run's stage nor its predecessor occupies the installed path. An interruption
     // there leaves this run's stamp on both the moved stage and the predecessor, which the next run reports.
     const undoStage = whileVacant => {
-      if (!unchangedStage(destination) || readJson(path.join(destination, 'package.json')).version !== `${bundle.manifest.version.split('+')[0]}+codex.${build}`) throw new InstallerError('The installed stage changed; it was not overwritten during rollback.');
-      renameDirectoryWithRetry(destination, temporary);
+      const { checkInstalled, removeMoved } = rollbackStageChecks({
+        destination, temporary, label: 'stage', checkParent: () => refuseLink(pluginsDir), fileRetryOptions,
+        unchangedStage: dir => unchangedStage(dir) && readJson(path.join(dir, 'package.json')).version === `${bundle.manifest.version.split('+')[0]}+codex.${build}`,
+      });
+      renameDirectoryWithRetry(destination, temporary, { enabled: liveUpgradeOptions.enabled, checkParent: checkInstalled });
       let vacancyError = null;
       try { whileVacant?.(); } catch (error) { vacancyError = error; }
       if (fs.existsSync(destination)) throw new InstallerError(`${vacancyError ? installerMessage(vacancyError) : 'The installed path was occupied during rollback.'} This run's stage remains in ${path.basename(temporary)}${backupDirectory ? ` and the previous stage in ${path.basename(backupDirectory)}` : ''}.`);
       try { if (backupDirectory) renameDirectoryWithRetry(backupDirectory, destination); } catch (e) { renameDirectoryWithRetry(temporary, destination); throw e; }
-      retryOnSharingError(() => fs.rmSync(temporary, { recursive: true, force: true }), fileRetryOptions);
+      removeMoved();
       if (vacancyError) throw vacancyError;
     };
     // Compensate only what was committed: this run's whole catalog, or its exact row inside a later writer's catalog.
@@ -3058,9 +3089,14 @@ function clientOperation(command, args) {
   return [command, ...args.slice(0, args[1] === 'marketplace' ? 3 : 2)].join(' ');
 }
 
+function clientRunner(env) {
+  return (app, args, options) => run(app, args, { ...options, env });
+}
+
 function run(command, args, { cwd, env = process.env } = {}) {
   checkInstallerTracing(env);
-  const executable = process.platform !== 'win32' ? command : command === 'codex' ? resolveCodexExecutable({ env }) : `${command}.exe`;
+  const resolveCodex = command === 'codex' && (process.platform === 'win32' || readEnv(env, 'MULTI_AGENT_BRIDGE_CODEX_BIN'));
+  const executable = resolveCodex ? resolveCodexExecutable({ env }) : process.platform === 'win32' ? `${command}.exe` : command;
   if (!executable) throw new InstallerError('Cannot find the native Codex executable. Install Codex or set MULTI_AGENT_BRIDGE_CODEX_BIN.');
   const result = spawnSync(executable, args, {
     cwd, env: scrubChildEnv(env), shell: false, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
@@ -3221,7 +3257,7 @@ function checkRegistrations({ homeDir, env, execute, selection }) {
   return prior;
 }
 
-export function installApplications(prepared, { execute = run, homeDir = os.homedir(), env = process.env,
+export function installApplications(prepared, { homeDir = os.homedir(), env = process.env, execute = clientRunner(env),
   log = console.log, grantPermission = grantClaudeSendPermission, undoNew = [], restorePrior = [] } = {}) {
   if (prepared.codex) {
     const selector = `${PLUGIN_NAME}@${prepared.marketplaceName}`;
@@ -3232,9 +3268,15 @@ export function installApplications(prepared, { execute = run, homeDir = os.home
     // A later client can fail (or a user can edit the cache) after preflight. Check again at every
     // destructive native call, including compensation after the newly staged directory was rolled back.
     const verifyCache = () => checkCodexCache({ homeDir, env, marketplaceName: prepared.marketplaceName, stagedCopy: prepared.unchangedStage, preflight: false });
-    const remove = () => { verifyCache(); execute('codex', ['plugin', 'remove', selector, '--json']); };
-    const add = (restoring = false) => {
-      if (registered()?.enabled === false) throw disabledUpdate(selector);
+    const changed = () => new InstallerError('The Codex plugin registration changed. The installer left it alone.');
+    const remove = added => {
+      verifyCache();
+      const current = registered();
+      if (!current) return;
+      if (added.enabled !== true || Object.keys(added.table).length !== 1 || !isDeepStrictEqual(current, added)) throw changed();
+      execute('codex', ['plugin', 'remove', selector, '--json']);
+    };
+    const checkAdd = (expected, restoring = false) => {
       verifyCache();
       if (restoring) {
         const catalog = optionalJson(prepared.marketplacePath), rows = catalog?.plugins?.filter(row => row.name === PLUGIN_NAME);
@@ -3242,14 +3284,19 @@ export function installApplications(prepared, { execute = run, homeDir = os.home
           throw new InstallerError('The current Codex marketplace does not select the verified stage. Codex was not refreshed.');
         }
       }
-      execute('codex', ['plugin', 'add', selector, '--json']);
+      const current = registered();
+      if (current?.enabled === false) throw disabledUpdate(selector);
+      if (!isDeepStrictEqual(current, expected)) throw changed();
     };
-    if (before) restorePrior.push({ app: 'codex', refresh: () => add(true) });
-    try { add(); } catch (e) {
-      if (!before) undoNew.push(() => { if (registered()) remove(); });
-      throw e;
+    const add = () => execute('codex', ['plugin', 'add', selector, '--json']);
+    checkAdd(before);
+    // The CLI can fail after writing config.toml. Only compensate an attempted
+    // mutation, and only while its resulting registration still matches.
+    try { add(); } finally {
+      const after = registered();
+      if (after && before) restorePrior.push({ app: 'codex', refresh() { checkAdd(after, true); add(); } });
+      else if (after) undoNew.push(() => remove(after));
     }
-    if (!before) undoNew.push(remove);
     log('Codex plugin installed or updated.');
   }
   if (prepared.claude) {
@@ -3312,7 +3359,7 @@ export async function main(args = process.argv.slice(2), options = {}) {
 }
 
 async function install(args, { homeDir = os.homedir(), env = process.env,
-  execute: invoke = (app, argv, options) => run(app, argv, { ...options, env }), log = console.log, liveUpgrade } = {}) {
+  execute: invoke, log = console.log, liveUpgrade } = {}) {
   const execute = (app, argv, options) => {
     const operation = clientOperation(app, argv);
     try { return invoke(app, argv, options); }
@@ -3351,6 +3398,8 @@ async function install(args, { homeDir = os.homedir(), env = process.env,
     env,
     log: () => {},
   });
+  const selectedBinary = preflightBaseEnv.MULTI_AGENT_BRIDGE_CODEX_BIN;
+  invoke ??= clientRunner(selectedBinary ? { ...env, MULTI_AGENT_BRIDGE_CODEX_BIN: selectedBinary } : env);
   if (selection.antigravity) {
     const geminiDir = path.resolve(homeDir, '.gemini');
     const agConfigDir = antigravityConfigDir(homeDir);

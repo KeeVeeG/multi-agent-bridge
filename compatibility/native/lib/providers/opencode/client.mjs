@@ -6,6 +6,8 @@ import { failure } from '../../outcome.mjs';
 import { sanitizeSingleLine } from '../../peer-framing.mjs';
 import {
   assertSafeNodeDebug,
+  discoverOpenCodeRegistrationsAsync,
+  hasLiveOrDamagedRegistration,
   probeOpenCodeService,
   requestBounded,
   resolveLiveOpenCodeService,
@@ -93,6 +95,10 @@ function visibleSessions(rawItems, activeMap, limit) {
   return conversations;
 }
 
+function serviceIdentity({ origin, address, pid, version, source, channel }) {
+  return { origin, address, pid, version, source, channel };
+}
+
 function buildHeaders(service, { jsonBody = false } = {}) {
   const headers = { Accept: 'application/json' };
   if (jsonBody) headers['Content-Type'] = 'application/json';
@@ -148,11 +154,55 @@ function classifyReadStatus(status, { notFoundReason = 'protocol_incompatible', 
   return failure('OpenCode local service returned an error.', 'route_unavailable', { liveServiceError: true });
 }
 
+// Panel cursors are opaque and local to the MCP process. Never include a service address or credentials.
+const catalogPages = new Map();
+const MAX_CATALOG_PAGES = 256;
+
+function rememberPage(service, cursor) {
+  if (catalogPages.size >= MAX_CATALOG_PAGES) catalogPages.delete(catalogPages.keys().next().value);
+  const token = crypto.randomUUID();
+  catalogPages.set(token, { service: serviceIdentity(service), cursor });
+  return token;
+}
+
+function registrationIndex(registrations, service) {
+  return registrations.findLastIndex(reg => reg.origin === service.origin &&
+    reg.source === service.source && reg.channel === service.channel &&
+    (reg.pid === undefined || reg.pid === service.pid));
+}
+
+async function resolveListPage({ discovery, cursor, ...options }) {
+  const page = catalogPages.get(cursor);
+  const stale = () => failure('Invalid or expired OpenCode pagination cursor. Refresh the list.', 'invalid_argument');
+  if (cursor && !page) throw stale();
+  const discovered = discovery ?? await discoverOpenCodeRegistrationsAsync(options);
+  const all = discovered.registrations;
+  const hasLive = registrations => hasLiveOrDamagedRegistration({ registrations }, {
+    isAlive: options.isAlive ?? options.opencode?.isAlive,
+  });
+  let candidates = all;
+  if (page) {
+    const index = registrationIndex(all, page.service);
+    if (index < 0) throw stale();
+    // Exhaust the selected service's own cursor before advancing to a sibling with no cursor.
+    candidates = page.cursor ? [all[index]] : all.slice(index + 1);
+    if (!hasLive(candidates)) throw stale();
+  }
+  const service = await resolveLiveOpenCodeService({
+    ...options,
+    discovery: { ...discovered, registrations: candidates },
+    expectedService: page?.cursor ? page.service : undefined,
+  });
+  const hasMoreChannels = hasLive(all.slice(registrationIndex(all, service) + 1));
+  return { service, upstreamCursor: page?.cursor, hasMoreChannels };
+}
+
 /**
  * List root, non-archived OpenCode sessions along with live running/idle status.
  */
 export async function listOpenCodeSessions({
   env = process.env,
+  discovery,
   limit = 20,
   cursor,
   signal,
@@ -190,8 +240,10 @@ export async function listOpenCodeSessions({
   }
 
   const readTimeoutMs = timeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
-  const service = await resolveLiveOpenCodeService({
+  const { service, upstreamCursor, hasMoreChannels } = await resolveListPage({
     env,
+    discovery,
+    cursor,
     signal,
     opencode,
     platform,
@@ -208,13 +260,14 @@ export async function listOpenCodeSessions({
     order: 'desc',
     limit: String(limit),
   });
-  if (cursor) params.set('cursor', cursor.trim());
+  if (upstreamCursor) params.set('cursor', upstreamCursor);
 
   const headers = buildHeaders(service);
 
   const [sessionsRes, activeRes] = await Promise.all([
     requestBounded(`${service.origin}/api/session?${params.toString()}`, {
       method: 'GET',
+      pinnedAddress: service.address,
       headers,
       maxBytes: MAX_LIST_RESPONSE_BYTES,
       shouldReadBody: status => status === 200,
@@ -226,6 +279,7 @@ export async function listOpenCodeSessions({
     }).catch(error => { throw classifyReadFetchError(error, signal, { afterServiceResolved: true }); }),
     requestBounded(`${service.origin}/api/session/active`, {
       method: 'GET',
+      pinnedAddress: service.address,
       headers,
       maxBytes: MAX_SINGLE_RESPONSE_BYTES,
       shouldReadBody: status => status === 200,
@@ -281,7 +335,11 @@ export async function listOpenCodeSessions({
   const rawNext = sessionsBody && typeof sessionsBody === 'object' && !Array.isArray(sessionsBody)
     ? sessionsBody.cursor?.next
     : null;
-  const nextCursor = typeof rawNext === 'string' && rawNext.trim() ? rawNext.trim() : null;
+  const next = typeof rawNext === 'string' && rawNext.trim() ? rawNext.trim() : null;
+  if (next?.length > 512) {
+    throw failure('OpenCode returned an invalid pagination cursor.', 'protocol_incompatible', { liveServiceError: true });
+  }
+  const nextCursor = next || hasMoreChannels ? rememberPage(service, next) : null;
 
   annotateDiag({ counts: { returned: conversations.length } });
   return { conversations, nextCursor, warnings: [] };
@@ -292,6 +350,7 @@ export async function listOpenCodeSessions({
  */
 export async function getOpenCodeSession({
   sessionId,
+  discovery,
   env = process.env,
   signal,
   opencode,
@@ -330,6 +389,7 @@ export async function getOpenCodeSession({
   }
 
   return resolveLiveOpenCodeService({
+    discovery,
     readSession: service => readOpenCodeSession(service, { sessionId, env, signal, timeoutMs }),
     env,
     signal,
@@ -349,6 +409,7 @@ async function readOpenCodeSession(service, { sessionId, env, signal, timeoutMs 
   try {
     response = await requestBounded(`${service.origin}/api/session/${encodeURIComponent(sessionId)}`, {
       method: 'GET',
+      pinnedAddress: service.address,
       headers: buildHeaders(service),
       maxBytes: MAX_SINGLE_RESPONSE_BYTES,
       shouldReadBody: status => status === 200,
@@ -395,7 +456,7 @@ async function readOpenCodeSession(service, { sessionId, env, signal, timeoutMs 
     session: normalizeSessionEntry(data),
     isChild,
     isArchived,
-    serviceIdentity: { origin: service.origin, pid: service.pid, version: service.version },
+    serviceIdentity: serviceIdentity(service),
   };
 }
 
@@ -510,6 +571,7 @@ export async function sendOpenCodePrompt({
   try {
     response = await requestBounded(`${service.origin}/api/session/${encodeURIComponent(sessionId)}/prompt`, {
       method: 'POST',
+      pinnedAddress: service.address,
       headers: buildHeaders(service, { jsonBody: true }),
       body: JSON.stringify(payload),
       maxBytes: MAX_SINGLE_RESPONSE_BYTES,
@@ -524,9 +586,6 @@ export async function sendOpenCodePrompt({
     if (error?.deliveryUnknown === false && error?.reason) {
       throwIfStopped(signal);
       throw error;
-    }
-    if (error?.code === 'OPENCODE_REDIRECT') {
-      throw failure('OpenCode service attempted an HTTP redirect, which is refused.', 'route_unverified', { deliveryUnknown: false });
     }
     // Once POST /prompt is dispatched, any timeout, abort, or transport failure leaves delivery unconfirmed.
     throw failure(

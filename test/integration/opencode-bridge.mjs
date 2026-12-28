@@ -15,6 +15,7 @@ import { OPENCODE_META_KEY } from '../../lib/providers/opencode/caller.mjs';
 import { deterministicPromptId } from '../../lib/providers/opencode/client.mjs';
 import { basicAuthHeader } from '../../lib/providers/opencode/service.mjs';
 import { encodeFrame, messageTool, mockPipe } from '../native-helpers.mjs';
+import { cleanBaseEnv } from '../fixture-env.mjs';
 import { runFixtureChild } from '../fixture-child.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -71,42 +72,6 @@ async function createScenarioHarness(t) {
   });
 
   return { root, stateDir, cwd, subT, registerCleanup };
-}
-
-function cleanBaseEnv(h, overrides = {}) {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    const upper = key.toUpperCase();
-    if (
-      upper.startsWith('MULTI_AGENT_BRIDGE_') ||
-      upper.startsWith('CLAUDE_CODEX_BRIDGE_') ||
-      upper.startsWith('CODEX_CLAUDE_BRIDGE_') ||
-      upper.startsWith('ANTIGRAVITY_') ||
-      upper.startsWith('CLAUDE_CODE_MESSAGING_') ||
-      upper.startsWith('OPENCODE_') ||
-      upper === 'CODEX_APP_TOOLS_PIPE_PATH' ||
-      upper === 'CODEX_THREAD_ID' ||
-      upper === 'CLAUDE_CONFIG_DIR' ||
-      upper === 'CODEX_HOME' ||
-      upper === 'XDG_STATE_HOME' ||
-      upper === 'XDG_CONFIG_HOME' ||
-      upper === 'NODE_DEBUG' ||
-      upper === 'NODE_DEBUG_NATIVE' ||
-      upper === 'NODE_USE_ENV_PROXY' ||
-      upper === 'HTTP_PROXY' ||
-      upper === 'HTTPS_PROXY' ||
-      upper === 'ALL_PROXY' ||
-      upper === 'NO_PROXY'
-    ) {
-      delete env[key];
-    }
-  }
-  env.MULTI_AGENT_BRIDGE_DAEMON = 'off';
-  env.CLAUDE_CONFIG_DIR = path.join(h.root, 'claude-config');
-  env.CODEX_HOME = path.join(h.root, 'codex-home');
-  env.XDG_CONFIG_HOME = path.join(h.root, 'xdg-config');
-  env.XDG_STATE_HOME = path.join(h.root, 'xdg-state-empty');
-  return { ...env, ...overrides };
 }
 
 function writeServiceRegistration(xdgStateHome, { url, pid = process.pid, version = '2.5.0', password = '', username } = {}) {
@@ -539,7 +504,7 @@ async function setupCodexDesktopPipe(h, { threadId = `codex-${crypto.randomUUID(
 
 async function spawnSidecar(h, { lsAddress, csrfToken, fakeBin, cliLogFile }) {
   const hostFile = path.join(h.stateDir, 'antigravity-host.json');
-  const env = cleanBaseEnv(h, {
+  const env = cleanBaseEnv(h.root, {
     MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
     ANTIGRAVITY_LS_ADDRESS: lsAddress,
     ANTIGRAVITY_CSRF_TOKEN: csrfToken,
@@ -738,7 +703,7 @@ async function fireCallMcpToolHook(h, {
   toolCallId = `call_${crypto.randomUUID().slice(0, 12)}`,
 }) {
   const res = await runSubprocess(hookScript, ['--event=PreToolUse'], {
-    env: cleanBaseEnv(h, { MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir }),
+    env: cleanBaseEnv(h.root, { MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir }),
     stdinText: JSON.stringify({
       hookEventName: 'PreToolUse',
       conversationId,
@@ -805,7 +770,7 @@ test('Scenario 1: Real --opencode staged install, standalone staged boot from op
   // Run real `node scripts/install.mjs --opencode` subprocess against isolated OPENCODE_CONFIG_DIR & XDG_STATE_HOME.
   const unpinnedSecret = 'NEVER_PIN_OPENCODE_PASSWORD_S1';
   const installRes = await runSubprocess(installScript, ['--opencode'], {
-    env: cleanBaseEnv(h, {
+    env: cleanBaseEnv(h.root, {
       OPENCODE_CONFIG_DIR: ocConfigDir,
       XDG_STATE_HOME: xdgStateHome,
       MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
@@ -846,7 +811,7 @@ test('Scenario 1: Real --opencode staged install, standalone staged boot from op
   const stagedMcp = await spawnMcpClient(h, {
     scriptPath: serverEntry.command[1],
     cwd: h.cwd,
-    env: cleanBaseEnv(h, {
+    env: cleanBaseEnv(h.root, {
       XDG_STATE_HOME: xdgStateHome,
       ...serverEntry.environment,
     }),
@@ -937,7 +902,7 @@ test('Scenario 2: Real bidirectional 4-app cross-messaging (OpenCode <-> Antigra
   fs.mkdirSync(emptyRegistryDir, { recursive: true });
   const [opencodeMcp, agMcp, claudeMcp, codexMcp] = await Promise.all([
     spawnMcpClient(h, {
-      env: cleanBaseEnv(h, {
+      env: cleanBaseEnv(h.root, {
         MULTI_AGENT_BRIDGE_CLIENT: 'opencode',
         MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
         MULTI_AGENT_BRIDGE_REGISTRY_DIR: claude.registryDir,
@@ -946,7 +911,7 @@ test('Scenario 2: Real bidirectional 4-app cross-messaging (OpenCode <-> Antigra
       clientInfo: { name: 'opencode', version: '2.5.0' },
     }),
     spawnMcpClient(h, {
-      env: cleanBaseEnv(h, {
+      env: cleanBaseEnv(h.root, {
         MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
         MULTI_AGENT_BRIDGE_REGISTRY_DIR: claude.registryDir,
         XDG_STATE_HOME: xdgStateHome,
@@ -954,7 +919,7 @@ test('Scenario 2: Real bidirectional 4-app cross-messaging (OpenCode <-> Antigra
       clientInfo: { name: 'antigravity-client', version: 'v1.0.0' },
     }),
     spawnMcpClient(h, {
-      env: cleanBaseEnv(h, {
+      env: cleanBaseEnv(h.root, {
         MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
         MULTI_AGENT_BRIDGE_REGISTRY_DIR: claude.registryDir,
         CLAUDE_CODE_MESSAGING_SOCKET: claude.claudePipe.pipePath,
@@ -963,7 +928,7 @@ test('Scenario 2: Real bidirectional 4-app cross-messaging (OpenCode <-> Antigra
       clientInfo: { name: 'claude-code', version: '2.1.335' },
     }),
     spawnMcpClient(h, {
-      env: cleanBaseEnv(h, {
+      env: cleanBaseEnv(h.root, {
         MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
         MULTI_AGENT_BRIDGE_REGISTRY_DIR: emptyRegistryDir,
         CODEX_APP_TOOLS_PIPE_PATH: codex.pipe.pipePath,
@@ -1147,7 +1112,7 @@ test('Scenario 2: Real bidirectional 4-app cross-messaging (OpenCode <-> Antigra
   const freshStateDir = path.join(h.root, 'state-native-idempotency');
   fs.mkdirSync(freshStateDir, { recursive: true, mode: 0o700 });
   const codexFreshMcp = await spawnMcpClient(h, {
-    env: cleanBaseEnv(h, {
+    env: cleanBaseEnv(h.root, {
       MULTI_AGENT_BRIDGE_STATE_DIR: freshStateDir,
       MULTI_AGENT_BRIDGE_REGISTRY_DIR: emptyRegistryDir,
       CODEX_APP_TOOLS_PIPE_PATH: codex.pipe.pipePath,
@@ -1233,7 +1198,7 @@ test('Scenario 3: Subagent and archived fail-closed enforcement for both OpenCod
 
   const [opencodeMcp, claudeMcp] = await Promise.all([
     spawnMcpClient(h, {
-      env: cleanBaseEnv(h, {
+      env: cleanBaseEnv(h.root, {
         MULTI_AGENT_BRIDGE_CLIENT: 'opencode',
         MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
         MULTI_AGENT_BRIDGE_REGISTRY_DIR: claude.registryDir,
@@ -1242,7 +1207,7 @@ test('Scenario 3: Subagent and archived fail-closed enforcement for both OpenCod
       clientInfo: { name: 'opencode', version: '2.5.0' },
     }),
     spawnMcpClient(h, {
-      env: cleanBaseEnv(h, {
+      env: cleanBaseEnv(h.root, {
         MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
         MULTI_AGENT_BRIDGE_REGISTRY_DIR: claude.registryDir,
         CLAUDE_CODE_MESSAGING_SOCKET: claude.claudePipe.pipePath,
@@ -1346,7 +1311,7 @@ test('Scenario 4: Protocol incompatibility (v1 404), HTTP_PROXY bypass, and stal
   fs.mkdirSync(emptyRegV1, { recursive: true });
   const [v1PeerMcp, v1OcMcp] = await Promise.all([
     spawnMcpClient(h, {
-      env: cleanBaseEnv(h, {
+      env: cleanBaseEnv(h.root, {
         MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
         MULTI_AGENT_BRIDGE_REGISTRY_DIR: claude.registryDir,
         CLAUDE_CODE_MESSAGING_SOCKET: claude.claudePipe.pipePath,
@@ -1355,7 +1320,7 @@ test('Scenario 4: Protocol incompatibility (v1 404), HTTP_PROXY bypass, and stal
       clientInfo: { name: 'claude-code', version: '2.1.335' },
     }),
     spawnMcpClient(h, {
-      env: cleanBaseEnv(h, {
+      env: cleanBaseEnv(h.root, {
         MULTI_AGENT_BRIDGE_CLIENT: 'opencode',
         MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
         MULTI_AGENT_BRIDGE_REGISTRY_DIR: emptyRegV1,
@@ -1427,7 +1392,7 @@ test('Scenario 4: Protocol incompatibility (v1 404), HTTP_PROXY bypass, and stal
   });
 
   const proxiedMcp = await spawnMcpClient(h, {
-    env: cleanBaseEnv(h, {
+    env: cleanBaseEnv(h.root, {
       MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
       MULTI_AGENT_BRIDGE_REGISTRY_DIR: claude.registryDir,
       CLAUDE_CODE_MESSAGING_SOCKET: claude.claudePipe.pipePath,
@@ -1483,7 +1448,7 @@ test('Scenario 4: Protocol incompatibility (v1 404), HTTP_PROXY bypass, and stal
   });
 
   const stallMcp = await spawnMcpClient(h, {
-    env: cleanBaseEnv(h, {
+    env: cleanBaseEnv(h.root, {
       MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
       MULTI_AGENT_BRIDGE_REGISTRY_DIR: claude.registryDir,
       CLAUDE_CODE_MESSAGING_SOCKET: claude.claudePipe.pipePath,
@@ -1572,7 +1537,7 @@ test('Scenario 5: Unified Codex Desktop bridge_panel end-to-end over real script
 
   const codexMcp = await spawnMcpClient(h, {
     parentProxy: true,
-    env: cleanBaseEnv(h, {
+    env: cleanBaseEnv(h.root, {
       MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
       MULTI_AGENT_BRIDGE_REGISTRY_DIR: claude.registryDir,
       CODEX_APP_TOOLS_PIPE_PATH: codex.pipe.pipePath,
@@ -1599,7 +1564,7 @@ test('Scenario 5: Unified Codex Desktop bridge_panel end-to-end over real script
   // On Windows, also send an OpenCode -> Codex reply so panel_history exercises full two-way join across both ledgers.
   if (process.platform === 'win32') {
     const ocMcp = await spawnMcpClient(h, {
-      env: cleanBaseEnv(h, {
+      env: cleanBaseEnv(h.root, {
         MULTI_AGENT_BRIDGE_CLIENT: 'opencode',
         MULTI_AGENT_BRIDGE_STATE_DIR: h.stateDir,
         MULTI_AGENT_BRIDGE_REGISTRY_DIR: claude.registryDir,
@@ -1677,6 +1642,7 @@ test('Scenario 5: Unified Codex Desktop bridge_panel end-to-end over real script
   const manualSend = await codexMcp.request('tools/call', {
     name: 'panel_send',
     arguments: {
+      expected_owner_thread_id: p1Visible.owner_thread_id,
       app: 'opencode',
       session_id: sesP2C,
       message: 'Manual panel message to page-2 OpenCode',
@@ -1690,7 +1656,8 @@ test('Scenario 5: Unified Codex Desktop bridge_panel end-to-end over real script
   assert.deepEqual(ms.delivery.to, { app: 'opencode', id: sesP2C });
   assert.equal(ms.delivery.accepted_into_queue, true);
   assert.equal(ms.manual, true);
-  assert.equal(ms.notice_status, 'submitted');
+  const expectedNotice = process.platform === 'darwin' ? 'failed' : 'submitted';
+  assert.equal(ms.notice_status, expectedNotice);
 
   // Verify real queued prompt landed in loopback OpenCode server
   const queuedOnP2 = ocServer.queuedBySession.get(sesP2C);
@@ -1703,12 +1670,16 @@ test('Scenario 5: Unified Codex Desktop bridge_panel end-to-end over real script
   assert.match(manualPrompt.text, /manual="true"/);
   assert.ok(manualPrompt.text.includes('Manual panel message to page-2 OpenCode'));
 
-  // Verify Codex Desktop owner notice arrived
-  assert.equal(codex.receivedPrompts.length, noticesBefore + 1);
-  assert.match(
-    codex.receivedPrompts.at(-1).prompt,
-    new RegExp(`^\\[User sent to OpenCode session "${sesP2C}"; bridge message "s5-manual-oc-1"; context only\\]`),
-  );
+  if (process.platform === 'darwin') {
+    assert.equal(ms.notice_retryable, false);
+    assert.equal(codex.receivedPrompts.length, noticesBefore);
+  } else {
+    assert.equal(codex.receivedPrompts.length, noticesBefore + 1);
+    assert.match(
+      codex.receivedPrompts.at(-1).prompt,
+      new RegExp(`^\\[User sent to OpenCode session "${sesP2C}"; bridge message "s5-manual-oc-1"; context only\\]`),
+    );
+  }
 
   // Verify on-disk manual/<owner>/opencode/state.json persistence & isolation from Claude manual partition
   const ownerKey = sha256(codex.threadId);
@@ -1720,13 +1691,13 @@ test('Scenario 5: Unified Codex Desktop bridge_panel end-to-end over real script
   assert.equal(ocManualDoc.app, 'opencode');
   const expectedRecordKey = sha256(JSON.stringify(['opencode', sesP2C, 's5-manual-oc-1']));
   assert.equal(ocManualDoc.records[expectedRecordKey]?.send_status, 'submitted');
-  assert.equal(ocManualDoc.records[expectedRecordKey]?.notice_status, 'submitted');
+  assert.equal(ocManualDoc.records[expectedRecordKey]?.notice_status, expectedNotice);
   assert.equal(ocManualDoc.records[expectedRecordKey]?.manual, true);
 
   // 4. panel_history({ app: 'opencode', ... }) joins automated + manual (+ Windows inbound reply) with zero warnings!
   const histReply = await codexMcp.request('tools/call', {
     name: 'panel_history',
-    arguments: { app: 'opencode', target_id: sesP2C },
+    arguments: { expected_owner_thread_id: p1Visible.owner_thread_id, app: 'opencode', target_id: sesP2C },
     _meta: codexMeta,
   });
   assert.equal(histReply.result.isError, undefined, JSON.stringify(histReply.result));

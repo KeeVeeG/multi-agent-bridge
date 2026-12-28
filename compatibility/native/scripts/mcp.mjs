@@ -43,6 +43,9 @@ const runtimeVersion = JSON.parse(fs.readFileSync(manifestUrl, 'utf8')).version;
 const maxLineBytes = 2 * 1024 * 1024;
 const maxQueuedBytes = 8 * 1024 * 1024;
 const maxOutstanding = 64;
+// Each message can contribute 64 KiB to both structuredContent and text before JSON escaping.
+// Reserve up to one full history page or two full delivery pages across all pending replies.
+const maxMessageRows = 200;
 const readSize = 64 * 1024;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const textProperty = (description, maxLength = 256) => ({ type: 'string', minLength: 1, maxLength, description });
@@ -128,10 +131,9 @@ const recentDiagnosticEvent = schema({
 // Only the public send echo is optional. A ledger row and a panel receipt still require the text.
 const sendDelivery = { ...delivery, required: delivery.required.filter(key => key !== 'message') };
 const sendOutput = schema({ delivery: sendDelivery, outcome: outcomeProperty, summary: outputText }, ['delivery']);
-// Version the resource URI so hosts do not reuse an older panel layout. Results that older
-// releases returned still name v7/v6; they resolve to this release's unified panel.
-const panelUri = 'ui://bridge/panel-v8.html';
-const panelUris = [panelUri, 'ui://bridge/panel-v7.html', 'ui://bridge/panel-v6.html'];
+// Fetch the thread-bound panel even on hosts that cached an older launcher.
+const panelUri = 'ui://bridge/thread-panel.html';
+const panelUris = [panelUri, 'ui://bridge/panel-v8.html', 'ui://bridge/panel-v7.html', 'ui://bridge/panel-v6.html'];
 // Serve the bytes this process started with: an in-place update must not hand a newer
 // panel to an older running server, or the reverse (versions.md, UI skew).
 const noticeRetryAction = { type: 'string', const: 'panel_retry_notice' };
@@ -165,6 +167,7 @@ const panelConversation = schema({
 const uiMessage = schema({ id: outputText, direction: { type: 'string', enum: [...ALL_DIRECTIONS] },
   message: outputText, created_at: { type: 'integer' },
   status: { type: 'string', enum: ['sending', 'submitted', 'failed', 'uncertain'] },
+  primary_note: { type: 'string', const: 'settlement_failed' },
   manual: { type: 'boolean' }, notice_status: outputText, notice_retryable: { type: 'boolean' }, notice_claimed: { type: 'boolean' },
   notice_reason: { type: 'string', enum: Object.keys(REASONS) }, notice_omitted: noticeOmitted }, ['id', 'direction', 'message', 'created_at', 'status']);
 const registryOf = env => env.MULTI_AGENT_BRIDGE_REGISTRY_DIR ||
@@ -264,7 +267,7 @@ export const TOOLS = [
       limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Messages per page; defaults to 100.' },
       history_order: { type: 'string', enum: ['commit'], description: 'Opt into commit-order pages; omitted calls use the original civil-time order.' },
       cursor: textProperty('Opaque earlier-page cursor returned by this tool.', 2048),
-    }, []),
+    }, ['expected_owner_thread_id']),
     outputSchema: schema({
       app: { type: 'string', enum: PEER_APPS },
       session_id: outputText, messages: { type: 'array', items: uiMessage },
@@ -284,7 +287,7 @@ export const TOOLS = [
       session_id: textProperty('Exact selected live peer conversation ID (alias of target_id).', 512),
       target_id: textProperty('Exact selected live peer conversation ID (alias of session_id).', 512),
       message: messageText, message_id: idField('Required stable ID for this manual send.'), retry_failed: retryFailed,
-    }, ['message', 'message_id']),
+    }, ['expected_owner_thread_id', 'message', 'message_id']),
     outputSchema: schema({ delivery, manual: { type: 'boolean', const: true }, notice_retryable: { type: 'boolean' }, notice_retry_action: noticeRetryAction, notice_error: outputText, notice_omitted: noticeOmitted,
       notice_status: { type: 'string', enum: ['submitted', 'failed', 'uncertain', 'pending'] },
       outcome: outcomeProperty, notice_outcome: outcomeProperty }, ['delivery', 'manual', 'notice_status']),
@@ -300,7 +303,7 @@ export const TOOLS = [
       session_id: textProperty('Exact original peer recipient ID (alias of target_id).', 512),
       target_id: textProperty('Exact original peer recipient ID (alias of session_id).', 512),
       message_id: idField('Original manual send ID.'),
-    }, ['message_id']),
+    }, ['expected_owner_thread_id', 'message_id']),
     outputSchema: schema({ delivery, manual: { type: 'boolean', const: true }, notice_retry_action: noticeRetryAction, notice_retryable: { type: 'boolean' }, notice_error: outputText, notice_omitted: noticeOmitted,
       notice_status: { type: 'string', enum: ['submitted', 'failed', 'uncertain', 'pending'] },
       outcome: outcomeProperty, notice_outcome: outcomeProperty }, ['delivery', 'manual', 'notice_status']),
@@ -346,7 +349,11 @@ function validateArguments(args, tool) {
     validateValue(args[name], specification.properties[name], name);
   }
   for (const name of specification.required) {
-    if (!Object.hasOwn(args, name)) throw new Error(`Missing required argument: ${name}`);
+    if (Object.hasOwn(args, name)) continue;
+    if (name === 'expected_owner_thread_id') {
+      throw new Error('Missing expected_owner_thread_id. Reload the bridge panel in this Codex chat before continuing.');
+    }
+    throw new Error(`Missing required argument: ${name}`);
   }
   if (PANEL_TARGET_TOOLS.has(tool.name)) {
     const hasSession = Object.hasOwn(args, 'session_id');
@@ -419,6 +426,14 @@ const rpcError = (id, code, message, reason) => ({ jsonrpc: '2.0', id: id ?? nul
 const rpcResult = (id, result) => ({ jsonrpc: '2.0', id, result });
 const invalidRequest = (id = null, text = 'Invalid JSON-RPC request.') => rpcError(id, -32600, text);
 const busy = id => rpcError(id, -32000, 'Bridge server is busy.', 'server_busy');
+
+function messageRows(message) {
+  if (message?.method !== 'tools/call' || !validId(message.id)) return 0;
+  const { name, arguments: args } = message.params ?? {};
+  if (name !== 'list_deliveries' && name !== 'panel_history') return 0;
+  const limit = args?.limit ?? (name === 'list_deliveries' ? 20 : 100);
+  return Number.isInteger(limit) && limit > 0 && limit <= (name === 'list_deliveries' ? 100 : maxMessageRows) ? limit : 0;
+}
 
 function envelope(message) {
   if (!object(message) || message.jsonrpc !== '2.0') return { error: invalidRequest() };
@@ -549,6 +564,8 @@ export async function runMcpServer({ input = process.stdin, output = process.std
   let outstanding = 0;
   let queuedBytes = 0;
   const requests = new Map();
+  let reservedRows = 0;
+  const waitingReads = new Map();
   const sends = new Set();
   let activeSend;
   let sendTick;
@@ -571,6 +588,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       request.call?.dispose();
     }
     requests.clear();
+    waitingReads.clear();
     sends.clear();
     clearImmediate(sendTick);
     replies.length = 0;
@@ -622,6 +640,7 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     blocked = false;
     flush();
     readInput();
+    scheduleReads();
     scheduleSend();
   }
 
@@ -768,6 +787,19 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     } catch { onError(); }
   }
 
+  function scheduleReads() {
+    // Let drain consume pending cancellations before starting another page.
+    if (stopped || blocked || flushing) return;
+    for (const [request, rows] of waitingReads) {
+      if (reservedRows + rows > maxMessageRows) break;
+      waitingReads.delete(request);
+      request.call.signal.removeEventListener('abort', request.abortQueued);
+      request.reservedRows = rows;
+      reservedRows += rows;
+      run(request);
+    }
+  }
+
   function scheduleSend() {
     if (stopped || blocked || activeSend || sendTick || !sends.size) return;
     // Give stdio a chance to deliver an already pending disconnect/cancellation
@@ -812,10 +844,12 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     const request = { message, controller, finish(reply) {
       if (request.finished || stopped) return;
       request.finished = true;
+      waitingReads.delete(request);
       sends.delete(request);
       request.call?.dispose();
       if (activeSend === request) activeSend = undefined;
       complete(controller.signal.aborted ? undefined : reply);
+      scheduleReads();
       scheduleSend();
     } };
     if (method === 'tools/call') {
@@ -835,7 +869,15 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     }
     requests.set(id, request);
     ids.push(id);
-    if (initialized && method === 'tools/call' && SENDING.includes(params?.name)) {
+    const rows = initialized && messageRows(message);
+    if (rows) {
+      request.abortQueued = () => {
+        if (!stopped) request.finish(rpcResult(id, errorResult(stopError(request.call.signal), params.name)));
+      };
+      request.call.signal.addEventListener('abort', request.abortQueued, { once: true });
+      waitingReads.set(request, rows);
+      scheduleReads();
+    } else if (initialized && method === 'tools/call' && SENDING.includes(params?.name)) {
       request.abortQueued = () => {
         if (stopped) return;
         const err = stopError(request.call.signal);
@@ -900,7 +942,10 @@ export async function runMcpServer({ input = process.stdin, output = process.std
       return;
     }
     const count = batch ? message.length : 1;
-    if (outstanding + count > maxOutstanding || queuedBytes + bytes > maxQueuedBytes) {
+    // A batch cannot release any rows until every member finishes. Reject a batch
+    // that would have to wait for its own reply, before starting any mutation.
+    if (outstanding + count > maxOutstanding || queuedBytes + bytes > maxQueuedBytes ||
+        (batch && message.reduce((rows, item) => rows + messageRows(item), 0) > maxMessageRows)) {
       // Busy batches admit no new requests, but their control notifications
       // still apply to work already admitted on this connection.
       if (batch) {
@@ -928,7 +973,10 @@ export async function runMcpServer({ input = process.stdin, output = process.std
     queuedBytes += bytes;
     const ids = [];
     const release = () => {
-      for (const id of ids) requests.delete(id);
+      for (const id of ids) {
+        reservedRows -= requests.get(id).reservedRows ?? 0;
+        requests.delete(id);
+      }
       queuedBytes -= bytes;
       outstanding -= count;
     };

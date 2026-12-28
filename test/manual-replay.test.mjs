@@ -160,6 +160,26 @@ test('MU28: abandoned supplementary reservation still binds the original text', 
   assert.deepEqual(transportCounts(fixture), noTransport);
 });
 
+test('ordinary replay preserves a stopped writer’s pre-primary claim for one explicit retry', windowsOnly, async t => {
+  const f = await setup(t);
+  const stopped = { send_status: 'sending', notice_status: 'pending', notice_attempted: false,
+    sender_pid: 2_147_483_647, writer_id: randomUUID(), attempt_id: randomUUID() };
+  for (const fields of [{ ...stopped, send_status: 'uncertain' }, { ...stopped, writer_id: undefined, attempt_id: undefined }]) {
+    seedSupplementary(f, fields);
+    assert.equal((await manualSend({ ...f.args, retry_failed: true }, f.context)).delivery.status, 'uncertain');
+  }
+  seedSupplementary(f, stopped);
+  assert.equal((await manualSend(f.args, f.context)).delivery.status, 'uncertain');
+  assert.deepEqual(transportCounts(f), noTransport);
+  assert.equal(primary(f), null);
+  for (let i = 0; i < 2; i++) {
+    const retry = await manualSend({ ...f.args, retry_failed: true }, f.context);
+    assert.equal(retry.delivery.status, 'submitted');
+  }
+  assert.equal(f.claude.messages.filter(entry => entry.message.type === 'user').length, 1);
+  assert.equal(f.notices.length, 1);
+});
+
 test('MU31: notice retry requires an explicit true marker', windowsOnly, async t => {
   for (const marker of [false, undefined, true]) {
     await t.test(marker === undefined ? 'missing' : String(marker), async sub => {

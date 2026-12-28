@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { main, parseToml, CLAUDE_SEND_PERMISSION, PLUGIN_NAME } from '../scripts/install.mjs';
+import { main, installApplications, prepareInstallation, parseToml, CLAUDE_SEND_PERMISSION, PLUGIN_NAME } from '../scripts/install.mjs';
 
 // Updates over an existing installation: fake application CLIs in a temporary home, never a real profile.
 const root = path.resolve(import.meta.dirname, '..');
@@ -86,6 +86,35 @@ test('IU01: an unreadable Codex configuration stops the installer before any cha
   }
 });
 
+test('Codex rejects malformed plugin tables without exposing their TOML keys', async t => {
+  const f = fixture(t);
+  for (const value of ['false', '{ enabled = "yes" }']) {
+    write(f.config, `[plugins]\n"private-market-name" = ${value}\n`);
+    await assert.rejects(main(['--codex'], f.options), error =>
+      /Cannot read the Codex configuration.*plugin table/.test(error.message) && !error.message.includes('private-market-name'));
+  }
+  assert.deepEqual(mutations(f.calls), []);
+});
+
+test('Codex and Antigravity reject relative binary overrides before staging or launching a client', async t => {
+  for (const key of ['MULTI_AGENT_BRIDGE_CODEX_BIN', 'MULTI_AGENT_BRIDGE_ANTIGRAVITY_BIN']) {
+    const f = fixture(t);
+    await assert.rejects(main(['--codex'], { ...f.options, env: { [key]: './local-cli' } }), /local absolute path/);
+    assert.deepEqual(f.calls, []);
+    assert.equal(fs.existsSync(f.stage), false);
+  }
+});
+
+test('Codex installation uses the explicitly selected executable without a Codex on PATH', async t => {
+  const f = fixture(t), preload = path.join(f.homeDir, 'cli.cjs'), mark = path.join(f.homeDir, 'called');
+  write(preload, `if (process.argv.includes('add')) require('node:fs').writeFileSync(${JSON.stringify(mark)}, 'yes'); process.exit(0);`);
+  const env = { PATH: f.homeDir, SystemRoot: process.env.SystemRoot, HOME: f.homeDir, USERPROFILE: f.homeDir,
+    CODEX_HOME: path.dirname(f.config), MULTI_AGENT_BRIDGE_CODEX_BIN: process.execPath,
+    NODE_OPTIONS: `--require="${preload.split(path.sep).join('/')}"` };
+  await main(['--codex'], { homeDir: f.homeDir, env, log() {} });
+  assert.equal(read(mark), 'yes');
+});
+
 test('IU01: native loader rejection of a scalar stops the install before staging', async t => {
   const f = fixture(t); write(f.config, 'when = 2026-13-40\n');
   const execute = (app, args) => { if (app === 'codex' && args.join(' ') === 'features list') throw new Error('invalid date'); return f.options.execute(app, args); };
@@ -160,6 +189,76 @@ function hook(t, name, replacement) {
   const original = fs[name]; fs[name] = replacement(original); t.after(() => { fs[name] = original; });
 }
 const busy = () => Object.assign(new Error('EBUSY fixture'), { code: 'EBUSY' });
+
+test('Codex never compensates a registration that appeared before plugin add', t => {
+  const f = fixture(t), undoNew = [], restorePrior = [];
+  write(f.config, '');
+  const disabled = `[plugins."${id}"]\nenabled = false\n`;
+  let reads = 0;
+  hook(t, 'readFileSync', original => (file, ...args) => {
+    if (file === f.config && ++reads === 2) write(f.config, disabled);
+    return original(file, ...args);
+  });
+  assert.throws(() => installApplications({ codex: true, marketplaceName: 'personal' },
+    { ...f.options, undoNew, restorePrior }), /turned off/);
+  for (const undo of undoNew) undo();
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(restorePrior, []);
+  assert.equal(read(f.config), disabled);
+});
+
+test('Codex compensation leaves registrations edited after plugin add alone', t => {
+  for (const edit of ['enabled = false', 'enabled = true\nlocal = "keep"']) {
+    const f = fixture(t), undoNew = [];
+    installApplications({ codex: true, marketplaceName: 'personal' }, { ...f.options, undoNew });
+    const edited = `[plugins."${id}"]\n${edit}\n`;
+    write(f.config, edited);
+    assert.throws(undoNew[0], /registration.*changed/);
+    assert.deepEqual(mutations(f.calls).map(call => call[2]), ['add']);
+    assert.equal(read(f.config), edited);
+  }
+});
+
+test('Codex compensates a partial plugin add only when its new table still matches', t => {
+  const f = fixture(t), undoNew = [];
+  const execute = (app, args) => {
+    f.options.execute(app, args);
+    if (args[1] === 'add') throw new Error('partial add');
+  };
+  assert.throws(() => installApplications({ codex: true, marketplaceName: 'personal' },
+    { ...f.options, execute, undoNew }), /partial add/);
+  undoNew[0]();
+  assert.deepEqual(mutations(f.calls).map(call => call[2]), ['add', 'remove']);
+  assert.equal(f.state.codex.size, 0);
+});
+
+for (const timing of ['rename retry', 'after move', 'cleanup retry']) {
+  test(`Stage rollback preserves concurrent edits on all providers during ${timing}`, t => {
+    const f = fixture(t);
+    const staged = prepareInstallation({ homeDir: f.homeDir, env: {}, antigravity: true, opencode: true,
+      liveUpgrade: { enabled: true, dirTimeoutMs: 500, fileTimeoutMs: 500 } });
+    const destinations = new Set([staged.destination, staged.antigravityDestination, staged.opencodeDestination]);
+    const moved = new Set(), edits = new Set();
+    const edit = dir => {
+      edits.add(dir);
+      write(path.join(dir, 'scripts/mcp.mjs'), 'keep my changes');
+    };
+    hook(t, 'renameSync', original => (from, to) => {
+      if (!destinations.has(from)) return original(from, to);
+      if (timing === 'rename retry' && !edits.has(from)) { edit(from); throw busy(); }
+      original(from, to);
+      moved.add(to);
+      if (timing === 'after move') edit(to);
+    });
+    hook(t, 'rmSync', original => (target, options) => {
+      if (timing === 'cleanup retry' && moved.has(target) && !edits.has(target)) { edit(target); throw busy(); }
+      return original(target, options);
+    });
+    assert.throws(() => staged.undo(), /stage changed/);
+    assert.equal(edits.size, 3);
+    for (const dir of edits) assert.equal(read(path.join(dir, 'scripts/mcp.mjs')), 'keep my changes');
+  });
+}
 
 test('IU05: a temporary-file cleanup error after the catalog is published is not a failed installation', async t => {
   const f = fixture(t);

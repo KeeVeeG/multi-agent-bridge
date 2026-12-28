@@ -10,6 +10,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
+  computeLsKey,
   findLiveAntigravityHostForLs,
   getAntigravityConversation,
   getAntigravityHosts,
@@ -19,6 +20,7 @@ import {
   sendToAntigravity,
   startAntigravityHostServer,
 } from '../lib/providers/antigravity/host.mjs';
+import { resolveAntigravityCaller } from '../lib/providers/antigravity/caller.mjs';
 import { createAntigravityListState, probeAntigravityLsHealth, sendAntigravityMessageDirect } from '../lib/providers/antigravity/client.mjs';
 import { antigravityProvider } from '../lib/providers/antigravity/index.mjs';
 import { CallDeadlineError, startCall } from '../lib/call-time.mjs';
@@ -27,6 +29,34 @@ import { runAntigravityHostSidecar } from '../scripts/antigravity-host.mjs';
 import { nativeFixture } from './native-helpers.mjs';
 
 const fakeCliPath = fileURLToPath(new URL('./fixtures/fake-antigravity-cli.mjs', import.meta.url));
+
+async function registerTestHost(t, { stateDir, lsAddress, csrfToken, respond }) {
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const generation = crypto.randomUUID();
+  const token = crypto.randomBytes(16).toString('hex');
+  const psk = Buffer.from(token, 'hex');
+  const server = https.createServer({
+    minVersion: 'TLSv1.2',
+    maxVersion: 'TLSv1.2',
+    ciphers: 'PSK-AES128-GCM-SHA256',
+    secureOptions: crypto.constants.SSL_OP_NO_TICKET,
+    pskCallback: (_sock, id) => (id === generation ? psk : null),
+  }, respond);
+  server.on('checkContinue', respond);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const lsKey = computeLsKey(lsAddress, csrfToken);
+  fs.writeFileSync(path.join(stateDir, 'antigravity-host.json'), JSON.stringify({
+    schemaVersion: 1,
+    pid: process.pid,
+    port: server.address().port,
+    generation,
+    token,
+    publishedAt: Date.now(),
+    lsKey,
+    hosts: [],
+  }));
+}
 
 async function mockLsServer(t, { csrfToken, conversations }) {
   const sockets = new Set();
@@ -600,6 +630,22 @@ test('3-surface lsKey merge: simultaneous App LS + IDE LS merge listings and rou
   assert.equal(directById.get('conv-ide-only')?.title, 'IDE Conversation');
   assert.equal(directById.get('conv-overlap')?.title, 'Newer IDE Copy', 'newer updated_at wins across surfaces');
 
+  // App can be both the direct surface and the newest sidecar while IDE owns the latest record.
+  const registry = path.join(fixture.stateDir, 'antigravity-host.json');
+  const published = JSON.parse(fs.readFileSync(registry));
+  published.hosts[0].publishedAt = published.publishedAt + 1;
+  fs.writeFileSync(registry, JSON.stringify(published));
+  for (const env of [appDirectEnv, {}]) {
+    const options = { stateDir: fixture.stateDir, env, conversationId: 'conv-overlap' };
+    const resolved = await resolveAntigravityTarget(options);
+    assert.equal(resolved.target.title, 'Newer IDE Copy');
+    assert.equal(resolved.host?.generation, ideHost.generation);
+    const sent = await sendToAntigravity({ ...options, text: 'latest surface', binary });
+    assert.equal(sent.targetStatus, 'running');
+  }
+  assert.equal(readJsonl(ideLog).length, 2);
+  assert.equal(readJsonl(appLog).length, 0);
+
   // Sending from App direct env to conv-ide-only: App LS returns 404 -> routes cleanly via IDE host!
   const crossSurfaceSend = await sendToAntigravity({
     stateDir: fixture.stateDir,
@@ -610,7 +656,7 @@ test('3-surface lsKey merge: simultaneous App LS + IDE LS merge listings and rou
   });
   assert.equal(crossSurfaceSend.status, 'submitted');
   assert.equal(crossSurfaceSend.targetStatus, 'running');
-  assert.equal(readJsonl(ideLog).length, 1);
+  assert.equal(readJsonl(ideLog).length, 3);
   assert.equal(readJsonl(appLog).length, 0);
 });
 
@@ -2095,39 +2141,17 @@ test('v2.1.1: /health version mismatch detection, backgroundIndex backfill on ho
   assert.equal(bgDiagEvents.length, 0, `background indexer must run outside request ALS context with 0 debug ls_rpc flushes; saw ${JSON.stringify(bgDiagEvents)}`);
   await host.close();
 
-  // 3b. Sidecar dedup_existing detects a legacy pre-2.1.1 host (no version field on /health) and logs version_mismatch!
+  // 3b. A compatible host with no version field remains usable with a version warning.
   const legacyStateDir = path.join(fixture.root, 'legacy-dedup-state');
-  fs.mkdirSync(legacyStateDir, { recursive: true, mode: 0o700 });
-  const legacyGen = crypto.randomUUID();
-  const legacyToken = crypto.randomBytes(16).toString('hex');
-  const legacyPsk = Buffer.from(legacyToken, 'hex');
-  const legacyServer = https.createServer({
-    minVersion: 'TLSv1.2',
-    maxVersion: 'TLSv1.2',
-    ciphers: 'PSK-AES128-GCM-SHA256',
-    secureOptions: crypto.constants.SSL_OP_NO_TICKET,
-    pskCallback: (_sock, id) => (id === legacyGen ? legacyPsk : null),
-  }, (req, res) => {
-    req.resume();
-    req.on('end', () => {
-      const body = Buffer.from(JSON.stringify({ ok: true, pid: process.pid, binaryAvailable: true, lsReachable: true }));
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': body.length });
-      res.end(body);
-    });
+  await registerTestHost(t, {
+    stateDir: legacyStateDir, lsAddress, csrfToken,
+    respond(req, res) {
+      req.resume();
+      req.on('end', () => res.end(JSON.stringify({
+        ok: true, pid: process.pid, binaryAvailable: true, lsReachable: true, callerRoles: true,
+      })));
+    },
   });
-  await new Promise(resolve => legacyServer.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => legacyServer.close(resolve)));
-  const legacyLsKey = crypto.createHmac('sha256', csrfToken).update(lsAddress).digest('hex').slice(0, 16);
-  fs.writeFileSync(path.join(legacyStateDir, 'antigravity-host.json'), JSON.stringify({
-    schemaVersion: 1,
-    pid: process.pid,
-    port: legacyServer.address().port,
-    generation: legacyGen,
-    token: legacyToken,
-    publishedAt: Date.now(),
-    lsKey: legacyLsKey,
-    hosts: [],
-  }));
   const dedupStderr = new PassThrough();
   let dedupText = '';
   dedupStderr.setEncoding('utf8').on('data', chunk => { dedupText += chunk; });
@@ -3237,6 +3261,70 @@ test('Antigravity sidecar startup keeps raw filesystem errors out of stderr', as
   const text = stderr.read().toString();
   assert.match(text, /failed to start/i);
   assert.equal(text.includes(marker), false);
+});
+
+test('Antigravity mixed-version hosts require explicit caller roles even at the same version', async t => {
+  const { stateDir } = await nativeFixture(t);
+  const csrfToken = 'test';
+  const { lsAddress } = await mockLsServer(t, {
+    csrfToken,
+    conversations: new Map([
+      ['child', { conversationId: 'child', parentConversationId: 'main' }],
+      ['main', { conversationId: 'main' }],
+    ]),
+  });
+  const version = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url))).version.split('+')[0];
+  const options = { stateDir, lsAddress, csrfToken };
+  let legacyLookups = 0;
+  await registerTestHost(t, {
+    ...options,
+    respond(req, res) {
+      let raw = '';
+      req.on('data', chunk => { raw += chunk; });
+      req.on('end', () => {
+        if (req.url === '/health') return res.end(JSON.stringify({ ok: true, lsReachable: true, version }));
+        legacyLookups++;
+        const { conversationId } = JSON.parse(raw);
+        res.end(JSON.stringify({ ok: true, result: { conversation_id: conversationId, archived: false } }));
+      });
+    },
+  });
+  const check = (conversationId, verify) => resolveAntigravityCaller({
+    stateDir, env: {}, metadata: { 'antigravity.google/conversation_id': conversationId },
+    toolName: verify ? 'send' : 'list_deliveries', args: {}, verify,
+  });
+  for (const verify of [false, true]) {
+    await assert.rejects(check('child', verify), { reason: 'caller_unverified' });
+  }
+  assert.equal(await findLiveAntigravityHostForLs(options), null);
+  const registry = path.join(stateDir, 'antigravity-host.json');
+  const legacy = JSON.parse(fs.readFileSync(registry));
+  fs.writeFileSync(registry, JSON.stringify({ ...legacy, publishedAt: Date.now() + 60_000 }));
+  const host = await startAntigravityHostServer({ ...options, env: {} });
+  t.after(() => host.close());
+  legacyLookups = 0;
+  assert.equal((await findLiveAntigravityHostForLs(options)).generation, host.generation);
+  for (const verify of [false, true]) {
+    await assert.rejects(check('child', verify), { reason: 'access_denied', subagent: true });
+    assert.equal((await check('main', verify)).conversationId, 'main');
+  }
+  assert.equal(legacyLookups, 0);
+});
+
+test('Antigravity host cannot confirm /send before accepting the body', async t => {
+  const { stateDir } = await nativeFixture(t);
+  let received = 0;
+  await registerTestHost(t, {
+    stateDir, lsAddress: '127.0.0.1:12345', csrfToken: 'test',
+    respond(req, res) {
+      assert.equal(req.headers.expect, '100-continue');
+      req.on('data', chunk => { received += chunk.length; });
+      res.end(JSON.stringify({ ok: true, result: { status: 'submitted', recipientId: 'target' } }));
+    },
+  });
+  await assert.rejects(sendToAntigravity({ stateDir, env: {}, conversationId: 'target', text: 'a'.repeat(20_000) }),
+    { reason: 'protocol_incompatible', deliveryUnknown: false });
+  assert.equal(received, 0);
 });
 
 test('Antigravity host rejects ambiguous or mismatched confirmations after a write', async t => {

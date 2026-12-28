@@ -197,11 +197,12 @@ test('A02: a second app refusal restores previous stage, catalog and new registr
   const f = fixture(t); prepareInstallation({ homeDir: f.homeDir, sourceRoot: root, codex: false, env: {} });
   const original = read(path.join(f.stage, 'package.json')); const catalog = JSON.stringify({ name: 'personal', plugins: [{ name: legacy, source: { source: 'local', path: `./plugins/${legacy}` } }] });
   fs.mkdirSync(path.dirname(f.catalog), { recursive: true }); fs.writeFileSync(f.catalog, catalog);
-  const registered = new Set(), calls = [];
+  const registered = new Set(), calls = [], config = path.join(f.homeDir, '.codex', 'config.toml');
+  fs.mkdirSync(path.dirname(config), { recursive: true });
   await assert.rejects(main([], { ...f.options, execute(app, args) {
     calls.push([app, ...args]); const [, action, id] = args;
-    if (app === 'codex' && action === 'add') registered.add(id);
-    if (app === 'codex' && action === 'remove') registered.delete(id);
+    if (app === 'codex' && action === 'add') { registered.add(id); fs.writeFileSync(config, `[plugins."${id}"]\nenabled = true\n`); }
+    if (app === 'codex' && action === 'remove') { registered.delete(id); fs.writeFileSync(config, ''); }
     if (app === 'claude' && action === 'marketplace') { if (id === 'add') registered.add('local-market'); if (id === 'remove') registered.delete('local-market'); }
     if (app === 'claude' && action === 'install') throw new Error('App refused fixture');
     return '[]';

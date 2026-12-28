@@ -6,8 +6,9 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { prepareInstallation } from '../scripts/install.mjs';
-import { buildPackages, zipEntries } from '../scripts/package.mjs';
+import { buildPackages, publishPackageOutputs, zipEntries } from '../scripts/package.mjs';
 import { runFixtureChild } from './fixture-child.mjs';
+import { basicAuthHeader, discoverOpenCodeRegistrations } from '../lib/providers/opencode/service.mjs';
 import { PLUGIN_NAME, PLUGIN_SCHEMA, MCP_SCHEMA, PORTABLE_RUNTIME_FILES, NATIVE_RUNTIME_FILES,
   antigravitySidecarConfig, checkManifests, compatibilityFiles, opencodeMcpServerEntry, syncManifests, validateCanonical } from '../scripts/manifests.mjs';
 
@@ -253,6 +254,30 @@ test('Claude MCP is plugin-only and forwards nonsecret context with supported en
   assert.doesNotMatch(JSON.stringify(codexVars), /TOKEN|PASSWORD|API_KEY/);
 });
 
+test('Codex projects a custom OpenCode state directory and service file without forwarding passwords', t => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json')));
+  const mcp = JSON.parse(fs.readFileSync(path.join(root, 'mcp.json')));
+  const server = compatibilityFiles(manifest, mcp)['.codex-plugin/plugin.json'].mcpServers[PLUGIN_NAME];
+  const home = fixture(t);
+  const state = path.join(home, 'custom state');
+  const file = path.join(state, 'opencode', 'service.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, json({ url: 'http://127.0.0.1:4141', pid: process.pid, password: 'fixture' }));
+  const host = { HOME: home, USERPROFILE: home, XDG_STATE_HOME: state,
+    MULTI_AGENT_BRIDGE_OPENCODE_PASSWORD: 'private-a', OPENCODE_SERVER_PASSWORD: 'private-b' };
+  const discover = () => {
+    const env = Object.fromEntries(Object.entries(host).filter(([name]) => server.env_vars.includes(name)));
+    return discoverOpenCodeRegistrations({ env: { ...env, ...server.env } }).registrations[0];
+  };
+  assert.equal(discover()?.authHeader, basicAuthHeader('opencode', 'fixture'));
+  delete host.XDG_STATE_HOME;
+  host.MULTI_AGENT_BRIDGE_OPENCODE_SERVICE_FILE = file;
+  assert.equal(discover()?.source, 'file');
+  host.MULTI_AGENT_BRIDGE_OPENCODE_URL = 'http://127.0.0.1:4242';
+  assert.equal(discover()?.source, 'env');
+  assert.equal(discover()?.authHeader, basicAuthHeader('opencode', ''));
+});
+
 test('publication metadata permits only bundled asset references and reviewed public links', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'plugin.json')));
   const mcp = JSON.parse(fs.readFileSync(path.join(root, 'mcp.json')));
@@ -417,6 +442,56 @@ test('local MCP source and generated OpenCode entries refuse credentials in URL 
     const refused = error => /nonsecret/.test(error.message) && !error.message.includes('synthetic-private');
     assert.throws(() => checkManifests(source, { checkNative: false, allowConfiguredSource: true }), refused);
     assert.throws(() => opencodeMcpServerEntry({ mcpScriptPath: '/opt/bridge/scripts/mcp.mjs', env }), refused);
+  }
+});
+
+function stagedOutputs(t) {
+  const destination = fixture(t);
+  const staging = path.join(destination, 'staging');
+  for (const [dir, value] of [[destination, 'old'], [staging, 'new']]) {
+    fs.mkdirSync(path.join(dir, 'marketplace'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'marketplace', 'marker'), value);
+  }
+  const files = ['first.zip', 'second.zip', 'third.zip', 'index'].map(name => ({ name, data: 'new' }));
+  for (const { name } of files) {
+    if (name !== 'third.zip') fs.writeFileSync(path.join(destination, name), 'old');
+  }
+  return { destination, staging, publish: () => publishPackageOutputs(destination, staging, files) };
+}
+
+for (const failing of ['second.zip', 'marketplace']) {
+  test(`package publication restores all prior outputs after a failed ${failing} rename`, t => {
+    const { destination, staging, publish } = stagedOutputs(t);
+    const rename = fs.renameSync;
+    const code = failing === 'second.zip' ? 'EBUSY' : 'EIO';
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (from === path.join(staging, failing)) throw Object.assign(new Error('fixture lock'), { code });
+      return rename(from, to);
+    });
+    assert.throws(publish, { code });
+    assert.deepEqual(fs.readdirSync(destination).sort(), ['first.zip', 'index', 'marketplace', 'second.zip', 'staging']);
+    for (const name of ['first.zip', 'second.zip', 'index', 'marketplace/marker']) {
+      assert.equal(fs.readFileSync(path.join(destination, name), 'utf8'), 'old');
+    }
+  });
+}
+
+test('package publication stages files before replacement and retries transient Windows locks', t => {
+  const { destination, staging, publish } = stagedOutputs(t);
+  const write = fs.writeFileSync;
+  let attempts = 0;
+  t.mock.method(fs, 'writeFileSync', (file, ...args) => {
+    if (file === path.join(staging, 'second.zip')) {
+      assert.equal(fs.readFileSync(path.join(destination, 'first.zip'), 'utf8'), 'old');
+      attempts++;
+      if (process.platform === 'win32' && attempts === 1) throw Object.assign(new Error('fixture lock'), { code: 'EBUSY' });
+    }
+    return write(file, ...args);
+  });
+  publish();
+  assert.equal(attempts, process.platform === 'win32' ? 2 : 1);
+  for (const name of ['first.zip', 'second.zip', 'third.zip', 'index', 'marketplace/marker']) {
+    assert.equal(fs.readFileSync(path.join(destination, name), 'utf8'), 'new');
   }
 });
 
@@ -662,6 +737,13 @@ test('the native archive installer stages an OpenCode runtime, skill, and openco
     probeInitialize(process.execPath, ocServer.command.slice(1), { cwd: directory, env: { ...env, ...ocServer.environment } }),
     built.version,
   );
+});
+
+test('OpenCode and Antigravity launchers preserve literal POSIX backslashes', () => {
+  const installRoot = '/opt/agent\\bridge';
+  const mcpScriptPath = installRoot + '/scripts/mcp.mjs';
+  assert.deepEqual(opencodeMcpServerEntry({ mcpScriptPath }).command, ['node', mcpScriptPath]);
+  assert.deepEqual(antigravitySidecarConfig({ installRoot }).args, [installRoot + '/scripts/antigravity-host.mjs']);
 });
 
 test('opencodeMcpServerEntry accepts POSIX/Windows local absolute paths and rejects UNC or Windows drive-relative paths', () => {

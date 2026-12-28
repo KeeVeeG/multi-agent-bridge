@@ -131,6 +131,50 @@ test('Desktop discovery never repeats a written RPC when its reply beats the tim
   assert.match(error.message, /list_threads reply timeout/);
 });
 
+test('Desktop keeps a decoded -32000 across attempt expiry but respects parent cancellation', async t => {
+  let now = 0, cancel = false;
+  const parent = new AbortController();
+  t.mock.method(performance, 'now', () => now);
+  const parse = JSON.parse;
+  t.mock.method(JSON, 'parse', (...args) => {
+    const result = parse(...args);
+    if (result?.error?.code === -32000) {
+      now += 16_000;
+      if (cancel) queueMicrotask(() => parent.abort());
+    }
+    return result;
+  });
+  const { calls, config, pipePath } = await desktopProbe(t, (method, { id }, socket) => {
+    if (method === 'list_threads') {
+      socket.write(encodeFrame({ jsonrpc: '2.0', id, error: { code: -32000, message: 'fixture' } }));
+      return true;
+    }
+  });
+  publishCodexHost({ stateDir: config.stateDir, pipePath, threadId: 'other-context' });
+  const list = () => codexProvider.list({}, { signal: parent.signal }, config);
+  await assert.rejects(list(), { reason: 'internal_error', message: /list_threads returned RPC error -32000/ });
+  cancel = true;
+  await assert.rejects(list(), { code: 'ABORT_ERR' });
+  assert.deepEqual(calls, ['tools/list', 'list_threads', 'list_threads']);
+});
+
+test('Desktop doctor reports the calling pipe stall even with a healthy registered alternative', async t => {
+  const current = await desktopProbe(t, (method, { id }, socket) => {
+    if (method === 'list_threads') {
+      socket.write(encodeFrame({ jsonrpc: '2.0', id, error: { code: -32000, message: 'fixture' } }));
+      return true;
+    }
+  });
+  const other = await desktopProbe(t, () => {});
+  publishCodexHost({ stateDir: current.config.stateDir, pipePath: other.pipePath, threadId: 'alternate' });
+  const who = { kind: 'codex', transport: 'desktop', threadId: 'context', pipePath: current.pipePath };
+  const report = await codexProvider.doctor({}, current.config, { who });
+  const check = report.checks.find(entry => entry.name === 'codex_context');
+  assert.notEqual(check.status, 'pass');
+  assert.match(check.detail, /list_threads returned RPC error -32000/);
+  assert.deepEqual(current.calls, ['tools/list', 'list_threads']);
+});
+
 test('Desktop does not repeat an unsupported RPC method across contexts on one pipe', async t => {
   const { calls, config, pipePath } = await desktopProbe(t, (method, { id }, socket) => {
     if (method === 'list_threads') {

@@ -168,11 +168,11 @@ function readJson(paths, directories, file, maxBytes, before, until = monotonicN
   }
 }
 
-function readLedger(paths, directories, cached = false) {
+function readLedger(paths, directories, cached = false, until) {
   const { file, threadId, app } = paths;
-  const stat = fileStat(file, MAX_LEDGER_BYTES);
+  const stat = fileStat(file, MAX_LEDGER_BYTES, until);
   const load = () => {
-    const value = readJson(paths, directories, file, MAX_LEDGER_BYTES, stat);
+    const value = readJson(paths, directories, file, MAX_LEDGER_BYTES, stat, until);
     if (!object(value) || value.schemaVersion !== 1 || value.owner_thread_id !== threadId ||
         (value.app !== undefined && typeof value.app !== 'string') || (value.app ?? 'claude') !== app ||
         !object(value.records)) {
@@ -187,9 +187,9 @@ function readLedger(paths, directories, cached = false) {
 const overflowFile = (paths, key) => path.join(paths.directory, `overflow-${key}.json`);
 const bodyFile = (paths, key) => path.join(paths.directory, `body-${key}.json`);
 
-function readOverflow(paths, directories, file, stat, cached = false) {
+function readOverflow(paths, directories, file, stat, cached = false, until) {
   const load = () => {
-    const value = readJson(paths, directories, file, MAX_OVERFLOW_BYTES, stat);
+    const value = readJson(paths, directories, file, MAX_OVERFLOW_BYTES, stat, until);
     if (!object(value) || value.schemaVersion !== 1 || value.owner_thread_id !== paths.threadId ||
         (value.app !== undefined && typeof value.app !== 'string') || (value.app ?? 'claude') !== paths.app ||
         !object(value.record) || (value.record.app !== undefined && typeof value.record.app !== 'string') ||
@@ -281,36 +281,25 @@ export function readManualEntry(paths, key) {
 
 // Reopen and verify the whole entry after a transient sharing violation. Keep
 // the cold index scan asynchronous so cancellation can interrupt a blocked read.
-async function readIndexEntry(file, signal) {
-  const until = monotonicNow() + READ_RETRY_MS;
-  for (;;) {
-    throwIfStopped(signal);
-    try {
-      const stat = await fs.promises.lstat(file, statOptions);
-      if (!stat.isFile() || stat.size > BigInt(MAX_OVERFLOW_BYTES)) throw new Error('Invalid overflow file.');
-      const handle = await fs.promises.open(file, readFlags);
-      try {
-        if (!sameVersion(stat, await handle.stat(statOptions))) throw new Error('Overflow file changed.');
-        const buffer = Buffer.alloc(Number(stat.size) + 1); let used = 0;
-        while (used < buffer.length) {
-          const { bytesRead } = await handle.read(buffer, used, buffer.length - used, used); if (!bytesRead) break; used += bytesRead;
-        }
-        if (used !== Number(stat.size) || !sameVersion(stat, await handle.stat(statOptions))) throw new Error('Overflow file changed.');
-        return parseLedger(buffer.subarray(0, used));
-      } finally { await handle.close(); }
-    } catch (error) {
-      const remaining = until - monotonicNow();
-      if (!isWindowsSharingError(error) || remaining <= 0) throw error;
-      try { await wait(Math.min(25, remaining), undefined, { signal }); }
-      catch (error) { throwIfStopped(signal); throw error; }
+async function readIndexEntry(file) {
+  const stat = await fs.promises.lstat(file, statOptions);
+  if (!stat.isFile() || stat.size > BigInt(MAX_OVERFLOW_BYTES)) throw new Error('Invalid overflow file.');
+  const handle = await fs.promises.open(file, readFlags);
+  try {
+    if (!sameVersion(stat, await handle.stat(statOptions))) throw new Error('Overflow file changed.');
+    const buffer = Buffer.alloc(Number(stat.size) + 1); let used = 0;
+    while (used < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, used, buffer.length - used, used); if (!bytesRead) break; used += bytesRead;
     }
-  }
+    if (used !== Number(stat.size) || !sameVersion(stat, await handle.stat(statOptions))) throw new Error('Overflow file changed.');
+    return parseLedger(buffer.subarray(0, used));
+  } finally { await handle.close(); }
 }
 
 // The key binds peer + message ID. A change to mutable receipt fields cannot move a
 // valid file to another peer. Cache only that membership, not its status or body.
 const peerIndexes = new Map();
-export async function selectedOverflow(paths, sessionId, signal) {
+async function selectedOverflow(paths, sessionId, signal, read) {
   const before = findDirectories(paths);
   if (!before) return { names: [], verify: () => { if (findDirectories(paths)) throw new Error('Manual directory changed.'); } };
   const generation = before.at(-1);
@@ -326,7 +315,7 @@ export async function selectedOverflow(paths, sessionId, signal) {
       const key = overflowName.exec(entry.name)?.[1]; if (!key) continue;
       throwIfStopped(signal);
       if (++count > 100000) throw new Error('Manual history index exceeds the safe read limit.');
-      const value = await readIndexEntry(path.join(paths.directory, entry.name), signal);
+      const value = await read(() => readIndexEntry(path.join(paths.directory, entry.name)));
       const peer = value?.record?.session_id, id = value?.record?.message_id;
       if (value?.schemaVersion !== 1 || value.owner_thread_id !== paths.threadId ||
           (value.app ?? 'claude') !== paths.app || (value?.record?.app ?? 'claude') !== paths.app ||
@@ -340,16 +329,17 @@ export async function selectedOverflow(paths, sessionId, signal) {
   return { names: index.peers.get(sessionId) ?? [], verify };
 }
 
-// A history page shares one retry budget across all detached bodies. Never sleep
-// synchronously while probing a body or rechecking the file after opening it.
-export async function loadManualBodies(loaders, signal) {
+// The index, selected metadata and both body formats share a single retry window.
+// Zero disables blocking waits inside every synchronous probe, including path rechecks.
+function pageReader(signal) {
   const probe = { until: 0, deferSharing: true };
   let until;
-  for (const load of loaders) {
+  return async load => {
     for (;;) {
       throwIfStopped(signal);
-      try { load(probe); break; }
+      try { return await load(probe); }
       catch (error) {
+        throwIfStopped(signal);
         if (!probe.deferSharing || !isWindowsSharingError(error)) throw error;
         const remaining = (until ??= monotonicNow() + READ_RETRY_MS) - monotonicNow();
         if (remaining <= 0) { probe.deferSharing = false; continue; }
@@ -357,42 +347,68 @@ export async function loadManualBodies(loaders, signal) {
         catch (error) { throwIfStopped(signal); throw error; }
       }
     }
+  };
+}
+
+export async function visitManualPage(paths, sessionId, signal, visit) {
+  const read = pageReader(signal);
+  const { names, verify } = await selectedOverflow(paths, sessionId, signal, read);
+  const readers = await read(({ until }) => entryReaders(paths, sessionId, names, until));
+  for (const load of readers) {
+    const entry = await read(load);
+    if (!entry) continue;
+    const loadMessage = visit(entry);
+    if (loadMessage) await read(loadMessage);
+  }
+  verify();
+}
+
+export function* readManualEntries(paths, sessionId) {
+  for (const load of entryReaders(paths, sessionId)) {
+    const entry = load();
+    if (entry) yield entry;
   }
 }
 
-export function* readManualEntries(paths, sessionId, names) {
+function entryReaders(paths, sessionId, names, until) {
   const directories = findDirectories(paths);
-  if (!directories) return;
-  const records = readLedger(paths, directories, true).records;
+  if (!directories) return [];
+  const records = readLedger(paths, directories, true, until).records;
+  return readersForSnapshot(paths, directories, records, sessionId, names);
+}
+
+function* readersForSnapshot(paths, directories, records, sessionId, names) {
   const overflowKeys = new Set();
   const bulk = { until: monotonicNow() + READ_RETRY_MS };
   for (const name of names ?? fs.readdirSync(paths.directory)) {
     const key = overflowName.exec(name)?.[1];
     if (!key) continue;
     const file = path.join(paths.directory, name);
-    const stat = fileStat(file, MAX_OVERFLOW_BYTES);
-    const metadata = overflowMetadata.read(cacheKey(paths, file), stat, () => {
-      const { message, ...record } = readOverflow(paths, directories, file, stat, true);
-      return { value: { record, embedded: message !== undefined }, weight: Buffer.byteLength(JSON.stringify(record)) };
-    });
-    if (!metadata) continue;
-    overflowKeys.add(key);
-    const { record, embedded } = metadata;
-    if (sessionId !== undefined && record.session_id !== sessionId) continue;
-    const legacy = records[key];
-    yield [key, record, legacy, (probe = bulk) => {
-      if (embedded) {
-        const current = fileStat(file, MAX_OVERFLOW_BYTES);
-        if (!current || !sameVersion(current, stat)) throw new Error('Manual bridge overflow changed during access.');
-        return readOverflow(paths, directories, file, current, true).message;
-      }
-      return readBody(paths, directories, key, record, probe) ??
-        (legacy?.fingerprint === record.fingerprint ? legacy.message : undefined);
-    }];
+    yield (probe = bulk) => {
+      const stat = fileStat(file, MAX_OVERFLOW_BYTES, probe.until);
+      const metadata = overflowMetadata.read(cacheKey(paths, file), stat, () => {
+        const { message, ...record } = readOverflow(paths, directories, file, stat, true, probe.until);
+        return { value: { record, embedded: message !== undefined }, weight: Buffer.byteLength(JSON.stringify(record)) };
+      });
+      if (!metadata) return;
+      overflowKeys.add(key);
+      const { record, embedded } = metadata;
+      if (sessionId !== undefined && record.session_id !== sessionId) return;
+      const legacy = records[key];
+      return [key, record, legacy, (bodyProbe = bulk) => {
+        if (embedded) {
+          const current = fileStat(file, MAX_OVERFLOW_BYTES, bodyProbe.until);
+          if (!current || !sameVersion(current, stat)) throw new Error('Manual bridge overflow changed during access.');
+          return readOverflow(paths, directories, file, current, true, bodyProbe.until).message;
+        }
+        return readBody(paths, directories, key, record, bodyProbe) ??
+          (legacy?.fingerprint === record.fingerprint ? legacy.message : undefined);
+      }];
+    };
   }
   for (const [key, record] of Object.entries(records)) {
     if (!overflowKeys.has(key) && (sessionId === undefined || record?.session_id === sessionId)) {
-      yield [key, record, undefined, (probe = bulk) => record.message === undefined ? readBody(paths, directories, key, record, probe) : record.message];
+      yield () => [key, record, undefined, (probe = bulk) => record.message === undefined ? readBody(paths, directories, key, record, probe) : record.message];
     }
   }
   assertDirectories(paths, directories);

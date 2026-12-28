@@ -1,7 +1,10 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { hasUnsafeNodeDebug, UNSAFE_NODE_DEBUG_ADVICE } from '../lib/node-debug.mjs';
+import { cleanBaseEnv } from '../test/fixture-env.mjs';
 
 // Explicit discovery keeps scratch copies and release builds outside the suite.
 // Pass concrete paths so Node 20 on Windows does not need shell glob expansion.
@@ -11,26 +14,18 @@ const tests = fs.readdirSync(path.join(root, 'test'))
 if (!tests.length) throw new Error('No tests found in test/.');
 // The lock-recovery stress tests already run several child processes. Running
 // every file concurrently can exhaust their bounded lock-acquisition deadline.
-// Running inside a Claude Code, Codex, Antigravity, or OpenCode session must not lend its runtime identity to the fixtures.
-const env = { ...process.env };
-for (const name of Object.keys(env)) {
-  const key = process.platform === 'win32' ? name.toUpperCase() : name;
-  if (
-    key.startsWith('MULTI_AGENT_BRIDGE_') ||
-    key.startsWith('CLAUDE_CODEX_BRIDGE_') ||
-    key.startsWith('CODEX_CLAUDE_BRIDGE_') ||
-    key.startsWith('ANTIGRAVITY_') ||
-    key.startsWith('OPENCODE_') ||
-    key.startsWith('CLAUDE_CODE_MESSAGING_') ||
-    key === 'CODEX_APP_TOOLS_PIPE_PATH' ||
-    key === 'CODEX_THREAD_ID' ||
-    key === 'XDG_CONFIG_HOME' ||
-    key === 'XDG_STATE_HOME'
-  ) {
-    delete env[name];
+// The parent can log the entire child environment before the runner even starts.
+if (hasUnsafeNodeDebug()) {
+  process.stderr.write(`Before running tests, ${UNSAFE_NODE_DEBUG_ADVICE}\n`);
+  process.exitCode = 1;
+} else {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'multi-agent-bridge-tests-'));
+  try {
+    const result = spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...tests],
+      { cwd: root, stdio: 'inherit', windowsHide: true, env: cleanBaseEnv(home) });
+    if (result.error) throw result.error;
+    process.exitCode = result.status ?? 1;
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
-env.MULTI_AGENT_BRIDGE_DAEMON = 'off';
-const result = spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...tests], { cwd: root, stdio: 'inherit', windowsHide: true, env });
-if (result.error) throw result.error;
-process.exitCode = result.status ?? 1;

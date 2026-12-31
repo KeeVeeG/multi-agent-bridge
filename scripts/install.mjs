@@ -100,13 +100,13 @@ const runtimeFiles = NATIVE_RUNTIME_FILES;
 export { runtimeFiles as RUNTIME_FILES };
 const antigravityCopiedFiles = COMMON_RUNTIME_FILES.filter(relative => ![
   '.codex-plugin/plugin.json', '.claude-plugin/plugin.json', 'package.json', 'hooks/hooks.json', 'hooks/receive.js', 'README.md',
-  'scripts/install.mjs', 'scripts/manifests.mjs',
+  'scripts/install.mjs', 'scripts/install-dsh.mjs', 'scripts/manifests.mjs',
 ].includes(relative));
 const antigravityRuntimeFiles = ['plugin.json', 'mcp_config.json', 'hooks.json', 'config/plugin-source.json', 'config/mcp-source.json', 'package.json', 'README.md', ...antigravityCopiedFiles];
 const OPENCODE_SCHEMA = 'https://opencode.ai/config.json';
 const opencodeCopiedFiles = COMMON_RUNTIME_FILES.filter(relative => ![
   '.codex-plugin/plugin.json', '.claude-plugin/plugin.json', 'package.json', 'hooks/hooks.json', 'hooks/receive.js',
-  'scripts/install.mjs', 'scripts/manifests.mjs',
+  'scripts/install.mjs', 'scripts/install-dsh.mjs', 'scripts/manifests.mjs',
 ].includes(relative));
 const opencodeRuntimeFiles = ['config/plugin-source.json', 'config/mcp-source.json', 'package.json', ...opencodeCopiedFiles];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);

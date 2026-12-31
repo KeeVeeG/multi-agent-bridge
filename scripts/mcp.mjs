@@ -348,7 +348,7 @@ function validateValue(value, specification, name) {
 
 const PANEL_TARGET_TOOLS = new Set(['panel_history', 'panel_send', 'panel_retry_notice']);
 
-function validateArguments(args, tool) {
+export function validateArguments(args, tool) {
   if (!object(args)) throw new Error('Tool arguments must be an object.');
   const specification = tool.inputSchema;
   for (const name of Object.keys(args)) {
@@ -409,9 +409,10 @@ const reloadAdvice = {
   'codex-terminal': 'Restart this Codex CLI session.',
   'codex-desktop': 'Fully quit and reopen Codex Desktop; closing only its window does not load the update.',
   antigravity: 'Restart Antigravity or reload its MCP server connection.',
+  dsh: 'Reload the bridge bundle in DeepSeek Harness.',
   opencode: 'Quit and reopen OpenCode (and run `opencode service restart` if the background service is running).',
 };
-async function executeDefault(name, args, context) {
+export async function executeDefault(name, args, context) {
   if (name !== 'bridge_doctor') return executeBridgeTool(name, args, context);
   // An app may run an immutable cache copy. Only a local installer pins its authoritative stage.
   const root = readEnvLast(context.env, 'MULTI_AGENT_BRIDGE_INSTALL_ROOT', context.platform);

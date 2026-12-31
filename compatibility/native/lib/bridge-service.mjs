@@ -14,9 +14,10 @@ import { antigravityConversationId, hasAntigravityCallerMetadata, hasAntigravity
 import { callerSessionId, resolveClaudeCaller } from './providers/claude/sessions.mjs';
 import { publishCodexHost } from './providers/codex/host.mjs';
 import { codexIdentity, codexThreadId, hasCodexCallerMetadata, shouldReportTerminalUnavailable } from './providers/codex/index.mjs';
+import { dshModelId } from './providers/dsh/messages.mjs';
 import { readEnv } from './providers/opencode/binary.mjs';
 import { hasOpenCodeCallerMetadata, resolveOpenCodeCaller } from './providers/opencode/caller.mjs';
-import { antigravityProvider, claudeProvider, codexProvider, DEFAULT_PANEL_APP, getPeerProvider, getProvider, opencodeProvider, panelProviderDescriptors, PEER_PROVIDER_IDS, PROVIDER_IDS, PROVIDERS } from './providers/index.mjs';
+import { antigravityProvider, claudeProvider, codexProvider, DEFAULT_PANEL_APP, getPeerProvider, getProvider, opencodeProvider, dshProvider, panelProviderDescriptors, PEER_PROVIDER_IDS, PROVIDER_IDS, PROVIDERS } from './providers/index.mjs';
 import { ensureStateDirectory, stateDirectoryPrivacyWarning, stateDirectoryWarning } from './state-directory.mjs';
 import { inspectStateLocks } from './state-lock.mjs';
 import { defaultStateDir, ledgerAt } from './store.mjs';
@@ -116,6 +117,9 @@ function shouldUseOpenCodeCaller(context, config, meta) {
 const hasReason = reason => typeof reason === 'string' && Object.hasOwn(REASONS, reason);
 
 function callerRouting(context, config) {
+  // Only the in-process DSH bundle supplies this closure. Never infer a DSH
+  // identity from a model argument, environment variable, or MCP metadata.
+  if (typeof context.dshCaller === 'function') return { meta: {}, isDshCaller: true };
   const meta = context.metadata || {};
   if (Object.hasOwn(meta, 'claudecode/agentId') || Object.hasOwn(meta, 'claudecode/parentToolUseId')) {
     throw failure('Only main Claude Code conversations may use bridge tools; subagent calls are refused.', 'access_denied');
@@ -135,10 +139,12 @@ function callerRouting(context, config) {
 async function identifyCaller(context, config, toolCallInfo) {
   setCallPhase(context.signal, 'caller');
   return diagSpan({ comp: 'service', phase: 'caller' }, async span => {
-    const { meta, hasCodexMetadata, allowCodexMeta, isAgCaller, isOcCaller } = callerRouting(context, config);
+    const { meta, hasCodexMetadata, allowCodexMeta, isAgCaller, isOcCaller, isDshCaller } = callerRouting(context, config);
     const codexPipePath = readEnvLast(config.env, 'CODEX_APP_TOOLS_PIPE_PATH', config.platform);
     let who;
-    if (allowCodexMeta && codexPipePath) {
+    if (isDshCaller) {
+      who = { kind: 'dsh', sessionId: context.dshCaller(), dshModel: dshModelId(context.dshModel) };
+    } else if (allowCodexMeta && codexPipePath) {
       who = { kind: 'codex', transport: 'desktop', ...codexIdentity(meta, { ...config.env, CODEX_APP_TOOLS_PIPE_PATH: codexPipePath }) };
     } else if (allowCodexMeta) {
       const threadId = codexThreadId(meta);
@@ -377,7 +383,7 @@ async function bridgeDoctor(context, config) {
     const add = (name, status, detail, reason) => checks.push({ name, status, detail, ...(status === 'pass' ? {} : { reason }) });
     const supportedPlatform = ['win32', 'darwin'].includes(config.platform);
     add('platform', supportedPlatform ? 'pass' : 'fail',
-      config.platform === 'win32' ? 'Claude Code, Codex, Google Antigravity, and OpenCode transports are supported on Windows.'
+      config.platform === 'win32' ? 'Claude Code, Codex, Google Antigravity, OpenCode, and DeepSeek Harness transports are supported on Windows.'
         : config.platform === 'darwin' ? 'macOS uses Claude Unix inboxes, Google Antigravity loopback hosts, OpenCode local services, and an operator-configured Codex SSH host.'
         : 'Multi-Agent Bridge transports and process identity verification are supported on Windows and macOS.', 'setup_incomplete');
     const state = inspectStateDirectory(config.stateDir);
@@ -396,7 +402,8 @@ async function bridgeDoctor(context, config) {
     const explicitOcClient = isExplicitClient(context, config.env, 'opencode', config.platform);
     const explicitAgClient = isExplicitClient(context, config.env, 'antigravity', config.platform);
     const codexPipePath = readEnvLast(config.env, 'CODEX_APP_TOOLS_PIPE_PATH', config.platform);
-    let application = usesClaudeIdentity(context, config.env) ? 'claude'
+    let application = typeof context.dshCaller === 'function' ? 'dsh'
+      : usesClaudeIdentity(context, config.env) ? 'claude'
       : explicitOcClient ? 'opencode'
       : explicitAgClient ? 'antigravity'
       : (codexPipePath && hasCodexCallerMetadata(doctorMeta)) ? 'codex'
@@ -577,7 +584,7 @@ async function bridgeDoctor(context, config) {
         subBudget.dispose();
       }
     };
-    const [permissions, codex, claude, antigravity, opencode] = await Promise.all([
+    const [permissions, codex, claude, antigravity, opencode, dsh] = await Promise.all([
       privacy,
       runProviderDoctor(codexProvider, {
         deadlineMs: budgets.codexMs ?? CALL_DEADLINE_MS,
@@ -602,6 +609,11 @@ async function bridgeDoctor(context, config) {
         checkRelevant: subSignal => opencodeProvider.isRelevant(config, { who, application, signal: subSignal, platform: config.platform }),
         runDoctor: subSignal => opencodeProvider.doctor(context, config, { who, signal: subSignal }),
       }),
+      runProviderDoctor(dshProvider, {
+        deadlineMs: 6000,
+        checkRelevant: () => dshProvider.isRelevant(config, { who, application }),
+        runDoctor: subSignal => dshProvider.doctor(context, config, { dshSender: who ? sender(who) : undefined, signal: subSignal }),
+      }),
     ]);
     throwIfStopped(signal);
     if (registrationError && (registrationError.reason === 'state_unavailable' ||
@@ -615,6 +627,7 @@ async function bridgeDoctor(context, config) {
       { id: 'claude', report: claude, ready: Boolean(claude.reachable) },
       ...(antigravity ? [{ id: 'antigravity', report: antigravity, ready: Boolean(antigravity.reachable) && Boolean(antigravity.binaryAvailable) }] : []),
       ...(opencode ? [{ id: 'opencode', report: opencode, ready: Boolean(opencode.reachable) }] : []),
+      ...(dsh ? [{ id: 'dsh', report: dsh, ready: Boolean(dsh.reachable) }] : []),
     ];
     const byId = Object.fromEntries(providerStatus.map(entry => [entry.id, entry]));
     const downgradePeer = peerChecks => peerChecks.map(check => (
@@ -636,12 +649,12 @@ async function bridgeDoctor(context, config) {
     let outboundDiagnosis;
     if (who && !anyOtherPeerReady) {
       if (who.kind === 'claude') {
-        const altDiag = antigravity?.diagnosis ?? opencode?.diagnosis;
+        const altDiag = antigravity?.diagnosis ?? opencode?.diagnosis ?? dsh?.diagnosis;
         outboundDiagnosis = (altDiag && (!codex.diagnosis || codexUnused))
           ? altDiag
           : (codex.diagnosis ?? altDiag);
       } else if (who.kind === 'codex') {
-        const altDiag = antigravity?.diagnosis ?? opencode?.diagnosis;
+        const altDiag = antigravity?.diagnosis ?? opencode?.diagnosis ?? dsh?.diagnosis;
         outboundDiagnosis = (altDiag && (!claude.diagnosis || claudeUnused))
           ? altDiag
           : (claude.diagnosis ?? altDiag);
@@ -650,9 +663,12 @@ async function bridgeDoctor(context, config) {
         if (ownDiag) {
           outboundDiagnosis = ownDiag;
         } else {
-          const peerNames = PROVIDER_IDS.filter(id => id !== who.kind).map(id => PROVIDERS[id].displayName);
+          // DSH is a separately enabled bundle. Starting a conversation alone
+          // cannot create a route when the bundle has never been activated.
+          const peerNames = PROVIDER_IDS.filter(id => id !== who.kind && (id !== 'dsh' || dsh))
+            .map(id => PROVIDERS[id].displayName);
           const peerList = peerNames.length <= 1 ? peerNames[0] : `${peerNames.slice(0, -1).join(', ')}, or ${peerNames.at(-1)}`;
-          const otherAltDiag = who.kind === 'antigravity' ? opencode?.diagnosis : antigravity?.diagnosis;
+          const otherAltDiag = [antigravity, opencode, dsh].find(peer => peer?.diagnosis)?.diagnosis;
           outboundDiagnosis = (!codexUnused && codex.diagnosis)
             || (!claudeUnused && claude.diagnosis)
             || otherAltDiag
@@ -745,6 +761,13 @@ async function listConversations(args, context, config) {
   }
   const { meta, notClaude, allowCodexMeta, isAgCaller, isOcCaller } = callerRouting(context, config);
   setCallPhase(context.signal, 'caller');
+  // A DSH host may expose a different catalog to each peer. Resolve the
+  // caller just once, before consuming any application-specific hook record.
+  if (provider.id === 'dsh') {
+    const who = await caller(context, config, { publish: false, toolCallInfo: { name: 'list_conversations', args, verify: false } });
+    setCallPhase(context.signal, 'route');
+    return provider.list(args, { ...context, dshSender: sender(who) }, config);
+  }
   // Best-effort consume a matching Antigravity PreToolUse entry so it doesn't linger,
   // without failing read-only listings of another app when caller identity isn't needed.
   if (isAgCaller) {

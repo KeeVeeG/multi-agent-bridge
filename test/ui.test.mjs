@@ -1190,7 +1190,7 @@ test('OpenCode works out-of-the-box in ui/bridge.html with zero UI edits across 
 
   const filters = h.node('provider-filters');
   assert.equal(filters.hidden, false);
-  assert.deepEqual(filters.children.map(p => p.textContent), ['All', 'Claude', 'Antigravity', 'OpenCode']);
+  assert.deepEqual(filters.children.map(p => p.textContent), ['All', 'Claude', 'Antigravity', 'OpenCode', 'DSH']);
   const ocPill = filters.children.find(p => p.dataset.filterApp === 'opencode');
   const ocDot = descendants(ocPill).find(n => n.className === 'app-dot');
   assert.equal(ocDot.style.backgroundColor, '#10B981');
@@ -2101,7 +2101,7 @@ test('R5-P2#5: retrying a recorded failed message displays Sending… instead of
   assert.doesNotMatch(h.node('timeline').textContent, /Not sent|Sending…/);
 });
 
-test('R5-P2#6: #demo includes OpenCode provider and chat, and bridge SVG icons represent all 4 registered providers', async () => {
+test('R5-P2#6: #demo includes OpenCode and DSH chats and preserves existing bridge SVG accents', async () => {
   // 1. #demo mode exposes OpenCode in provider filters and demo chats.
   const d = harness('#demo');
   await flush();
@@ -2109,7 +2109,7 @@ test('R5-P2#6: #demo includes OpenCode provider and chat, and bridge SVG icons r
 
   const filters = d.node('provider-filters');
   assert.equal(filters.hidden, false);
-  assert.deepEqual(filters.children.map(p => p.textContent), ['All', 'Claude', 'Antigravity', 'OpenCode']);
+  assert.deepEqual(filters.children.map(p => p.textContent), ['All', 'Claude', 'Antigravity', 'OpenCode', 'DSH']);
   const ocPill = filters.children.find(p => p.dataset.filterApp === 'opencode');
   assert.ok(ocPill);
   const ocDot = descendants(ocPill).find(n => n.className === 'app-dot');
@@ -2126,6 +2126,16 @@ test('R5-P2#6: #demo includes OpenCode provider and chat, and bridge SVG icons r
   await flush();
   assert.equal(d.outgoing.length, 0);
   assert.ok(bubbles(d).some(n => n.textContent === 'OpenCode demo reply'));
+
+  const dshPill = filters.children.find(p => p.dataset.filterApp === 'dsh');
+  assert.equal(descendants(dshPill).find(n => n.className === 'app-dot').style.backgroundColor, '#2563EB');
+  dshPill.dispatch('click');
+  assert.deepEqual(d.node('chat-list').children.map(n => [n.dataset.app, n.dataset.sessionId]), [['dsh', 'demo-dsh-chat']]);
+  d.node('chat-list').children[0].dispatch('click');
+  await flush();
+  assert.equal(d.node('composer-dest').textContent, 'To “Session routing” in DeepSeek Harness');
+  assert.ok(bubbles(d).some(n => n.textContent.includes('review session')));
+  assert.equal(d.outgoing.length, 0);
 
   // 2. Both light and dark bridge SVG icons preserve dimensions/viewBox/accents and include OpenCode (#10B981).
   const lightSvg = fs.readFileSync(new URL('../assets/bridge.svg', import.meta.url), 'utf8');

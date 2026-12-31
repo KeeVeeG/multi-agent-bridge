@@ -266,6 +266,7 @@ export async function deliver({ route, messageId, message, who, context, config,
   const antigravityText = codexPeerContent({
     fromKind: who.kind,
     fromId: route.from.id,
+    fromModel: who.dshModel,
     bridgeMessageId: messageId,
     body: message,
     remote,
@@ -386,7 +387,7 @@ export async function doctor(context, config, state = {}) {
     } else if (isExitedHost) {
       next_action = 'The previously registered Antigravity bridge host exited (Antigravity or its Language Server may have restarted). Relaunch node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs as a background daemon from a current Antigravity chat shell, or in Antigravity App ensure multi-agent-bridge-host is enabled under "sidecars" in ~/.gemini/config/config.json and restart.';
     } else {
-      next_action = 'Start the Antigravity bridge host so Claude Code, Codex, and OpenCode can list and message Antigravity conversations: in Antigravity App, enable "sidecars": { "multi-agent-bridge-host": { "enabled": true } } in ~/.gemini/config/config.json and restart; in Antigravity IDE, App, or CLI, start node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs as a background daemon from an Antigravity chat shell (outbound sends from Antigravity to Claude Code, Codex, and OpenCode still work via hooks without a host).';
+      next_action = 'Start the Antigravity bridge host so Claude Code, Codex, OpenCode, and DeepSeek Harness can list and message Antigravity conversations: in Antigravity App, enable "sidecars": { "multi-agent-bridge-host": { "enabled": true } } in ~/.gemini/config/config.json and restart; in Antigravity IDE, App, or CLI, start node ~/.gemini/config/plugins/multi-agent-bridge/scripts/antigravity-host.mjs as a background daemon from an Antigravity chat shell (outbound sends from Antigravity to Claude Code, Codex, OpenCode, and DeepSeek Harness still work via hooks without a host).';
     }
     diagnosis = { reason: hostReason, next_action };
   } else if (!probe.binaryAvailable) {

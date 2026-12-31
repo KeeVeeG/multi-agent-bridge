@@ -13,7 +13,7 @@
   },
   "private": true,
   "type": "module",
-  "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, Google Antigravity, and OpenCode conversations.",
+  "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, Google Antigravity, OpenCode, and DeepSeek Harness conversations.",
   "engines": {
     "node": ">=20"
   },

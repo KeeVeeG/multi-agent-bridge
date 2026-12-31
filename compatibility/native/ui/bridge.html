@@ -1774,11 +1774,13 @@
       handoff_tooltip: 'The bridge handed this message to the Antigravity conversation. Antigravity may queue or reject it; this is not a read receipt.' },
     { id: 'opencode', display_name: 'OpenCode', short_name: 'OpenCode', direction: 'to_opencode', accent: '#10B981', paginates_live: true,
       handoff_tooltip: 'The bridge queued this message in the OpenCode session inbox. OpenCode will process it on its schedule; this is not a read receipt.' },
+    { id: 'dsh', display_name: 'DeepSeek Harness', short_name: 'DSH', direction: 'to_dsh', accent: '#2563EB' },
   ];
   const demoChats = [
     { app: 'claude', session_id: 'demo-interface', title: 'Multi-Agent Bridge UI', cwd: 'C:/Projects/multi-agent-bridge', live: true, last_contact_at: demoNow - 300000, last_activity_at: demoNow - 180000 },
     { app: 'antigravity', session_id: 'demo-ag-chat', title: 'Antigravity integration', cwd: '', project_id: 'multi-agent-bridge', status: 'idle', live: true, last_contact_at: demoNow - 450000, last_activity_at: demoNow - 240000 },
     { app: 'opencode', session_id: 'demo-oc-chat', title: 'OpenCode bridge session', cwd: 'C:/Projects/multi-agent-bridge', status: 'idle', live: true, last_contact_at: demoNow - 600000, last_activity_at: demoNow - 360000 },
+    { app: 'dsh', session_id: 'demo-dsh-chat', title: 'Session routing', cwd: 'C:/Projects/multi-agent-bridge', status: 'idle', live: true, last_contact_at: demoNow - 900000, last_activity_at: demoNow - 720000 },
     { app: 'claude', session_id: 'demo-review', title: 'Change review', cwd: 'C:/Projects/multi-agent-bridge', live: true, last_contact_at: demoNow - 3600000, last_activity_at: demoNow - 3200000 },
     { app: 'claude', session_id: 'demo-archive', title: 'Plugin research', cwd: 'C:/Projects/research', live: false, last_contact_at: demoNow - 86400000, last_activity_at: demoNow - 86400000 },
     { app: 'claude', session_id: 'demo-new', title: 'New Code session', cwd: 'C:/Projects/prototype', live: true, last_contact_at: null, last_activity_at: demoNow - 60000 },
@@ -1797,6 +1799,10 @@
     [chatKey('opencode', 'demo-oc-chat'), [
       { id: 'demo-oc-a', direction: 'to_opencode', message: 'Can you confirm the OpenCode v2 local service discovery and queued delivery tests?', created_at: demoNow - 600000, status: 'submitted', manual: true, accepted_into_queue: true, notice_status: 'submitted' },
       { id: 'demo-oc-b', direction: 'to_codex', message: 'Confirmed. Service discovery, session pagination, and queued delivery all pass.', created_at: demoNow - 360000, status: 'submitted' },
+    ]],
+    [chatKey('dsh', 'demo-dsh-chat'), [
+      { id: 'demo-dsh-a', direction: 'to_dsh', message: 'Are both conversations open in DeepSeek Harness?', created_at: demoNow - 900000, status: 'submitted' },
+      { id: 'demo-dsh-b', direction: 'to_codex', message: 'Yes. Only the review session received your message.', created_at: demoNow - 720000, status: 'submitted' },
     ]],
     [chatKey('claude', 'demo-review'), [{ id: 'demo-review-a', direction: 'to_codex', message: 'Review complete. You can leave a draft reply in this conversation and return later.', created_at: demoNow - 3200000, status: 'submitted' }]],
     [chatKey('claude', 'demo-archive'), [{ id: 'demo-archive-a', direction: 'to_codex', message: 'Research complete. This session is closed, but the conversation history is saved.', created_at: demoNow - 86400000, status: 'submitted' }]],

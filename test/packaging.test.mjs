@@ -107,7 +107,7 @@ test('manifest and catalog texts name every supported client or none', () => {
   for (const text of [face.longDescription, codex.interface.longDescription]) {
     for (const client of [/desktop apps/, /IDEs/, /terminals/]) assert.match(text, client, text);
   }
-  assert.ok(['claude-code', 'codex', 'antigravity', 'opencode'].every(keyword => manifest.keywords.includes(keyword)));
+  assert.ok(['claude-code', 'codex', 'antigravity', 'opencode', 'deepseek-harness'].every(keyword => manifest.keywords.includes(keyword)));
 });
 
 test('portable configuration rejects native-only fields, unknown schemas, and reserved environment overrides', () => {
@@ -185,17 +185,19 @@ test('release ZIPs contain exactly the native or portable allowlist and reproduc
     assert.deepEqual(fs.readFileSync(first.archives[index]), fs.readFileSync(second.archives[index]));
   }
   const native = unzipStored(fs.readFileSync(first.archives[0]));
-  assert.equal(first.entries, 71);
-  assert.equal(NATIVE_RUNTIME_FILES.length, 71);
+  assert.equal(first.entries, 76);
+  assert.equal(NATIVE_RUNTIME_FILES.length, 76);
   assert.deepEqual([...native.keys()].sort(), [...NATIVE_RUNTIME_FILES].sort());
   for (const agFile of ['docs/REFERENCE.md', 'hooks/antigravity-caller.mjs', 'lib/child-env.mjs', 'lib/diagnostics.mjs', 'lib/node-debug.mjs',
     'lib/peer-framing.mjs', 'lib/provider-ids.mjs', 'lib/providers/index.mjs',
     'lib/providers/antigravity/binary.mjs', 'lib/providers/antigravity/caller.mjs',
     'lib/providers/antigravity/client.mjs', 'lib/providers/antigravity/host.mjs',
     'lib/providers/antigravity/index.mjs', 'lib/providers/claude/index.mjs', 'lib/providers/codex/index.mjs',
+    'lib/providers/dsh/index.mjs', 'lib/providers/dsh/plugin.mjs',
+    'lib/providers/dsh/runtime.mjs', 'lib/providers/dsh/transport.mjs',
     'lib/providers/opencode/binary.mjs', 'lib/providers/opencode/caller.mjs',
     'lib/providers/opencode/client.mjs', 'lib/providers/opencode/index.mjs', 'lib/providers/opencode/service.mjs',
-    'scripts/antigravity-host.mjs', 'scripts/diagnostics.mjs']) {
+    'scripts/antigravity-host.mjs', 'scripts/diagnostics.mjs', 'scripts/install-dsh.mjs']) {
     assert.ok(native.has(agFile), `native archive must include ${agFile}`);
   }
   assert.equal(native.has('plugin.json'), false);

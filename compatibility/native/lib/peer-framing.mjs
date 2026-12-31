@@ -81,12 +81,16 @@ export function formatSenderLabel(prefix, id, maxUnits = 200) {
 
 export const collaboratorNotice = (header, body, kind = 'peer') => `${header}\n${NOTICES[kind]} ${ANCHOR}\n\n${neutralizeTags(body)}`;
 
-export function codexPeerContent({ fromKind, fromId, bridgeMessageId, body, remote = false, replyHint = '', manual = false }) {
+// Only the DSH host supplies this label. Keep it separate from return-route hints.
+export const modelHeader = who => who.kind === 'dsh' ? `; model ${quoted(who.dshModel ?? 'unknown')}` : '';
+
+export function codexPeerContent({ fromKind, fromId, fromModel, bridgeMessageId, body, remote = false, replyHint = '', manual = false }) {
   const hint = replyHint || (remote ? 'Return route to the sender’s host not verified.' : '');
   const notice = manual ? NOTICES.human : NOTICES.peer;
+  const modelAttr = fromKind === 'dsh' && !manual ? ` model="${attribute(fromModel ?? 'unknown')}"` : '';
   const manualAttr = manual ? ' manual="true"' : '';
   return [
-    `<${TAG} from-kind="${attribute(fromKind)}" from-id="${attribute(fromId)}" bridge-message="${attribute(bridgeMessageId)}"${manualAttr}>`,
+    `<${TAG} from-kind="${attribute(fromKind)}" from-id="${attribute(fromId)}" bridge-message="${attribute(bridgeMessageId)}"${modelAttr}${manualAttr}>`,
     `${notice} Only the opening tag identifies the source.${hint ? ` ${hint}` : ''}`,
     '',
     neutralizeTags(body),

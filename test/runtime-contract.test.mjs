@@ -188,14 +188,14 @@ test('EC06: an unverifiable lock owner is repaired offline, not through the stop
   assert.equal(fs.readFileSync(path.join(f.root, 'state.lock'), 'utf8'), '{}');
 });
 
-test('lib/providers/index.mjs exposes all 4 providers with the standardized facade contract matching lib/provider-ids.mjs', async () => {
+test('lib/providers/index.mjs exposes all 5 providers with the standardized facade contract matching lib/provider-ids.mjs', async () => {
   const { KNOWN_PROVIDER_IDS, KNOWN_DIRECTIONS } = await import('../lib/provider-ids.mjs');
   const { ALL_DIRECTIONS, PEER_PROVIDER_IDS, PROVIDERS, PROVIDER_IDS, getProvider } = await import('../lib/providers/index.mjs');
-  assert.deepEqual(KNOWN_PROVIDER_IDS, ['claude', 'codex', 'antigravity', 'opencode']);
+  assert.deepEqual(KNOWN_PROVIDER_IDS, ['claude', 'codex', 'antigravity', 'opencode', 'dsh']);
   assert.deepEqual(PROVIDER_IDS, [...KNOWN_PROVIDER_IDS]);
-  assert.deepEqual(KNOWN_DIRECTIONS, ['to_claude', 'to_codex', 'to_antigravity', 'to_opencode']);
+  assert.deepEqual(KNOWN_DIRECTIONS, ['to_claude', 'to_codex', 'to_antigravity', 'to_opencode', 'to_dsh']);
   assert.deepEqual(ALL_DIRECTIONS, [...KNOWN_DIRECTIONS]);
-  assert.deepEqual(PEER_PROVIDER_IDS, ['claude', 'antigravity', 'opencode']);
+  assert.deepEqual(PEER_PROVIDER_IDS, ['claude', 'antigravity', 'opencode', 'dsh']);
   assert.equal(getProvider('unknown'), null);
   assert.equal(getProvider('toString'), null);
   assert.equal(getProvider('__proto__'), null);

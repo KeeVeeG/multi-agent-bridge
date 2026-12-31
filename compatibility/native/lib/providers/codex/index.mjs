@@ -5,7 +5,7 @@ import { beforeWrite, deadlineOf, INQUIRY_ATTEMPT_MS, inquire, isCancelledError,
 import { annotateDiag } from '../../diagnostics.mjs';
 import { canonicalLocalSocket, localSocketPresence } from '../../local-socket.mjs';
 import { failure, REASONS } from '../../outcome.mjs';
-import { codexPeerContent, collaboratorNotice, formatSenderLabel, quoted, sanitizeSingleLine } from '../../peer-framing.mjs';
+import { codexPeerContent, collaboratorNotice, formatSenderLabel, modelHeader, quoted, sanitizeSingleLine } from '../../peer-framing.mjs';
 import { ownerId } from '../../store.mjs';
 import { readEnv } from './binary.mjs';
 import {
@@ -917,6 +917,7 @@ export async function deliver({ target, route, messageId, message, who, config, 
       ? codexPeerContent({
           fromKind: route.from.kind,
           fromId: route.from.id,
+          fromModel: who.dshModel,
           bridgeMessageId: messageId,
           body: message,
           remote: Boolean(target.ssh),
@@ -979,7 +980,7 @@ export async function deliver({ target, route, messageId, message, who, config, 
         fromHeader = `[From Antigravity conversation ${quoted(route.from.id)}; bridge message ${quoted(messageId)}${explicitHint}]`;
       } else {
         const name = senderProvider?.displayName ?? (who.kind === 'opencode' ? 'OpenCode' : who.kind);
-        fromHeader = `[From ${name} session ${quoted(route.from.id)}; bridge message ${quoted(messageId)}${explicitHint}]`;
+        fromHeader = `[From ${name} session ${quoted(route.from.id)}; bridge message ${quoted(messageId)}${modelHeader(who)}${explicitHint}]`;
       }
       const notice = collaboratorNotice(fromHeader, message);
       const canonicalPipe = canonicalLocalSocket(host.pipePath) ?? host.pipePath;

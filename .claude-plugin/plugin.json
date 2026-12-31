@@ -1,7 +1,7 @@
 {
   "name": "multi-agent-bridge",
   "version": "2.1.2",
-  "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, Google Antigravity, and OpenCode conversations.",
+  "description": "Asynchronous two-way MCP bridge between Claude Code, Codex, Google Antigravity, OpenCode, and DeepSeek Harness conversations.",
   "author": {
     "name": "KeeVeeG",
     "url": "https://github.com/KeeVeeG"
@@ -14,6 +14,7 @@
     "codex",
     "antigravity",
     "opencode",
+    "deepseek-harness",
     "mcp",
     "claude-desktop",
     "codex-desktop",

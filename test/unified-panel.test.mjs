@@ -181,6 +181,7 @@ test('bridge_panel returns both Claude and Antigravity sessions with provider de
     ['claude', '#D97757'],
     ['antigravity', '#4F8EF7'],
     ['opencode', '#10B981'],
+    ['dsh', '#2563EB'],
   ]);
   assert.equal(panel.providers.every(p => !('entrypoint_labels' in p) && !('reason_overrides' in p)), true, 'public providers stay compact');
 
@@ -190,6 +191,7 @@ test('bridge_panel returns both Claude and Antigravity sessions with provider de
   assert.ok(metaCatalog.providers.find(p => p.id === 'antigravity').reason_overrides.route_unavailable);
   assert.ok(metaCatalog.providers.find(p => p.id === 'opencode').reason_overrides.route_unavailable);
   assert.ok(metaCatalog.providers.find(p => p.id === 'opencode').reason_overrides.protocol_incompatible);
+  assert.equal(metaCatalog.providers.find(p => p.id === 'dsh').display_name, 'DeepSeek Harness');
 
   const byKey = new Map(panel.sessions.map(s => [`${s.app}:${s.session_id}`, s]));
   assert.equal(byKey.get(`claude:${f.claudeSessionId}`)?.live, true);
@@ -632,6 +634,7 @@ test('bridge_panel supports OpenCode cursor pagination, manual/<owner>/opencode/
     ['claude', '#D97757'],
     ['antigravity', '#4F8EF7'],
     ['opencode', '#10B981'],
+    ['dsh', '#2563EB'],
   ]);
   assert.equal(page1.sessions.some(s => s.app === 'opencode' && s.session_id === 'ses_page1_a' && s.status === 'running' && s.live), true);
   assert.equal(page1.providers.find(p => p.id === 'opencode')?.paginates_live, true);

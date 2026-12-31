@@ -249,12 +249,14 @@ test('MCP structured results match advertised schemas and expose identical text 
       project_id: 'proj-1', updated_at: '2026-01-01T00:00:00Z' }], warnings: [] },
     opencode: { app: 'opencode', conversations: [{ id: 'ses_oc1', app: 'opencode', title: 'OpenCode', status: 'running', cwd: 'C:/project',
       project_id: 'proj-oc', updated_at: '2026-01-01T00:00:00Z' }], warnings: [] },
+    dsh: { app: 'dsh', conversations: [{ id: 'session-dsh1', app: 'dsh', title: 'Review', status: 'idle', cwd: 'C:/project' }], warnings: [] },
   };
   const sendByApp = {
     claude: { delivery: publicDelivery({ ...record, receipt: { status: 'queued', method: 'claude_mod', acknowledged: true } }) },
     codex: { delivery: publicDelivery({ ...record, route: { from: route.to, to: route.from }, direction: 'to_codex' }) },
     antigravity: { delivery: publicDelivery({ ...record, route: { from: route.to, to: { kind: 'antigravity', id: 'ag-1' } }, direction: 'to_antigravity' }) },
     opencode: { delivery: publicDelivery({ ...record, route: { from: route.to, to: { kind: 'opencode', id: 'ses_oc1' } }, direction: 'to_opencode', receipt: { status: 'queued', queue_id: 'msg_bridge_1', acknowledged: true } }) },
+    dsh: { delivery: publicDelivery({ ...record, route: { from: route.to, to: { kind: 'dsh', id: 'session-dsh1' } }, direction: 'to_dsh' }) },
   };
   const values = {
     list_deliveries: { application: 'codex', sender_id: 'source', deliveries: [publicDelivery(record)] },
@@ -276,9 +278,9 @@ test('MCP structured results match advertised schemas and expose identical text 
   await initialize(client);
   for (const tool of TOOLS) {
     const cases = tool.name === 'list_conversations'
-      ? ['claude', 'codex', 'antigravity', 'opencode'].map(app => [{ app }, listByApp[app]])
+      ? ['claude', 'codex', 'antigravity', 'opencode', 'dsh'].map(app => [{ app }, listByApp[app]])
       : tool.name === 'send'
-        ? [['claude', 'recipient'], ['codex', 'source'], ['antigravity', 'ag-1'], ['opencode', 'ses_oc1']].map(([app, target_id]) => [{ app, target_id, message: 'Text.' }, sendByApp[app]])
+        ? [['claude', 'recipient'], ['codex', 'source'], ['antigravity', 'ag-1'], ['opencode', 'ses_oc1'], ['dsh', 'session-dsh1']].map(([app, target_id]) => [{ app, target_id, message: 'Text.' }, sendByApp[app]])
         : [[tool.name === 'panel_send' ? { expected_owner_thread_id: 'source', session_id: 'recipient', message: 'Text.', message_id: 'manual-one' }
           : tool.name === 'panel_retry_notice' ? { expected_owner_thread_id: 'source', session_id: 'recipient', message_id: 'manual-one' }
           : tool.name === 'panel_history' ? { expected_owner_thread_id: 'source', session_id: 'recipient' } : {}, values[tool.name]]];
@@ -607,7 +609,7 @@ test('MCP advertises direct, addressed messages without pair-management tools or
   assert.match(panelIconSvg, /#2F80FF/);
   const listSchema = listed.result.tools.find(tool => tool.name === 'list_conversations').inputSchema;
   assert.equal(listSchema.properties.limit.maximum, 100);
-  assert.deepEqual(listSchema.properties.app.enum, ['claude', 'codex', 'antigravity', 'opencode']);
+  assert.deepEqual(listSchema.properties.app.enum, ['claude', 'codex', 'antigravity', 'opencode', 'dsh']);
   assert.deepEqual(listSchema.required, ['app']);
   assert.equal(listed.result.tools.find(tool => tool.name === 'list_deliveries').inputSchema.properties.limit.maximum, 100);
   const oversizedCodexList = await callTool(client, 'list_conversations', { app: 'codex', limit: 51 });
@@ -621,7 +623,7 @@ test('MCP advertises direct, addressed messages without pair-management tools or
   assert.deepEqual(sendSchema.required.sort(), ['app', 'message', 'target_id']);
   assert.ok(isToolFailure(await callTool(client, 'send', { app: 'claude', message: 'Missing destination.' })));
   assert.ok(isToolFailure(await callTool(client, 'send', { target_id: 'chosen-target', message: 'Missing app.' })));
-  for (const app of ['claude', 'codex', 'antigravity', 'opencode']) {
+  for (const app of ['claude', 'codex', 'antigravity', 'opencode', 'dsh']) {
     for (const field of ['files', 'connection', 'connection_token', 'request_id', 'timeout_seconds']) {
       const response = await callTool(client, 'send', { app, message: 'Plain text only.', target_id: 'chosen-target',
         [field]: field === 'files' ? [] : 'retired' });
@@ -1213,9 +1215,9 @@ test('an unrelated abandoned state directory does not break Claude discovery or 
   assert.equal(fs.readFileSync(path.join(abandoned, 'unfinished.tmp'), 'utf8'), 'Unrelated unfinished session initialization.');
 });
 
-test('unified panel MCP schemas derive peer apps from provider registry, accept session_id or target_id, and validate Antigravity and OpenCode outputs', async t => {
+test('unified panel MCP schemas derive peer apps from provider registry, accept session_id or target_id, and validate Antigravity, OpenCode, and DSH outputs', async t => {
   const { PEER_PROVIDER_IDS } = await import('../lib/providers/index.mjs');
-  assert.deepEqual([...PEER_PROVIDER_IDS], ['claude', 'antigravity', 'opencode']);
+  assert.deepEqual([...PEER_PROVIDER_IDS], ['claude', 'antigravity', 'opencode', 'dsh']);
   const calls = [];
   const client = memoryMcp(t, async (name, args) => {
     calls.push({ name, args });
@@ -1228,9 +1230,11 @@ test('unified panel MCP schemas derive peer apps from provider registry, accept 
           { id: 'claude', display_name: 'Claude Code', short_name: 'Claude', direction: 'to_claude', accent: '#D97757' },
           { id: 'antigravity', display_name: 'Antigravity', short_name: 'Antigravity', direction: 'to_antigravity', accent: '#4F8EF7' },
           { id: 'opencode', display_name: 'OpenCode', short_name: 'OpenCode', direction: 'to_opencode', accent: '#10B981' },
+          { id: 'dsh', display_name: 'DeepSeek Harness', short_name: 'DSH', direction: 'to_dsh', accent: '#2563EB' },
         ],
         sessions: [
           { app: 'antigravity', session_id: 'ag-1', title: 'AG Session', cwd: '', project_id: 'proj-1', status: 'running', live: true, last_activity_at: 100, last_contact_at: 50 },
+          { app: 'dsh', session_id: 'session-dsh1', title: 'Review', cwd: 'C:/work/dsh', status: 'idle', live: true, last_activity_at: null, last_contact_at: 50 },
           { app: 'opencode', session_id: 'ses_oc1', title: 'OC Session', cwd: 'C:/work/oc', project_id: 'proj-oc', status: 'idle', live: true, last_activity_at: 200, last_contact_at: 60 },
         ],
         warnings: [],
@@ -1270,7 +1274,7 @@ test('unified panel MCP schemas derive peer apps from provider registry, accept 
     assert.deepEqual(tool.inputSchema.properties.app.enum, [...PEER_PROVIDER_IDS]);
   }
 
-  // bridge_panel structured output with all 3 peer providers + Antigravity & OpenCode sessions matches outputSchema.
+  // bridge_panel structured output with all registered peer providers and their sessions matches outputSchema.
   assert.notEqual((await callTool(client, 'bridge_panel', {})).result.isError, true);
 
   // session_id, target_id, and matching both succeed; neither, conflicting, or non-peer app fail before executor.
@@ -1281,6 +1285,9 @@ test('unified panel MCP schemas derive peer apps from provider registry, accept 
     ['panel_history', { app: 'opencode' }, 'ses_oc1'],
     ['panel_send', { app: 'opencode', message: 'Hi OC', message_id: 'msg-oc-1' }, 'ses_oc1'],
     ['panel_retry_notice', { app: 'opencode', message_id: 'msg-oc-1' }, 'ses_oc1'],
+    ['panel_history', { app: 'dsh' }, 'session-dsh1'],
+    ['panel_send', { app: 'dsh', message: 'Hi DSH', message_id: 'msg-dsh-1' }, 'session-dsh1'],
+    ['panel_retry_notice', { app: 'dsh', message_id: 'msg-dsh-1' }, 'session-dsh1'],
   ]) {
     base.expected_owner_thread_id = 'codex-owner';
     assert.notEqual((await callTool(client, name, { ...base, session_id: id })).result.isError, true);
@@ -1290,7 +1297,7 @@ test('unified panel MCP schemas derive peer apps from provider registry, accept 
     assert.equal((await callTool(client, name, { ...base, session_id: id, target_id: 'other-id' })).result.isError, true, `${name} must reject conflicting session_id and target_id`);
     assert.equal((await callTool(client, name, { ...base, app: 'codex', session_id: id })).result.isError, true, `${name} must reject non-peer app`);
   }
-  assert.equal(calls.length, 19);
+  assert.equal(calls.length, 28);
 });
 
 test('queued Antigravity send preserves receivedAt across MCP send queue delay past 30s TOOL_ARGS_TTL_MS', async t => {

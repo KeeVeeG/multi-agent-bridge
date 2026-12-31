@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/KeeVeeG/multi-agent-bridge/actions/workflows/test.yml/badge.svg)](https://github.com/KeeVeeG/multi-agent-bridge/actions/workflows/test.yml) ![Node 20+](https://img.shields.io/badge/node-20%2B-339933?style=flat) ![Zero dependencies](https://img.shields.io/badge/dependencies-0-blue?style=flat) [![MIT License](https://img.shields.io/badge/license-MIT-lightgrey?style=flat)](LICENSE)
 
-Two-way asynchronous MCP bridge connecting live **Claude Code**, **Codex**, **Google Antigravity**, and **OpenCode** conversations across desktop apps, IDEs, and CLIs.
+Two-way asynchronous MCP bridge connecting live **Claude Code**, **Codex**, **Google Antigravity**, **OpenCode**, and **DeepSeek Harness** conversations across desktop apps, IDEs, and CLIs.
 Formerly **Claude–Codex Bridge** (`claude-codex-bridge`); pure Node.js 20+ with zero npm dependencies.
 
 | Client | Surfaces | Platforms |
@@ -11,6 +11,7 @@ Formerly **Claude–Codex Bridge** (`claude-codex-bridge`); pure Node.js 20+ wit
 | **Codex** | Desktop, CLI, remote SSH host | Windows (local Desktop/CLI), macOS (configured SSH host) |
 | **Google Antigravity** | App, IDE, CLI (`agy`) | Windows, macOS (local host daemon/sidecar & `agy` CLI) |
 | **OpenCode** | CLI / TUI, Desktop App, Web, ACP (v2+) | Windows, macOS (shared local `service.json`) |
+| **DeepSeek Harness** (DSH) | Live main sessions in the Web profile | Windows (opt-in local bundle, experimental) |
 
 Out of scope: WSL, Linux, remote Claude sessions, and Claude Chat.
 
@@ -33,12 +34,13 @@ See [docs/REFERENCE.md](docs/REFERENCE.md) for [Git marketplace install](docs/RE
 - **Codex:** fully quit and reopen Codex Desktop (not just its window), and restart Codex CLI sessions.
 - **Google Antigravity:** restart the App, IDE, or `agy`. For incoming messages and discovery, enable the separate global `multi-agent-bridge-host` sidecar in the App or start the host from an Antigravity chat shell. See [Antigravity setup](docs/REFERENCE.md#google-antigravity-setup).
 - **OpenCode:** quit and reopen OpenCode (TUI, Desktop, Web, or ACP), and run `opencode service restart` if the background service is running. Requires OpenCode v2 (`@opencode/cli` >= 2.0) running with its shared local service (not `--standalone`) for inbound messaging and discovery.
+- **DeepSeek Harness:** stage and enable the optional [DSH bundle](docs/REFERENCE.md#deepseek-harness-setup) separately. Enabling it allows other local bridge clients to send messages to live main sessions, including idle ones.
 
 ## Tools
 
 | Tool | Purpose |
 | --- | --- |
-| `list_conversations` | List live or discoverable conversations for `app`: `"claude"`, `"codex"`, `"antigravity"`, or `"opencode"`. |
+| `list_conversations` | List live or discoverable conversations for `app`: `"claude"`, `"codex"`, `"antigravity"`, `"opencode"`, or `"dsh"`. |
 | `send` | Send a message to `{ app, target_id }` in another app (`transport` applies to `"codex"` only). |
 | `list_deliveries` | Read-only view of your outgoing transport records (optional `message_id` and `limit`). |
 | `bridge_doctor` | Diagnose setup, caller identity, transports, and shared state without sending. |

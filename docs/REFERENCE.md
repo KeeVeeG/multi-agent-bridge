@@ -106,6 +106,27 @@ Claude loads its local-path stage in place (`~/plugins/multi-agent-bridge`); the
   - `version_mismatch`: quit and reopen OpenCode and run `opencode service restart` so the MCP server loads the staged version.
 - **Uninstall:** see [Uninstall](#uninstall) above.
 
+### DeepSeek Harness setup
+
+The experimental DSH provider covers **live main sessions** in one local Web profile per bridge state directory. Tested on Windows with DSH 0.4.0-rc.1. Use the same build of Multi-Agent Bridge in the other client. A 1.x Claude–Codex Bridge installation cannot address DSH.
+
+1. From a source checkout or unpacked release run `node scripts/install-dsh.mjs ../multi-agent-bridge-dsh`. The parent must exist. The script refuses to overwrite an existing directory and makes no changes to DSH or any account.
+2. In the intended DSH Web profile, install the new directory as a local bundle. With the DSH CLI, run `dsh plugin --profile web add ../multi-agent-bridge-dsh` from the same working directory. Keep this directory available if the installation links to it. Check that `@local/multi-agent-bridge` is enabled. Restart the profile if required.
+3. Check the bridge state directory on both sides. The default is `~/.local/share/multi-agent-bridge`. If you override `MULTI_AGENT_BRIDGE_STATE_DIR`, the profile and the sending MCP server must resolve it to the same private local directory.
+4. Open two ordinary DSH conversations. From a different client call `list_conversations` with `{"app":"dsh"}`. Send a test message to one exact ID with the owner's permission. In that DSH conversation use `bridge_send` to reply to the source app and ID shown in the header. Check the other session has neither the message nor the outgoing receipt.
+
+The DSH bundle registers `bridge_list_conversations`, `bridge_send`, `bridge_list_deliveries` and `bridge_doctor` with the host tool registry. These call the same service and argument validator as the stdio MCP tools. Do not configure a second copy as a generic DSH MCP server. The native bundle gets the actual calling agent on every call even when multiple sessions share a process. No separate `session_send_message` feature is required.
+
+On each `bridge_send`, DSH supplies the model ID from the active request, falling back to the session configuration if needed. The bridge shows the ID in the sender header, or `unknown` if unavailable or unsafe to display. This is routing information reported by DSH, not proof of the backend used by a proxy. It does not change the sender address, stored message body or retry ID.
+
+The DSH receiver adds a local reminder before incoming messages. It permits discussion within the user's authorization and asks the model to obtain explicit approval from the local user before sensitive actions such as modifying files. This is guidance for the model. Keep host tool permissions in place.
+
+Only enable the bundle in a trusted profile. All its live, unarchived main sessions are eligible, including resident background sessions. Accepted input can start a turn and consume model usage. Busy agents process queued input at a later opportunity. A submitted delivery confirms inbox acceptance only. If no session is listed, open the target and check `bridge_doctor` before sending. The provider never cold-starts an agent or opens a network port.
+
+To stop inbound delivery, disable the bundle or quit its profile. Remove the bundle using DSH's plugin manager before removing a linked staging directory. To upgrade, stage a fresh directory and switch the profile to that version.
+
+**Optional offline integration test (Windows, Node 24).** In a source checkout, set `DSH_TEST_NODE_MODULES` to the absolute path of a DSH development runtime's `node_modules` directory containing `@deepseek-ai/dsh` and its runtime packages. Run `node --test test/integration/dsh-bridge.mjs`. This uses a disposable Web profile, two real AgentLoops, an in-memory model, and a synthetic Codex Desktop pipe. The test skips if the environment variable is unset. The default suite does not require DSH.
+
 ### Codex transports on Windows
 
 `list_conversations({ app: "codex" })` merges Desktop and daemon discovery (`source` is discovery origin, not current client). `send({ app: "codex", transport })` selects:
